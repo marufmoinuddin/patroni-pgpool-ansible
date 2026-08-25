@@ -3,6 +3,12 @@
 > **One file. No prior DBA knowledge required.**
 > This guide explains a production PostgreSQL 16 high-availability cluster — what it is, why it exists, how it works, how it was deployed, how it behaves under failure, and what its honest limitations are — for a supervisor who needs to make an informed decision.
 
+> 🗺️ **Reader's map — read only what you need:**
+> - **Making the buy/build decision?** Read §1–8 (what it is, why it exists, how it works) and §15–16 (evidence + honest limitations).
+> - **Deploying or operating the cluster?** Read §9 (manual deploy) or §10 (automated deploy), then §11 (day-2 operations), §12 (production hardening), §13 (security & secrets — incl. the `CHANGE_ME_*` mapping for §9), and §14 (troubleshooting).
+> - **Just need a term defined?** The Glossary (§17) defines every acronym.
+> - §9 is a full implementer runbook; if you are only evaluating, you can skip it.
+
 ---
 
 ## 1. Executive Summary
@@ -12,6 +18,8 @@ This document describes a **3-node PostgreSQL 16 high-availability (HA) cluster*
 The single most important mental model is: **Patroni owns the data plane** (which PostgreSQL node is primary, replication, failover, slots, config), and **pgpool-II owns the access plane** (where clients connect, pooling, query routing, Virtual IP). They do not fight over leadership — Patroni is the single source of truth, and pgpool-II follows Patroni's lead.
 
 The architecture has been **stress-tested with real power-loss fault injection**: **5 out of 5 consecutive failovers passed**, with **zero lost commits** across ~104,000 confirmed writes and **zero split-brain** across 3,600 direct node probes. Failover took ~40 seconds (median), clients saw a 34–38 second write interruption, and killed nodes rejoined in 36–40 seconds — all automatically, without human intervention or re-provisioning.
+
+> 📖 **Jargon you'll meet in this summary** (all defined properly in §3 and the Glossary §17): **Patroni** = the cluster manager that decides who is primary; **pgpool-II** = the traffic controller apps connect to; **replication** = copying the database to other nodes; **WAL** = the transaction log; **quorum** = a majority of nodes agreeing; **split-brain** = two nodes both acting as primary; **async replication** = replicas may lag slightly behind the primary.
 
 This is not magic and not perfect: replication is asynchronous (a hard zero-data-loss guarantee would require synchronous mode), and etcd is a single point of failure for *write availability* (mitigations are documented). But for a self-contained production cluster, this design delivers automatic, safe, observable failover — with the evidence to prove it.
 
@@ -87,7 +95,7 @@ PostgreSQL's transaction log. Every data modification is written to the WAL **be
 - **Durability / crash recovery** — a power loss can never corrupt committed data; PostgreSQL replays the WAL on restart.
 - **Replication** — replicas replay the same WAL stream, so they end up with a consistent copy.
 
-WAL segments are 16 MB files in `pg_wal/`, recycled by checkpoints and archiving. In this cluster, WAL is also **archived to the backup node** by pgBackRest, enabling point-in-time recovery (§11).
+WAL segments are 16 MB files in `pg_wal/`, recycled by checkpoints and archiving. Once pgBackRest is applied (Phase 5 / play 05), WAL is also **archived to the backup node**, enabling point-in-time recovery (§11). (Archiving is `off` by default until then.)
 
 ### Replication slots
 
@@ -408,6 +416,8 @@ CLIENT ROUTING (pgpool-II): health check sees db2 up as primary →
 
 **Failover time ≈ TTL + loop_wait** (30 s + 10 s = ~40 s worst case with these defaults). Measured in this repo: **38–43 s** from power loss to first successful write, median ~40 s.
 
+> 📐 **Why the client-visible interruption (34–38 s) is shorter than the failover window (38–43 s):** the two numbers measure different endpoints. **T0→T4** is the full failover window — from the power loss (T0) until the observer confirms the new primary is fully promoted and pgpool has re-attached it (T4). The **client-visible write interruption** is measured from the *writer's* last successful commit to its *next* successful commit through the VIP. Because pgpool keeps serving reads and the writer's next commit can land on the new primary as soon as it is writable (before pgpool's final re-attach bookkeeping completes), the client-visible gap is a few seconds shorter than the full T0→T4 window. Both are reported so you can plan client retry timeouts against the larger (T0→T4) number.
+
 ### Timeline, history, and lag — why failover is *safe*
 
 These three concepts are what make Patroni's failover safe and recoverable — and exactly what a standalone database lacks.
@@ -523,69 +533,173 @@ pgpool-II does **not** need to know about `failover_priority`. It simply routes 
 
 ---
 
-## 9. Manual Deployment Steps
+## 9. Manual Deployment Steps (Full Guide)
 
-This is the hand-by-hand path (the same steps the Ansible playbooks automate). Commands are **representative**, not exhaustive — the repository's playbooks contain the complete, battle-tested versions of every config file inline.
+This is the **complete, hand-by-hand path** — the same steps the Ansible playbooks automate, but done manually so you understand exactly what is happening under the hood. Every config file below is the **full, working version** (matching what the playbooks deploy), not a representative excerpt.
+
+### What you need before you start
+
+| Requirement | Detail |
+|-------------|--------|
+| **4 VMs / hosts** | `db1` (192.168.122.150), `db2` (.151), `db3` (.152), `db-backup` (.153) |
+| **OS** | CentOS Stream 9 / RHEL 9 **or** Debian 12 / Ubuntu 22.04 / 24.04 (all nodes same family) |
+| **Hardware (per DB node)** | 4 vCPU, 8 GB RAM minimum (32 GB recommended); separate disk for `/postgres/data` (or `/var/lib/pgsql`) and `/var/lib/etcd` — **persistent** storage, not tmpfs/ramfs |
+| **Network** | 1 Gbps between nodes; a **free, unused IP** on your subnet for the VIP (`192.168.122.200` in this guide) |
+| **DNS / hosts** | All nodes resolve each other by hostname (via `/etc/hosts` or internal DNS) |
+| **Access** | Root (or sudo) on every node; a `postgres` system user exists (created by the packages) |
+| **Ansible (auto path only)** | Ansible 2.16+ on your workstation, SSH root access to all 4 nodes |
+| **Secrets** | All passwords from `variables.yaml` (see §13) ready before you start |
+
+> All commands in this section run as **root** unless stated otherwise. Run on **all nodes** unless a phase says otherwise.
 
 **Pick your distro family** — logic is identical; package management and a few paths differ:
 
-| Area | RHEL / CentOS / Stream 9 | Debian / Ubuntu |
-|------|-------------------------|-----------------|
-| Package manager | `dnf` | `apt` |
-| Percona repo | `percona-release setup ppg-16` | `percona-release setup ppg-16` |
+| Area | RHEL / CentOS / Stream 9 | Debian / Ubuntu (12, 22.04, 24.04) |
+|------|-------------------------|-----------------------------------|
+| Package manager | `dnf` | `apt` (with `apt update`) |
+| Percona repo | RPM + `percona-release setup ppg-16` | `.deb` + `percona-release setup ppg-16` |
 | PostgreSQL data dir | `/var/lib/pgsql/16/data/maruf` | `/postgres/data/16/maruf` |
 | PostgreSQL bin dir | `/usr/pgsql-16/bin` | `/usr/lib/postgresql/16/bin` |
+| PostgreSQL service | `postgresql-16` (systemd) | `postgresql` (via `pg_ctlcluster`) |
 | Patroni binary | `/usr/bin/patroni` | `/bin/patroni` |
 | **Pgpool config dir** | `/etc/pgpool-II` | `/etc/pgpool2` |
-| **Pgpool service** | `pgpool` | `pgpool2` |
-| **Pgpool package** | `percona-pgpool-II-pg16` (4.7) | **PGDG `pgpool2` 4.7.2** + `postgresql-16-pgpool2` (from `apt.postgresql.org`) |
+| **Pgpool service name** | `pgpool` | `pgpool2` |
+| **Pgpool package** | `percona-pgpool-II-pg16` (4.7) | **PGDG `pgpool2` 4.7.2** + `postgresql-16-pgpool2` |
+| Postgres user home | `/var/lib/pgsql` | `/var/lib/postgresql` |
+
+> 📄 **The manual path needs the repository.** Several scripts referenced below (`failover.sh`, `follow_master.sh`, `reattach_nodes.sh`, `pgpool_role_signal.sh`, `patroni_self_heal.sh`, `cluster_health.sh`) are long and battle-tested; the complete working versions live **inline in the playbooks** (`04_Configure_Pgpool.yml`, `03_Configure_Patroni.yml`, `06_Configure_Cluster_Health.yml`) and in `files/pgpool_role_signal.sh`. This guide shows the config and the outline; **copy the full scripts from the repository** for production rather than retyping them. If you don't have the repo yet, clone it first (on your workstation, or on a node that can reach the internet):
+> ```bash
+> git clone https://github.com/marufmoinuddin/patroni-pgpool-ansible.git
+> cd patroni-pgpool-ansible
+> ```
+> The phases below that need repo files tell you to run commands **from this directory** (the repo root).
+
+> 📝 **How to create the config files.** Throughout the phases, config files are shown as content blocks with a comment naming the target path (e.g. `# /etc/patroni/patroni.yml`). Create each file at that exact path with your editor, e.g. `vi /etc/patroni/patroni.yml` (paste the block, save, quit), or with a heredoc:
+> ```bash
+> cat > /etc/patroni/patroni.yml <<'EOF'
+> <paste the block content here>
+> EOF
+> ```
+> The systemd units and auth files already show the full `cat > ... <<'EOF'` command — for those, just run the block as-is. Where a phase says "create the file", the path in the comment is where it must live.
+
+> ⚠️ **Every `192.168.122.x` address below is an EXAMPLE.** Replace **all** of them with YOUR VMs' IPs and YOUR chosen VIP before copying any file — they appear in every config block (etcd, Patroni, pgpool, pgBackRest) and in the verification commands. If you leave them as-is, the cluster will deploy against the wrong addresses and Phase 8's `psql -h 192.168.122.200` will time out.
+
+> 🛡️ **The four classic self-inflicted failures (and their guards):**
+> 1. **SSH lock-out** — `ufw --force enable` drops your SSH session unless you open port 22 first. Guard: the Phase 0 firewall block includes `ufw allow 22/tcp`.
+> 2. **Wrong example IPs** — typing `192.168.122.x` literally instead of your real addresses. Guard: replace every `192.168.122.x` (see the warning above).
+> 3. **Wrong NIC name** — copying `eth0`/`enp3s0` when your interface is different. Guard: run `ip link` first and use your real interface name everywhere (the pgpool watchdog blocks call this out).
+> 4. **Forgetting to clone the repo** — Phase 3 and Phase 7 copy scripts from it. Guard: run the `git clone` + `cd` in the note above before those phases.
+
+---
 
 ### Phase 0 — OS preparation (all 4 nodes)
 
 ```bash
+# 1. Hostnames (run each on the matching VM: db1 on .150, db2 on .151, db3 on .152,
+#    db-backup on .153)
 hostnamectl set-hostname db1      # db2, db3, db-backup respectively
 
-# /etc/hosts — same on every node
+# 2. /etc/hosts — same on every node
+cat >> /etc/hosts <<'EOF'
 192.168.122.150  db1
 192.168.122.151  db2
 192.168.122.152  db3
 192.168.122.153  db-backup
 192.168.122.200  pgpool-vip
+EOF
 
-# Open cluster ports (between nodes only)
-# RHEL:  firewall-cmd --permanent --add-port={2379,2380,5432,8008,9000,9898,9999}/tcp ; firewall-cmd --reload
-# Debian: ufw allow 2379,2380,5432,8008,9000,9694,9898,9999/tcp ; ufw --force enable
+# 3. Firewall: open cluster ports (between nodes only)
+# RHEL/CentOS:
+firewall-cmd --permanent --add-service=ssh        # keep SSH open so you don't lock yourself out
+firewall-cmd --permanent --add-port={2379,2380}/tcp
+firewall-cmd --permanent --add-port=5432/tcp
+firewall-cmd --permanent --add-port=8008/tcp
+firewall-cmd --permanent --add-port=9000/tcp
+firewall-cmd --permanent --add-port=9694/udp     # watchdog heartbeat lifecheck
+firewall-cmd --permanent --add-port={9898,9999}/tcp
+firewall-cmd --reload
+
+# Debian/Ubuntu (UFW):
+ufw allow 22/tcp          # keep SSH open so you don't lock yourself out
+ufw allow 2379/tcp
+ufw allow 2380/tcp
+ufw allow 5432/tcp
+ufw allow 8008/tcp
+ufw allow 9000/tcp
+ufw allow 9694/udp     # watchdog heartbeat lifecheck
+ufw allow 9898/tcp
+ufw allow 9999/tcp
+ufw --force enable
 ```
 
-### Phase 1 — Install Percona packages
+> 🔥 **Ports:** 2379/2380 (etcd client/peer), 5432 (PostgreSQL), 8008 (Patroni REST), 9000 (pgpool `wd_port`), **9694/udp (watchdog heartbeat — required, not optional)**, 9898 (PCP), 9999 (pgpool VIP). **Keep 22 (SSH) open** — `ufw --force enable` switches to default-deny incoming, and without an explicit `ufw allow 22/tcp` your SSH session dies at this exact command.
+
+---
+
+### Phase 1 — Install Percona packages (all 3 DB nodes + backup node)
+
+#### RHEL / CentOS / Stream 9
 
 ```bash
-# RHEL/CentOS
-dnf install -y epel-release && dnf config-manager --set-enabled crb
-dnf install -y https://repo.percona.com/yum/percona-release-latest.noarch.rpm
-percona-release setup ppg-16
-dnf install -y percona-postgresql16-server percona-postgresql16-contrib percona-patroni \
-  etcd jq percona-pgbackrest
-# pgpool-II 4.7 is installed in playbook 01 (percona-pgpool-II-pg16); extensions are added in playbook 04
+# 1. Enable EPEL and CRB (CodeReady Builder) — needed for libssh2/libmemcached deps
+dnf install -y epel-release
+dnf config-manager --set-enabled crb
 
-# Debian — pgpool-II comes from PGDG (apt.postgresql.org), NOT Percona
-# Add the PGDG repo + key first, then install pgpool2 4.7.2 pinned
+# 2. Install Percona release RPM (GPG key comes with the package)
+dnf install -y https://repo.percona.com/yum/percona-release-latest.noarch.rpm
+
+# 3. Enable the PostgreSQL 16 Percona repository
+percona-release setup ppg-16
+
+# 4. Install everything (RHEL: pgpool-II 4.7 base is installed here; extensions are added in Phase 4)
+dnf install -y \
+  percona-postgresql16-server percona-postgresql16-contrib \
+  percona-patroni etcd jq \
+  percona-pgbackrest \
+  percona-pgpool-II-pg16 \
+  percona-pg_stat_monitor16 \
+  docker
+```
+
+#### Debian / Ubuntu
+
+```bash
+# 1. Install prerequisites
+apt update && apt install -y curl wget gnupg2 ca-certificates
+
+# 2. Download and install Percona release .deb
+wget https://repo.percona.com/apt/percona-release_latest.generic_all.deb
+apt install -y ./percona-release_latest.generic_all.deb
+
+# 3. Enable the PostgreSQL 16 Percona repository
+percona-release setup ppg-16
+
+# 4. Add the PGDG repo + key (pgpool-II 4.7 is installed in Phase 4, matching the playbooks)
+#    pgpool-II comes from PGDG (apt.postgresql.org), NOT Percona
 wget -qO - https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor | tee /usr/share/keyrings/pgdg.gpg > /dev/null
 echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list
 apt update
-apt install -y pgpool2=4.7.2-1.pgdg* libpgpoolpcp3=4.7.2-1.pgdg* postgresql-16-pgpool2=4.7.2-1.pgdg*
-percona-release setup ppg-16
-apt install -y percona-postgresql-16 percona-patroni etcd percona-pgbackrest
+# NOTE: do NOT install pgpool2 here — it is installed (pinned to 4.7.2) in Phase 4
+
+# 5. Install the rest from Percona (jq is required by the failover scripts in Phase 4)
+apt install -y \
+  percona-postgresql-16 \
+  percona-patroni etcd \
+  percona-pgbackrest \
+  jq \
+  docker.io
 ```
 
-> ⚠️ **Debian pgpool2 note:** pgpool-II is installed from **PGDG** (`apt.postgresql.org`) at **4.7.2**, not from the Percona repo (which ships no pgpool-II daemon for Debian). The playbooks add the PGDG repo, remove any old apt pin, and install `pgpool2` + `libpgpoolpcp3` + `postgresql-16-pgpool2` (the extension module) pinned to `4.7.2-1.pgdg*`. Do **not** install the native Debian `pgpool2` 4.3.5 — the playbooks expect 4.7.
+> ⚠️ **Debian pgpool2 note:** pgpool-II is installed from **PGDG** (`apt.postgresql.org`) at **4.7.2**, not from the Percona repo (which ships no pgpool-II daemon for Debian). Remove any old apt pin (`/etc/apt/preferences.d/pgpool2`) that would force the native Debian 4.3.5 — the playbooks expect 4.7. `pg_stat_monitor` is skipped on Debian (no package).
+
+---
 
 ### Phase 2 — etcd cluster (db1, db2, db3)
 
-Create `/etc/etcd/etcd.conf` — the token and member IP list **must be identical** on all three nodes; only `name` and the two `...ADVERTISE...` values differ:
+Create `/etc/etcd/etcd.conf` on **each** node — the token and member IP list **must be identical** on all three nodes; only `ETCD_NAME`, `ETCD_ADVERTISE_CLIENT_URLS`, and `ETCD_INITIAL_ADVERTISE_PEER_URLS` differ per node:
 
 ```ini
-# db1 example
+# /etc/etcd/etcd.conf  (db1 example)
 ETCD_NAME="db1"
 ETCD_DATA_DIR="/var/lib/etcd"
 ETCD_LISTEN_CLIENT_URLS="http://0.0.0.0:2379"
@@ -597,20 +711,76 @@ ETCD_INITIAL_CLUSTER_STATE="new"
 ETCD_INITIAL_CLUSTER_TOKEN="PostgreSQL_HA_Cluster_1"
 ```
 
+> 🔑 **Per-node values:** on **db2** set `ETCD_NAME="db2"`, `ETCD_ADVERTISE_CLIENT_URLS="http://192.168.122.151:2379"`, `ETCD_INITIAL_ADVERTISE_PEER_URLS="http://192.168.122.151:2380"`. On **db3** use `192.168.122.152`. Everything else stays identical.
+
+> 🔁 **`ETCD_INITIAL_CLUSTER_STATE`:** use `"new"` on the **first** bootstrap. On any later start (reboot, re-run) the data dir already exists — change it to `"existing"` or etcd will fail with a member/cluster-ID mismatch. (The playbooks derive this automatically from whether `/var/lib/etcd/member` exists.)
+
+Create the systemd unit — **identical on all three nodes** (it reads each node's values from `/etc/etcd/etcd.conf` via `EnvironmentFile`):
+
+```bash
+cat > /etc/systemd/system/etcd.service <<'EOF'
+[Unit]
+Description=etcd key-value store
+Documentation=https://etcd.io/docs/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Loads the per-node values from /etc/etcd/etcd.conf (ETCD_NAME, ETCD_*_URLS, ...)
+EnvironmentFile=/etc/etcd/etcd.conf
+
+ExecStart=/usr/bin/etcd \
+  --data-dir=${ETCD_DATA_DIR} \
+  --name ${ETCD_NAME} \
+  --initial-advertise-peer-urls ${ETCD_INITIAL_ADVERTISE_PEER_URLS} \
+  --listen-peer-urls ${ETCD_LISTEN_PEER_URLS} \
+  --advertise-client-urls ${ETCD_ADVERTISE_CLIENT_URLS} \
+  --listen-client-urls ${ETCD_LISTEN_CLIENT_URLS} \
+  --initial-cluster ${ETCD_INITIAL_CLUSTER} \
+  --initial-cluster-state ${ETCD_INITIAL_CLUSTER_STATE} \
+  --initial-cluster-token ${ETCD_INITIAL_CLUSTER_TOKEN}
+
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+```
+
+> ⚠️ **Persistence guard:** etcd's data dir (`/var/lib/etcd`) **must** be on persistent disk, not tmpfs/ramfs — otherwise the cluster brain is lost on every reboot. The playbooks refuse to run on volatile storage.
+
 Start etcd on all three nodes together (quorum needs 2/3), then verify:
 
 ```bash
+systemctl daemon-reload
 systemctl enable --now etcd   # on all 3, roughly together
+
+# Verify quorum from any node
 ETCDCTL_API=3 etcdctl --endpoints=http://192.168.122.150:2379 endpoint health
 ETCDCTL_API=3 etcdctl --endpoints=http://192.168.122.150:2379 member list
 # All 3 members must show "healthy: true"
+
+# If a member shows "unhealthy": check `journalctl -u etcd -f` on that node, and
+# confirm all three /etc/etcd/etcd.conf files have IDENTICAL ETCD_INITIAL_CLUSTER
+# and ETCD_INITIAL_CLUSTER_TOKEN values (a typo in one breaks the whole quorum).
 ```
+
+> 🔁 **Re-runs never wipe etcd.** Only a fresh bootstrap / DR restore wipes the data dir (equivalent to `etcd_force_reset: true` in the playbooks). Never `rm -rf /var/lib/etcd/*` on a healthy cluster.
+
+> ✅ **Done with etcd?** Phase 8 step 2 re-verifies quorum — run it after Phase 7.
+
+---
 
 ### Phase 3 — Patroni + PostgreSQL (db1, db2, db3)
 
-Create `/etc/patroni/patroni.yml` on each node (only `name` and connect/etcd addresses differ per node):
+> 🔑 **Replace every `CHANGE_ME_*` below with your real passwords before starting** (see §13 for the full mapping to `variables.yaml`). The `name` and the two `connect_address`/etcd host lines change per node.
+
+Create `/etc/patroni/patroni.yml` on **each** node. The structure is the same everywhere; only `name` and the two `connect_address`/etcd host lines change per node.
 
 ```yaml
+# /etc/patroni/patroni.yml  (db1 example)
 namespace: percona_lab
 scope: maruf
 name: db1                       # db2 / db3 on the other nodes
@@ -622,12 +792,21 @@ restapi:
 etcd3:
   hosts: 192.168.122.150:2379,192.168.122.151:2379,192.168.122.152:2379   # ALL etcd endpoints (DCS redundancy)
 
+# Self-fencing: if this Patroni loses DCS quorum / becomes partitioned, it stops
+# feeding the kernel watchdog (softdog) and the host is rebooted — preventing a
+# stale primary from accepting writes (split-brain protection).
+watchdog:
+  mode: automatic
+  device: /dev/watchdog
+  safety_margin: 5
+
 bootstrap:
   dcs:
     ttl: 30
     loop_wait: 10
     retry_timeout: 10
     maximum_lag_on_failover: 1048576
+
     postgresql:
       use_pg_rewind: true
       use_slots: true
@@ -637,13 +816,18 @@ bootstrap:
         max_wal_senders: 10
         max_replication_slots: 20
         wal_log_hints: "on"
+        wal_keep_size: "1GB"
+        logging_collector: "on"
         # max_wal_size is pgtune-calculated dynamically in the playbook (not a fixed 10GB)
-        archive_mode: "off"          # pgBackRest handles archiving
+        archive_mode: "off"
         archive_timeout: 600s
+        # NOTE: no archive_command here — archiving is OFF by default. If you run
+        # pgBackRest (Phase 5), it re-enables archive_mode and sets the pgbackrest
+        # archive-push/archive-get commands.
 
   initdb:
     - encoding: UTF8
-    - data-checksums               # enables corruption detection
+    - data-checksums
 
   pg_hba:
     - host replication replicator 127.0.0.1/32 trust
@@ -651,15 +835,50 @@ bootstrap:
     - host all all 0.0.0.0/0 scram-sha-256
     - host all all ::0/0 scram-sha-256
 
+  users:
+    admin:
+      password: CHANGE_ME_ADMIN
+      options:
+        - createrole
+        - createdb
+    percona:
+      password: CHANGE_ME_PERCONA
+      options:
+        - createrole
+        - createdb
+    pgpool:
+      password: CHANGE_ME_PGPOOL
+      options:
+        - createrole
+        - createdb
+
 postgresql:
+  cluster_name: cluster_1
   listen: 0.0.0.0:5432
   connect_address: 192.168.122.150:5432   # this node's IP
-  data_dir: /postgres/data/16/maruf       # DEBIAN; RHEL: /var/lib/pgsql/16/data/maruf
-  bin_dir: /usr/lib/postgresql/16/bin     # DEBIAN; RHEL: /usr/pgsql-16/bin
+  data_dir: /postgres/data/16/maruf         # DEBIAN PATH — change for RHEL below
+  bin_dir: /usr/lib/postgresql/16/bin      # DEBIAN PATH — change for RHEL below
+  pgpass: /tmp/pgpass0        # Patroni creates this file during bootstrap — you don't create it
   authentication:
-    replication: { username: replicator, password: CHANGE_ME_REPLICATOR }
-    superuser:    { username: postgres,   password: CHANGE_ME_POSTGRES }
-  create_replica_methods: [ basebackup ]
+    replication:
+      username: replicator
+      password: CHANGE_ME_REPLICATOR
+    superuser:
+      username: postgres
+      password: CHANGE_ME_POSTGRES
+  parameters:
+    unix_socket_directories: /var/run/postgresql
+  create_replica_methods:
+    - basebackup
+  basebackup:
+    checkpoint: 'fast'
+
+  # Active switchover signal: on promotion, immediately tell pgpool
+  # (pcp_promote_node on every pgpool node) instead of waiting for sr_check
+  # polling to notice the role change. Patroni reads callbacks from the
+  # postgresql: subsection.
+  callbacks:
+    on_role_change: /usr/local/sbin/pgpool_role_signal.sh
 
 tags:
   nofailover: false
@@ -668,52 +887,286 @@ tags:
   nosync: false
 ```
 
-**Bootstrap order matters — start the primary FIRST:**
+> 📋 **Path differences for `patroni.yml`:**
+> - **RHEL/CentOS:** `data_dir: /var/lib/pgsql/16/data/maruf`, `bin_dir: /usr/pgsql-16/bin`
+> - **Debian/Ubuntu:** `data_dir: /postgres/data/16/maruf`, `bin_dir: /usr/lib/postgresql/16/bin`
+
+#### Enable the softdog watchdog (self-fencing)
 
 ```bash
-# On db1 ONLY — runs initdb, creates the data dir, acquires the leader lock
-systemctl enable --now patroni
-patronictl -c /etc/patroni/patroni.yml list      # db1 should be Leader
+# Load the kernel softdog module + persist across reboots
+modprobe softdog
+echo "softdog" > /etc/modules-load.d/softdog.conf
 
-# Now start replicas — they pg_basebackup from db1 and join as streaming replicas
-systemctl enable --now patroni                   # on db2 and db3
-patronictl -c /etc/patroni/patroni.yml list      # db1 Leader, db2/db3 Streaming, lag 0
+# Give postgres write access to /dev/watchdog (udev rule)
+cat > /etc/udev/rules.d/99-watchdog.rules <<'EOF'
+KERNEL=="watchdog*", MODE="0666"
+EOF
+udevadm control --reload-rules && udevadm trigger
+chmod 666 /dev/watchdog 2>/dev/null || true
+
+# Verify
+ls -l /dev/watchdog
 ```
 
-> 🧠 **Why primary first?** If a replica starts before any primary exists, Patroni would *also* try to bootstrap — two nodes racing to initdb is chaos. The leader lock prevents a real split-brain, but starting in order is clean and predictable.
+#### Deploy the supporting scripts
+
+```bash
+# 1. wait_for_etcd.sh — Patroni ExecStartPre: wait until at least one etcd
+#    endpoint accepts connections before starting (dependency-free TCP probe).
+cat > /usr/local/sbin/wait_for_etcd.sh <<'EOF'
+#!/bin/bash
+ENDPOINTS="$1"
+[ -z "$ENDPOINTS" ] && ENDPOINTS="192.168.122.150:2379,192.168.122.151:2379,192.168.122.152:2379"
+TIMEOUT=90
+wait_for_etcd() {
+  local ep host port
+  for ep in $(echo "$ENDPOINTS" | tr ',' ' '); do
+    host="${ep%:*}"; port="${ep##*:}"
+    if timeout 2 bash -c "</dev/tcp/$host/$port" 2>/dev/null; then return 0; fi
+  done
+  return 1
+}
+for i in $(seq 1 "$TIMEOUT"); do
+  if wait_for_etcd; then echo "$(date): etcd reachable after ${i}s"; exit 0; fi
+  sleep 1
+done
+echo "ERROR: etcd not reachable after ${TIMEOUT}s" >&2
+exit 1
+EOF
+chmod 0755 /usr/local/sbin/wait_for_etcd.sh
+
+# 2. pgpool_role_signal.sh — Patroni on_role_change callback: on promotion,
+#    immediately run pcp_promote_node on every pgpool node (closes the ~4 min
+#    switchover detection gap). This file ships in the repository at
+#    files/pgpool_role_signal.sh — run the commands below from the REPO ROOT
+#    (the directory you cloned the repo into — see the §9 intro):
+cd ~/patroni-pgpool-ansible   # or wherever you cloned the repo
+cp files/pgpool_role_signal.sh /usr/local/sbin/pgpool_role_signal.sh
+chown postgres:postgres /usr/local/sbin/pgpool_role_signal.sh
+chmod 0755 /usr/local/sbin/pgpool_role_signal.sh
+#    (If you do NOT have the repo, skip this step — the cluster still works,
+#    but clean switchovers fall back to the slower ~4 min sr_check polling.)
+```
+
+#### Initialize PostgreSQL + systemd unit
+
+##### RHEL / CentOS / Stream 9
+
+```bash
+# Data directory will be created by Patroni on bootstrap
+mkdir -p /var/lib/pgsql/16 /etc/patroni
+chown -R postgres:postgres /var/lib/pgsql
+
+# systemd unit (Patroni binary at /usr/bin/patroni)
+cat > /etc/systemd/system/patroni.service <<'EOF'
+[Unit]
+Description=Runners to orchestrate a high-availability PostgreSQL
+After=syslog.target network-online.target etcd.service
+Wants=network-online.target
+Requires=etcd.service   # etcd is co-located on this node
+
+[Service]
+Type=simple
+User=postgres
+Group=postgres
+ExecStartPre=/usr/local/sbin/wait_for_etcd.sh
+ExecStart=/usr/bin/patroni /etc/patroni/patroni.yml
+ExecReload=/bin/kill -s HUP $MAINPID
+KillMode=process
+TimeoutSec=30
+Restart=on-failure
+RestartSec=15s
+# Never let systemd give up on Patroni - it must retry forever
+StartLimitIntervalSec=0
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+```
+
+##### Debian / Ubuntu
+
+```bash
+# Create the cluster with pg_createcluster (on PRIMARY ONLY - db1)
+mkdir -p /postgres/data/16 /etc/patroni
+chown -R postgres:postgres /postgres
+
+# On PRIMARY (db1) only:
+pg_createcluster 16 maruf -d /postgres/data/16/maruf
+
+# Stop it so Patroni can take over
+pg_ctlcluster 16 maruf stop
+
+# systemd unit (Patroni binary at /bin/patroni)
+cat > /etc/systemd/system/patroni.service <<'EOF'
+[Unit]
+Description=Runners to orchestrate a high-availability PostgreSQL
+After=syslog.target network-online.target etcd.service
+Wants=network-online.target
+Requires=etcd.service   # etcd is co-located on this node
+
+[Service]
+Type=simple
+User=postgres
+Group=postgres
+ExecStartPre=/usr/local/sbin/wait_for_etcd.sh
+ExecStart=/bin/patroni /etc/patroni/patroni.yml
+ExecReload=/bin/kill -s HUP $MAINPID
+KillMode=process
+TimeoutSec=30
+Restart=on-failure
+RestartSec=15s
+# Never let systemd give up on Patroni - it must retry forever
+StartLimitIntervalSec=0
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+```
+
+#### Bootstrap the cluster — start the primary FIRST
+
+```bash
+# On db1 ONLY — this creates the data directory and makes db1 the leader
+systemctl enable --now patroni
+
+# Wait ~30 seconds for initdb + leader lock
+patronictl -c /etc/patroni/patroni.yml list
+# db1 should appear as Leader
+
+# Now start replicas — db2, db3
+systemctl enable --now patroni
+
+# Wait ~1-2 minutes for pg_basebackup + catch-up
+patronictl -c /etc/patroni/patroni.yml list
+# db1 Leader, db2 Streaming, db3 Streaming, lag 0
+```
+
+> 🧠 **Why primary first?** If you start a replica before any primary exists, Patroni would *also* try to bootstrap — two nodes racing to initdb is chaos. The leader lock in etcd prevents a real split-brain, but starting in order is clean and predictable.
+
+> ✅ **Validate:** `patroni --validate-config /etc/patroni/patroni.yml` on each node before starting.
+
+> ✅ **Done with Patroni?** Phase 8 step 1 re-checks the cluster — run it after Phase 7.
+
+---
 
 ### Phase 4 — pgpool-II + Watchdog + VIP (db1, db2, db3)
 
-The full `pgpool.conf` is long; here is the watchdog-relevant essence. **Config differs by distro**: RHEL uses pgpool-II 4.7 with a separate `pgpool_watchdog.conf`; Debian also runs pgpool-II 4.7 (from PGDG) with watchdog params **inline** in `pgpool.conf`.
+> 🔑 **Replace every `CHANGE_ME_*` below with the same passwords you used in Phase 3** (`CHANGE_ME_HEALTH` = the `pgpool` user's password, `CHANGE_ME_WD_AUTH` = `watchdog_authkey`, etc. — see §13). The `wd_authkey` must be **identical on all three nodes**.
+
+> 📋 **Config directory and package version differences:**
+> - **RHEL/CentOS:** `/etc/pgpool-II`, pgpool-II 4.7 (Percona package), watchdog in **separate `pgpool_watchdog.conf`**
+> - **Debian/Ubuntu:** `/etc/pgpool2`, pgpool-II 4.7 (PGDG repo), watchdog **inline in `pgpool.conf`**
+
+#### RHEL/CentOS (pgpool-II 4.7) — Separate Watchdog Config
 
 ```ini
-# Core pgpool.conf (both distros; key lines)
+# /etc/pgpool-II/pgpool.conf  (db1 example)
 listen_addresses = '*'
 port = 9999
+socket_dir = '/var/run/postgresql'      # this is why the mkdir step below also chowns /var/run/postgresql
+pcp_listen_addresses = '*'
+pcp_port = 9898
+pcp_socket_dir = '/var/run/postgresql'  # same — must be writable by postgres
 
-backend_hostname0 = '192.168.122.150'   # db1
-backend_hostname1 = '192.168.122.151'   # db2
-backend_hostname2 = '192.168.122.152'   # db3
-# each backend: backend_port0/1/2 = 5432, backend_weight = 1,
-# backend_data_directory = the node's pg data dir, backend_flag = 'ALLOW_TO_FAILOVER'
+# Backend nodes (Patroni-managed PostgreSQL instances)
+backend_hostname0 = '192.168.122.150'
+backend_port0 = 5432
+backend_weight0 = 1
+backend_data_directory0 = '/var/lib/pgsql/16/data/maruf'   # RHEL PATH
+backend_flag0 = 'ALLOW_TO_FAILOVER'
 
+backend_hostname1 = '192.168.122.151'
+backend_port1 = 5432
+backend_weight1 = 1
+backend_data_directory1 = '/var/lib/pgsql/16/data/maruf'   # RHEL PATH
+backend_flag1 = 'ALLOW_TO_FAILOVER'
+
+backend_hostname2 = '192.168.122.152'
+backend_port2 = 5432
+backend_weight2 = 1
+backend_data_directory2 = '/var/lib/pgsql/16/data/maruf'   # RHEL PATH
+backend_flag2 = 'ALLOW_TO_FAILOVER'
+
+# Authentication
+enable_pool_hba = on
+pool_passwd = 'pool_passwd'
+authentication_timeout = 60
+ssl = off
+
+# Load balancing
+load_balance_mode = on
+ignore_leading_white_space = on
+black_function_list = 'nextval,setval,lastval,currval'
+allow_sql_comments = off
+
+# Master/slave mode (streaming replication with Patroni)
+master_slave_mode = on
+master_slave_sub_mode = 'stream'
+
+# Health checks
 health_check_period = 5
 health_check_timeout = 10
 health_check_user = 'pgpool'
-sr_check_period = 3                    # tightened from 10 by this repo (safety net)
+health_check_password = 'CHANGE_ME_HEALTH'
+health_check_database = 'postgres'
+health_check_max_retries = 3
+health_check_retry_delay = 1
+connect_timeout = 10
+
+# Streaming replication check (primary detection)
+sr_check_period = 3
 sr_check_user = 'pgpool'
+sr_check_password = 'CHANGE_ME_HEALTH'
+sr_check_database = 'postgres'
 delay_threshold = 10000000
 
-pcp_listen_addresses = '*'
-pcp_port = 9898
+# Failover / failback
+failover_command = '/etc/pgpool-II/failover.sh %d %h %p %D %m %H %M %P %r %R'
+failback_command = ''
+follow_master_command = '/etc/pgpool-II/follow_master.sh %d %h %p %D %m %H %M %P %r %R'
+
+# Pooling (production tuned)
+num_init_children = 64
+max_pool = 4
+child_life_time = 3600
+child_max_connections = 1000
+connection_life_time = 0
+client_idle_limit = 300
+reset_query_list = 'ABORT; DISCARD ALL'
+
+# Logging
+log_destination = 'stderr'
+log_line_prefix = '%t [%p]: [%l-1] user=%u,db=%d,app=%a,client=%h '
+log_connections = on
+log_hostname = off
+log_statement = 'ddl'
+log_per_node_statement = on
+log_standby_delay = 'always'
+log_min_messages = 'info'
+
+# File locations
+pid_file_name = '/var/run/pgpool/pgpool.pid'
+logdir = '/var/log/pgpool'
+
+# Failover settings
+failover_on_backend_error = on
+search_primary_node_timeout = 10
 ```
 
-Watchdog (RHEL 4.7 example, `pgpool_watchdog.conf`):
+And the watchdog section in **separate `pgpool_watchdog.conf`** (4.7 parameter names):
 
 ```ini
+# /etc/pgpool-II/pgpool_watchdog.conf (db1 example)
 use_watchdog = on
 wd_lifecheck_method = heartbeat
 wd_monitoring_interfaces_list = 'eth0'
+
 # Watchdog nodes — indexed tuples, ALL 3 on EVERY node (Pgpool 4.7 format)
 hostname0 = '192.168.122.150'
 wd_port0 = 9000
@@ -724,21 +1177,25 @@ pgpool_port1 = 9999
 hostname2 = '192.168.122.152'
 wd_port2 = 9000
 pgpool_port2 = 9999
+
 # Local node priority + auth key (unindexed in 4.7)
 # wd_priority is computed per node as wd_priority_base + (3 - node_index):
 # db1=3, db2=2, db3=1 (this is the db1 example)
 wd_priority = 3
 wd_authkey = 'CHANGE_ME_WD_AUTH'
+
 # Exit pgpool if the watchdog loses quorum (prevents split-brain VIP)
 wd_quorum_exit = on
-# Heartbeat lifecheck (heartbeat_port MUST differ from wd_port 9000)
+
+# Heartbeat (4.7 names: heartbeat_hostname, heartbeat_port, heartbeat_device)
 heartbeat_hostname0 = '192.168.122.151'
 heartbeat_port0 = 9694
 heartbeat_device0 = 'eth0'
 heartbeat_hostname1 = '192.168.122.152'
 heartbeat_port1 = 9694
 heartbeat_device1 = 'eth0'
-# Virtual IP (VIP) management
+
+# Virtual IP — only active on the watchdog leader
 delegate_ip = '192.168.122.200'
 if_cmd_path = '/usr/sbin'
 if_up_cmd = '/usr/sbin/ip addr add 192.168.122.200/24 dev eth0 label eth0:pgpool'
@@ -747,68 +1204,707 @@ arping_path = '/usr/sbin'
 arping_cmd = '/usr/sbin/arping -U 192.168.122.200 -w 1 -I eth0'
 ```
 
-> 📋 **Debian vs RHEL parameter differences:** Both distros run pgpool-II 4.7 and use the same indexed watchdog names (`hostnameN`, `wd_portN`, `pgpool_portN`, `heartbeat_hostnameN` / `heartbeat_portN` / `heartbeat_deviceN`, unindexed `wd_priority` / `wd_authkey`). The only differences: Debian keeps watchdog params **inline** in `pgpool.conf` and uses `delegate_IP` (uppercase); RHEL uses a separate `pgpool_watchdog.conf` and `delegate_ip` (lowercase).
+#### Debian/Ubuntu (pgpool-II 4.7) — Inline Watchdog Config
 
-Per node: write the node id (`0`/`1`/`2` → `/etc/pgpool-II/pgpool_node_id` on RHEL, `/etc/pgpool2/pgpool_node_id` on Debian), the sudoers entry for the VIP (`postgres ALL=(ALL) NOPASSWD: /usr/sbin/ip, /usr/sbin/arping`), the PCP passfile (`pcp.conf` — MD5-hashed via Ansible, not `pg_md5`), and `pool_passwd` (plaintext works with SCRAM; perms 0640). Deploy the Patroni-aware `failover.sh` / `follow_master.sh` scripts (complete versions are inline in `04_Configure_Pgpool.yml`), then start pgpool on **all three nodes**:
+First install pgpool-II 4.7 from PGDG (pinned, matching the playbooks):
 
 ```bash
-systemctl enable --now pgpool       # RHEL; Debian: pgpool2
-pcp_watchdog_info -h localhost -p 9898 -U pgpool_pcp -w    # one node = LEADER, owns the VIP
-ip addr show eth0 | grep 192.168.122.200                   # verify the VIP is claimed
+# On each DB node — install pgpool-II 4.7.2 from PGDG (repo added in Phase 1)
+apt install -y pgpool2=4.7.2-1.pgdg* libpgpoolpcp3=4.7.2-1.pgdg* postgresql-16-pgpool2=4.7.2-1.pgdg*
 ```
+
+```ini
+# /etc/pgpool2/pgpool.conf  (db1 example — watchdog INLINE)
+listen_addresses = '*'
+port = 9999
+socket_dir = '/var/run/postgresql'      # this is why the mkdir step below also chowns /var/run/postgresql
+pcp_listen_addresses = '*'
+pcp_port = 9898
+pcp_socket_dir = '/var/run/postgresql'  # same — must be writable by postgres
+
+# Backend nodes
+backend_hostname0 = '192.168.122.150'
+backend_port0 = 5432
+backend_weight0 = 1
+backend_data_directory0 = '/postgres/data/16/maruf'   # DEBIAN PATH
+backend_flag0 = 'ALLOW_TO_FAILOVER'
+
+backend_hostname1 = '192.168.122.151'
+backend_port1 = 5432
+backend_weight1 = 1
+backend_data_directory1 = '/postgres/data/16/maruf'   # DEBIAN PATH
+backend_flag1 = 'ALLOW_TO_FAILOVER'
+
+backend_hostname2 = '192.168.122.152'
+backend_port2 = 5432
+backend_weight2 = 1
+backend_data_directory2 = '/postgres/data/16/maruf'   # DEBIAN PATH
+backend_flag2 = 'ALLOW_TO_FAILOVER'
+
+# Authentication
+enable_pool_hba = on
+pool_passwd = 'pool_passwd'
+authentication_timeout = 60
+ssl = off
+
+# Load balancing
+load_balance_mode = on
+ignore_leading_white_space = on
+black_function_list = 'nextval,setval,lastval,currval'
+allow_sql_comments = off
+
+# Master/slave mode
+master_slave_mode = on
+master_slave_sub_mode = 'stream'
+
+# Health checks
+health_check_period = 5
+health_check_timeout = 10
+health_check_user = 'pgpool'
+health_check_password = 'CHANGE_ME_HEALTH'
+health_check_database = 'postgres'
+health_check_max_retries = 3
+health_check_retry_delay = 1
+connect_timeout = 10
+
+# Streaming replication check
+sr_check_period = 3
+sr_check_user = 'pgpool'
+sr_check_password = 'CHANGE_ME_HEALTH'
+sr_check_database = 'postgres'
+delay_threshold = 10000000
+
+# Failover / failback
+failover_command = '/etc/pgpool2/failover.sh %d %h %p %D %m %H %M %P %r %R'
+failback_command = ''
+follow_master_command = '/etc/pgpool2/follow_master.sh %d %h %p %D %m %H %M %P %r %R'
+
+# Pooling
+num_init_children = 64
+max_pool = 4
+child_life_time = 3600
+child_max_connections = 1000
+connection_life_time = 0
+client_idle_limit = 300
+reset_query_list = 'ABORT; DISCARD ALL'
+
+# Logging
+log_destination = 'stderr'
+log_line_prefix = '%t [%p]: [%l-1] user=%u,db=%d,app=%a,client=%h '
+log_connections = on
+log_hostname = off
+log_statement = 'ddl'
+log_per_node_statement = on
+log_standby_delay = 'always'
+log_min_messages = 'info'
+
+# File locations
+pid_file_name = '/var/run/pgpool/pgpool2.pid'
+logdir = '/var/log/pgpool2'
+
+# Failover settings
+failover_on_backend_error = on
+search_primary_node_timeout = 10
+
+# Watchdog (INLINE in pgpool.conf — 4.7 parameter names)
+use_watchdog = on
+wd_lifecheck_method = 'heartbeat'
+wd_monitoring_interfaces_list = 'enp3s0'
+
+# Watchdog nodes (indexed: 0,1,2 — must list ALL nodes)
+hostname0 = '192.168.122.150'
+wd_port0 = 9000
+pgpool_port0 = 9999
+hostname1 = '192.168.122.151'
+wd_port1 = 9000
+pgpool_port1 = 9999
+hostname2 = '192.168.122.152'
+wd_port2 = 9000
+pgpool_port2 = 9999
+
+# Local node priority + auth key (unindexed in 4.7)
+# wd_priority is computed per node as wd_priority_base + (3 - node_index):
+# db1=3, db2=2, db3=1 (this is the db1 example)
+wd_priority = 3
+wd_authkey = 'CHANGE_ME_WD_AUTH'
+
+# Exit pgpool if the watchdog loses quorum (prevents split-brain VIP)
+wd_quorum_exit = on
+
+# Heartbeat (4.7 names: heartbeat_hostname, heartbeat_port, heartbeat_device)
+heartbeat_hostname0 = '192.168.122.151'
+heartbeat_port0 = 9694
+heartbeat_device0 = 'enp3s0'
+heartbeat_hostname1 = '192.168.122.152'
+heartbeat_port1 = 9694
+heartbeat_device1 = 'enp3s0'
+
+# Virtual IP — only active on the watchdog leader
+delegate_IP = '192.168.122.200'
+if_cmd_path = '/usr/sbin'
+if_up_cmd = '/usr/sbin/ip addr add 192.168.122.200/24 dev enp3s0 label enp3s0:pgpool'
+if_down_cmd = '/usr/sbin/ip addr del 192.168.122.200/24 dev enp3s0'
+arping_path = '/usr/sbin'
+arping_cmd = '/usr/sbin/arping -U 192.168.122.200 -w 1 -I enp3s0'
+```
+
+> ⚠️ **`enp3s0` is an example NIC name.** Check your actual interface with `ip link` (Debian 12 commonly uses `enp3s0` or `enp1s0`, but it can be `ens18`, `eth0`, etc.). Change **every** `enp3s0` in this file — `wd_monitoring_interfaces_list`, `heartbeat_device0/1`, and `if_up_cmd`/`if_down_cmd`/`arping_cmd` — or the watchdog heartbeats will silently fail and the VIP will never form.
+
+> 🔑 **Debian vs RHEL parameter differences (both 4.7):**
+> | 4.7 (CentOS, separate file) | 4.7 (Debian, inline) |
+> |-----------------------------|------------------------|
+> | `delegate_ip` | `delegate_IP` (uppercase) |
+> | `pgpool_watchdog.conf` | inline in `pgpool.conf` |
+> | (all other watchdog params identical) | |
+
+#### Per-node files (identical on both distros except config dir)
+
+```bash
+# Create the pgpool log, pid, and socket directories (pgpool will not start
+# without them). RHEL: /var/log/pgpool + /var/run/pgpool; Debian: /var/log/pgpool2.
+mkdir -p /var/log/pgpool /var/run/pgpool /var/run/postgresql   # RHEL
+# mkdir -p /var/log/pgpool2 /var/run/pgpool /var/run/postgresql  # Debian
+chown -R postgres:postgres /var/log/pgpool /var/run/pgpool /var/run/postgresql   # RHEL
+# chown -R postgres:postgres /var/log/pgpool2 /var/run/pgpool /var/run/postgresql  # Debian
+
+# db1 → 0, db2 → 1, db3 → 2
+echo -n "0" > /etc/pgpool-II/pgpool_node_id    # RHEL path
+# echo -n "0" > /etc/pgpool2/pgpool_node_id    # Debian path
+
+# postgres needs to raise the VIP → sudoers entry
+cat > /etc/sudoers.d/pgpool-vip <<'EOF'
+postgres ALL=(ALL) NOPASSWD: /usr/sbin/ip, /usr/sbin/arping
+EOF
+chmod 440 /etc/sudoers.d/pgpool-vip
+```
+
+> 📋 **Config dir for these files:**
+> - **RHEL/CentOS:** `/etc/pgpool-II/`
+> - **Debian/Ubuntu:** `/etc/pgpool2/`
+
+#### Auth files: pool_passwd (plaintext for SCRAM), pcp.conf (MD5), pool_hba.conf
+
+```bash
+# pool_passwd — PLAINTEXT passwords (PostgreSQL 16 + pgpool 4.7 uses SCRAM-SHA-256)
+cat > /etc/pgpool-II/pool_passwd <<'EOF'
+pgpool_admin:CHANGE_ME_PGPOOL_ADMIN
+pgpool:CHANGE_ME_PGPOOL
+postgres:CHANGE_ME_POSTGRES
+EOF
+
+# pcp.conf — MD5-hashed password (pgpool 4.x). Use the Ansible hash('md5') filter
+# (not shell pg_md5) so passwords with shell metacharacters like '$' hash correctly.
+# Manual alternative:  pg_md5 -p -u pgpool_pcp
+echo "pgpool_pcp:$(printf '%s' 'CHANGE_ME_PCP' | md5sum | awk '{print $1}')" > /etc/pgpool-II/pcp.conf
+
+# pool_hba.conf — governs client auth through pgpool (scram, no hostssl)
+cat > /etc/pgpool-II/pool_hba.conf <<'EOF'
+# TYPE  DATABASE  USER  ADDRESS          METHOD
+local   all       all                     trust
+host    all       all   127.0.0.1/32      scram-sha-256
+host    all       all   192.168.122.0/24  scram-sha-256
+host    all       all   0.0.0.0/0         scram-sha-256
+EOF
+
+# .pcppass — plaintext so pcp_* commands run non-interactively
+cat > /etc/pgpool-II/.pcppass <<'EOF'
+*:9898:pgpool_pcp:CHANGE_ME_PCP
+EOF
+
+chown postgres:postgres /etc/pgpool-II/pool_passwd /etc/pgpool-II/pcp.conf \
+  /etc/pgpool-II/pool_hba.conf /etc/pgpool-II/.pcppass
+chmod 0640 /etc/pgpool-II/pool_passwd /etc/pgpool-II/pcp.conf /etc/pgpool-II/pool_hba.conf
+chmod 0600 /etc/pgpool-II/.pcppass
+```
+
+> 📋 **Config dir for these files:** RHEL `/etc/pgpool-II/`, Debian `/etc/pgpool2/`.
+
+#### Create the pgpool users in PostgreSQL (on the current primary)
+
+```bash
+# On the current Patroni primary (db1 initially) — as the postgres user
+su - postgres -c "psql" <<'SQL'
+DO $body$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'pgpool_admin') THEN
+    CREATE ROLE pgpool_admin WITH LOGIN SUPERUSER PASSWORD 'CHANGE_ME_PGPOOL_ADMIN';
+  ELSE
+    ALTER ROLE pgpool_admin WITH LOGIN SUPERUSER PASSWORD 'CHANGE_ME_PGPOOL_ADMIN';
+  END IF;
+END
+$body$;
+
+DO $body$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'pgpool_pcp') THEN
+    CREATE ROLE pgpool_pcp WITH LOGIN SUPERUSER PASSWORD 'CHANGE_ME_PCP';
+  ELSE
+    ALTER ROLE pgpool_pcp WITH LOGIN SUPERUSER PASSWORD 'CHANGE_ME_PCP';
+  END IF;
+END
+$body$;
+
+DO $body$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'pgpool') THEN
+    CREATE ROLE pgpool WITH LOGIN PASSWORD 'CHANGE_ME_PGPOOL';
+  ELSE
+    ALTER ROLE pgpool WITH LOGIN PASSWORD 'CHANGE_ME_PGPOOL';
+  END IF;
+END
+$body$;
+SQL
+```
+
+> 💡 The `pgpool` health-check user is already created by Patroni's `bootstrap.users` block (Phase 3); the `pgpool_admin` and `pgpool_pcp` roles are created here.
+
+#### Deploy the Patroni-aware failover scripts
+
+These scripts are what make pgpool follow Patroni's leader after a failover. The versions below are **functional** (they poll Patroni, map the new leader to a pgpool backend node id, and re-attach it). On Debian, change `/etc/pgpool-II` → `/etc/pgpool2` and `/var/log/pgpool` → `/var/log/pgpool2` inside the scripts.
+
+> ✅ **Prerequisite check:** `failover.sh` uses `jq` to parse `patronictl` output. Verify it is installed before continuing: `command -v jq` (RHEL installs it in Phase 1; Debian now does too). If it prints nothing, install it: `apt install -y jq` (Debian) or `dnf install -y jq` (RHEL).
+
+```bash
+# /etc/pgpool-II/failover.sh — on backend failover, wait for Patroni to elect a
+# new leader, map its IP to a pgpool backend node_id, and pcp_attach_node it.
+cat > /etc/pgpool-II/failover.sh <<'EOF'
+#!/bin/bash
+# Failover script for Pgpool-II with Patroni (runs as postgres user).
+# Re-attaches the new Patroni primary so pgpool routes writes correctly.
+
+FAILED_NODE_ID=$1
+FAILED_NODE_HOST=$2
+FAILED_NODE_PORT=$3
+FAILED_NODE_DATA=$4
+NEW_MASTER_ID=$5
+NEW_MASTER_HOST=$6
+NEW_MASTER_PORT=$7
+OLD_MASTER_ID=$8
+NEW_MASTER_DATA=$9
+OLD_MASTER_DATA=${10}
+
+LOG_FILE="/var/log/pgpool/failover.log"
+PATRONI_CONFIG="/etc/patroni/patroni.yml"
+PCP_USER="pgpool_pcp"
+PCP_PORT=9898
+
+exec >> "$LOG_FILE" 2>&1
+echo "$(date): Failover triggered - failed node $FAILED_NODE_ID ($FAILED_NODE_HOST), new master $NEW_MASTER_ID ($NEW_MASTER_HOST)"
+
+# Wait for Patroni to complete leader election (etcd sync). Skip any result
+# whose Host is empty or equals the failed node.
+NEW_LEADER=""
+NEW_LEADER_IP=""
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 5
+    NEW_LEADER=$(patronictl -c $PATRONI_CONFIG list -f json 2>/dev/null | jq -r '.[] | select(.Role=="Leader") | .Member')
+    NEW_LEADER_IP=$(patronictl -c $PATRONI_CONFIG list -f json 2>/dev/null | jq -r '.[] | select(.Role=="Leader") | .Host')
+    if [ -n "$NEW_LEADER" ] && [ "$NEW_LEADER" != "null" ] && \
+       [ -n "$NEW_LEADER_IP" ] && [ "$NEW_LEADER_IP" != "null" ] && \
+       [ "$NEW_LEADER_IP" != "$FAILED_NODE_HOST" ]; then
+        echo "$(date): Leader candidate after poll $attempt: $NEW_LEADER ($NEW_LEADER_IP)"
+        break
+    fi
+    NEW_LEADER=""
+    NEW_LEADER_IP=""
+done
+
+if [ -z "$NEW_LEADER" ]; then
+    echo "$(date): ERROR - could not determine new Patroni leader after 50s"
+    exit 1
+fi
+
+# Map leader IP -> node id using pgpool.conf backend_hostname entries
+NODE_ID=""
+for idx in 0 1 2 3 4 5; do
+    B_HOST=$(grep -E "^backend_hostname$idx\s*=" /etc/pgpool-II/pgpool.conf | sed -E "s/.*=\s*'([^']+)'.*/\1/")
+    if [ -n "$B_HOST" ] && [ "$B_HOST" = "$NEW_LEADER_IP" ]; then
+        NODE_ID=$idx
+        break
+    fi
+done
+
+if [ -z "$NODE_ID" ]; then
+    echo "$(date): ERROR - could not map leader $NEW_LEADER ($NEW_LEADER_IP) to a pgpool backend node id"
+    exit 1
+fi
+
+echo "$(date): Attaching node $NODE_ID ($NEW_LEADER) as primary"
+PCPPASSFILE=/etc/pgpool-II/.pcppass pcp_attach_node -h localhost -U $PCP_USER -p $PCP_PORT $NODE_ID
+
+exit 0
+EOF
+
+# /etc/pgpool-II/follow_master.sh — on primary change, log the event (Patroni
+# already handles re-following).
+cat > /etc/pgpool-II/follow_master.sh <<'EOF'
+#!/bin/bash
+LOG_FILE="/var/log/pgpool/failover.log"
+exec >> "$LOG_FILE" 2>&1
+echo "$(date): Follow master triggered - new master $5 ($6)"
+exit 0
+EOF
+
+chmod +x /etc/pgpool-II/failover.sh /etc/pgpool-II/follow_master.sh
+chown postgres:postgres /etc/pgpool-II/failover.sh /etc/pgpool-II/follow_master.sh
+```
+
+> 📄 **Optional hardening:** the repository's `04_Configure_Pgpool.yml` also ships a `reattach_nodes.sh` + `pgpool-reattach.timer` that periodically re-attach recovered backends and correct routing-role mismatches. It is optional — copy it from the playbook if you want it.
+
+#### systemd override (VIP capabilities + fast stop + self-heal)
+
+> ⚠️ **The override differs by distro.** RHEL runs pgpool as `root` (the watchdog heartbeat needs euid=0 for `SO_BINDTODEVICE`); Debian runs it as `postgres`. Use the correct block below.
+
+```bash
+# RHEL/CentOS — service is `pgpool`, run as root:
+mkdir -p /etc/systemd/system/pgpool.service.d
+cat > /etc/systemd/system/pgpool.service.d/override.conf <<'EOF'
+[Unit]
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Restart=always
+RestartSec=5
+User=root
+Group=root
+# Allow pgpool to manage the VIP via ip/arping
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE
+# Watchdog ignores SIGTERM during shutdown - force fast stop
+TimeoutStopSec=3
+SendSIGKILL=yes
+EOF
+systemctl daemon-reload
+```
+
+```bash
+# Debian/Ubuntu — service is `pgpool2`, run as postgres (NO User=/Group= lines):
+mkdir -p /etc/systemd/system/pgpool2.service.d
+cat > /etc/systemd/system/pgpool2.service.d/override.conf <<'EOF'
+[Unit]
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Restart=always
+RestartSec=5
+# Allow pgpool to manage the VIP via ip/arping
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE
+# Watchdog ignores SIGTERM during shutdown - force fast stop
+TimeoutStopSec=3
+SendSIGKILL=yes
+EOF
+systemctl daemon-reload
+```
+
+#### Start pgpool on all three nodes
+
+```bash
+# RHEL/CentOS:
+systemctl enable --now pgpool
+
+# Debian/Ubuntu:
+systemctl enable --now pgpool2
+
+# Verify watchdog + VIP from any node
+PCPPASSFILE=/etc/pgpool-II/.pcppass pcp_watchdog_info -v -h localhost -p 9898 -U pgpool_pcp -w
+# One node is "LEADER" and owns 192.168.122.200
+ip addr show eth0 | grep 192.168.122.200    # RHEL (or your NIC)
+# ip addr show enp3s0 | grep 192.168.122.200  # Debian (predictable NIC name)
+```
+
+> 🔁 **Auto-reattach (optional):** the playbooks also deploy a `pgpool-reattach.timer` that periodically re-attaches recovered backend nodes and corrects routing-role mismatches. It is optional — copy `reattach_nodes.sh` + the timer unit from `04_Configure_Pgpool.yml` if you want it.
+
+> ✅ **Done with pgpool?** Phase 8 steps 3–4 re-verify the watchdog/VIP and the connection through it — run them after Phase 7.
+
+---
 
 ### Phase 5 — pgBackRest (backup node `.153` + PG nodes)
 
+> 📋 **Postgres user home:**
+> - **RHEL/CentOS:** `/var/lib/pgsql`
+> - **Debian/Ubuntu:** `/var/lib/postgresql`
+
 ```bash
-# On the backup node
-mkdir -p /postgres/pgbackup && chown -R postgres:postgres /postgres
-# SSH key exchange (as postgres user): backup node ↔ each PG node, both directions
+# On the backup node (.153)
+mkdir -p /postgres/pgbackup
+chown -R postgres:postgres /postgres
+
+# SSH key exchange: backup node ↔ each PG node (as postgres user)
+# 1. On backup node:  sudo -iu postgres ssh-keygen -t rsa -b 4096
+# 2. Copy key to each PG node:  sudo -iu postgres ssh-copy-id postgres@db1 (etc.)
+#    NOTE: ssh-copy-id prompts for the postgres user's password on the target.
+#    On a fresh install the postgres account may be locked — set a temporary
+#    password first (e.g.  sudo passwd postgres  on each PG node) or the copy
+#    will fail.
+# 3. Also allow postgres@dbX to SSH into the backup node (for archiving)
 
 # /etc/pgbackrest.conf on the BACKUP node
+cat > /etc/pgbackrest.conf <<'EOF'
 [global]
 repo1-path = /postgres/pgbackup
 repo1-retention-archive-type = full
 repo1-retention-full = 1
+process-max = 12
+log-level-console = info
+log-level-file = info
+start-fast = y
+delta = y
+backup-standby = y
+protocol-timeout = 30
+
 [maruf]
 pg1-host = db1                          # hostname (the playbook uses node fqdn)
 pg1-host-user = postgres
-pg1-path = /postgres/data/16/maruf      # or RHEL path
 pg1-port = 5432
+pg1-path = /postgres/data/16/maruf      # DEBIAN PATH — change for RHEL
+pg1-socket-path = /var/run/postgresql
+pg2-host = db2
+pg2-host-user = postgres
+pg2-port = 5432
+pg2-path = /postgres/data/16/maruf
+pg2-socket-path = /var/run/postgresql
+pg3-host = db3
+pg3-host-user = postgres
+pg3-port = 5432
+pg3-path = /postgres/data/16/maruf
+pg3-socket-path = /var/run/postgresql
+EOF
 
-# On each PG node (client only, for archiving)
+# /etc/pgbackrest.conf on each PG NODE (client only, for archiving)
+cat > /etc/pgbackrest.conf <<'EOF'
 [global]
 repo1-host = db-backup                  # hostname of the backup node
 repo1-host-user = postgres
+process-max = 16
+log-level-console = info
+log-level-file = debug
 protocol-timeout = 30                   # fail fast on a hung SSH session
-[maruf]
-pg1-path = /postgres/data/16/maruf
 
-# Create the stanza, then the first full backup (on the backup node)
+[maruf]
+pg1-path = /postgres/data/16/maruf      # DEBIAN PATH — change for RHEL
+EOF
+```
+
+> 📋 **pgBackRest `pg1-path` values:**
+> - **RHEL/CentOS:** `/var/lib/pgsql/16/data/maruf`
+> - **Debian/Ubuntu:** `/postgres/data/16/maruf`
+
+> 🔒 **Mask the unused server daemon:** this stack is SSH-based (no pgBackRest TLS daemon). Mask the unit so it can never start: `systemctl mask pgbackrest` (only if a unit file exists — the Debian package ships none).
+
+#### Enable archiving in Patroni FIRST (for PITR)
+
+> ⚠️ **Do this BEFORE the first backup.** A backup taken before archiving is enabled cannot be used for point-in-time recovery — it has no WAL archive chain to replay. The order below matters.
+
+```bash
+# On the primary, re-enable archiving and point it at pgBackRest
+# NOTE: the archive path below is the DEBIAN data dir. On RHEL use
+# /var/lib/pgsql/16/data/maruf/pg_wal/%f instead.
+patronictl -c /etc/patroni/patroni.yml edit-config \
+  -s postgresql.parameters.archive_mode=on \
+  -s 'postgresql.parameters.archive_command="pgbackrest --stanza=maruf archive-push /postgres/data/16/maruf/pg_wal/%f"' \
+  -s 'postgresql.recovery_conf.restore_command="timeout 60 pgbackrest --config=/etc/pgbackrest.conf --stanza=maruf archive-get %f %p"' \
+  --force
+
+# Restart Patroni to apply
+patronictl -c /etc/patroni/patroni.yml restart maruf --force
+```
+
+Now create the stanza and take the first full backup (on the backup node):
+
+```bash
 sudo -iu postgres pgbackrest --stanza=maruf stanza-create
 sudo -iu postgres pgbackrest --stanza=maruf --type=full backup
 sudo -iu postgres pgbackrest --stanza=maruf info
 ```
 
-> Archiving must be in place **before** the first backup for a complete point-in-time-recovery chain.
+---
 
 ### Phase 6 — PMM (optional, backup node `.153` + PG nodes) — disabled by policy
 
 > ⚠️ **PMM is disabled by policy** in `site.yml` (play 07 is commented out). The steps below are for reference if you re-enable it. The playbook installs the `pmm-client` package (not `pmm3-client`).
 
+#### RHEL / CentOS / Stream 9
+
 ```bash
-# On the backup node — PMM Server as a Docker container (image listens on 8443 internally)
-docker run -d --name pmm-server --restart always -p 443:8443 -v pmm-data:/srv perconalab/pmm-server:3
+# 1. On the backup node — run PMM Server as a Docker container
+dnf install -y docker-ce docker-ce-cli
+systemctl enable --now docker
+
+# NOTE: the image listens on 8443 internally; map host 443 → container 8443
+docker run -d --name pmm-server --restart always \
+  -p 443:8443 -v pmm-data:/srv perconalab/pmm-server:3
+
+# Wait 2-3 minutes, then change the default admin password
 docker exec pmm-server change-admin-password YourNewPassword
 
-# On each PG node — PMM Client
+# 2. On each PG node — install PMM Client
 percona-release enable pmm3-client release
-# dnf install -y pmm-client percona-pg_stat_monitor16   (RHEL; pg_stat_monitor not on Debian)
-pmm-admin config --server-insecure-tls --server-url=https://admin:YourNewPassword@192.168.122.153:443 --force
+dnf install -y pmm-client percona-pg_stat_monitor16
+
+# 3. Register each node with the server (retry until it succeeds)
+pmm-admin config --server-insecure-tls \
+  --server-url=https://admin:YourNewPassword@192.168.122.153:443 --force
+
+# 4. Add PostgreSQL monitoring (repeat on each node)
 pmm-admin add postgresql --username=pmm --password=CHANGE_ME --skip-connection-check
-# Browse to https://192.168.122.153:443
+
+# 5. Browse to https://192.168.122.153:443 and watch the dashboards!
 ```
 
+#### Debian / Ubuntu
+
+```bash
+# 1. On the backup node — run PMM Server as a Docker container
+apt update && apt install -y docker.io
+systemctl enable --now docker
+
+# NOTE: the image listens on 8443 internally; map host 443 → container 8443
+docker run -d --name pmm-server --restart always \
+  -p 443:8443 -v pmm-data:/srv perconalab/pmm-server:3
+
+# Wait 2-3 minutes, then change the default admin password
+docker exec pmm-server change-admin-password YourNewPassword
+
+# 2. On each PG node — install PMM Client
+percona-release enable pmm3-client release
+apt update && apt install -y pmm-client
+# Note: percona-pg-stat-monitor16 is NOT available on Debian/Ubuntu — skip it
+
+# 3. Register each node with the server (retry until it succeeds)
+pmm-admin config --server-insecure-tls \
+  --server-url=https://admin:YourNewPassword@192.168.122.153:443 --force
+
+# 4. Add PostgreSQL monitoring (repeat on each node)
+pmm-admin add postgresql --username=pmm --password=CHANGE_ME --skip-connection-check
+
+# 5. Browse to https://192.168.122.153:443 and watch the dashboards!
+```
+
+> 🔥 If the PG nodes cannot reach `https://192.168.122.153:443`, open the firewall on the backup node:
+> - **RHEL:** `firewall-cmd --permanent --add-port=443/tcp && firewall-cmd --reload`
+> - **Debian:** `ufw allow 443/tcp`
+> and add an iptables FORWARD rule for Docker if needed.
+
 > In this deployment, PMM is **disabled by policy** on the backup node — the stack is fully validated without it; it remains an optional component.
+
+---
+
+### Phase 7 — Cluster health & self-healing (db1, db2, db3)
+
+> ⚠️ **These two scripts come from the repository** (`06_Configure_Cluster_Health.yml`). If you are following the manual path **without** the repo checked out, copy them from a machine that has it (or from the playbook file) before continuing — the timers below will fail without them. The cluster itself works fine without this phase; it only adds self-healing + monitoring.
+
+```bash
+# 0. These commands must run from the REPO ROOT (the directory you cloned the
+#    repo into — see the §9 intro for the clone command). The playbook file is
+#    referenced by relative path.
+cd ~/patroni-pgpool-ansible   # or wherever you cloned the repo
+
+# 1. patroni_self_heal.sh — restart a crashed/stopped/failed LOCAL Patroni member
+#    (NEVER the leader). Copy from 06_Configure_Cluster_Health.yml.
+cp 06_Configure_Cluster_Health.yml /tmp/06.yml
+#    Extract the script body from the playbook (between the copy task markers):
+sed -n '/patroni_self_heal.sh/,/^    - name: Deploy Patroni self-heal systemd service/p' /tmp/06.yml \
+  | sed '1d;$d' > /usr/local/sbin/patroni_self_heal.sh
+chmod 0755 /usr/local/sbin/patroni_self_heal.sh
+
+# 2. cluster_health.sh — checks etcd quorum, Patroni leader, pgpool watchdog
+#    quorum, backend status, VIP presence every 60s; writes Prometheus textfile
+#    metrics and fires health_alert_command on CRITICAL. Copy from 06 the same way:
+sed -n '/cluster_health.sh/,/^    - name: Deploy cluster health monitor systemd service/p' /tmp/06.yml \
+  | sed '1d;$d' > /usr/local/sbin/cluster_health.sh
+chmod 0755 /usr/local/sbin/cluster_health.sh
+#    (Set health_alert_command inside the script to get paged before an outage
+#    becomes permanent.)
+
+# ✅ Verify both scripts are non-empty (if the playbook markers change, the sed
+#    produces an empty file and the timers fail silently):
+ls -l /usr/local/sbin/patroni_self_heal.sh /usr/local/sbin/cluster_health.sh
+#    Each should be several KB. If either is 0 bytes, the extraction failed —
+#    copy the script bodies from 06_Configure_Cluster_Health.yml by hand instead.
+
+# 3. systemd timers
+cat > /etc/systemd/system/patroni-self-heal.service <<'EOF'
+[Unit]
+Description=Auto-restart crashed local Patroni members (never the leader)
+After=network-online.target patroni.service
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/patroni_self_heal.sh
+EOF
+
+cat > /etc/systemd/system/patroni-self-heal.timer <<'EOF'
+[Unit]
+Description=Periodically check for crashed Patroni members
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=30
+Unit=patroni-self-heal.service
+[Install]
+WantedBy=timers.target
+EOF
+
+cat > /etc/systemd/system/cluster-health.service <<'EOF'
+[Unit]
+Description=Cluster health monitor (etcd, Patroni, pgpool watchdog, VIP)
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cluster_health.sh
+EOF
+
+cat > /etc/systemd/system/cluster-health.timer <<'EOF'
+[Unit]
+Description=Periodically check cluster health
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=60
+Unit=cluster-health.service
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now patroni-self-heal.timer cluster-health.timer
+
+# ✅ Verify both timers are active and scheduled:
+systemctl list-timers | grep -E 'patroni-self-heal|cluster-health'
+#    Both rows should show populated NEXT / LEFT / LAST columns (not "n/a").
+```
+
+> 📄 The complete, working `patroni_self_heal.sh` and `cluster_health.sh` are inline in `06_Configure_Cluster_Health.yml` — copy them verbatim for production.
+
+---
+
+### Phase 8 — Post-deployment verification checklist
+
+```bash
+# 1. Patroni cluster is green — one Leader, two Streaming, lag 0
+patronictl -c /etc/patroni/patroni.yml list
+
+# 2. etcd quorum healthy
+ETCDCTL_API=3 etcdctl --endpoints=http://192.168.122.150:2379 endpoint health
+ETCDCTL_API=3 etcdctl --endpoints=http://192.168.122.150:2379 member list
+
+# 3. pgpool watchdog elected a leader and owns the VIP
+PCPPASSFILE=/etc/pgpool-II/.pcppass pcp_watchdog_info -v -h localhost -p 9898 -U pgpool_pcp -w
+ip addr show eth0 | grep 192.168.122.200
+
+# 4. You can connect through the VIP (it will prompt for the postgres password
+#    you set in Phase 3)
+psql -h 192.168.122.200 -p 9999 -U postgres -d postgres -c "SELECT 1;"
+
+# 5. pgBackRest stanza + first backup exist
+sudo -iu postgres pgbackrest --stanza=maruf info
+
+# 6. Health timers are running
+systemctl status patroni-self-heal.timer cluster-health.timer
+tail -f /var/log/patroni/cluster_health.log
+```
 
 ---
 
@@ -834,10 +1930,10 @@ ansible-vault encrypt variables.yaml       # → recommended
 
 # 4. Deploy (~10–15 minutes)
 ansible-playbook -i hosts site.yml --syntax-check   # first: check it parses
-ansible-playbook -i hosts site.yml --ask-vault-pass
+ansible-playbook -i hosts site.yml --ask-vault-pass   # this is the password you set in the previous step
 ```
 
-Key variables you must change in `variables.yaml`: `patroni_scope` (cluster name, default `maruf`), `postgres_password`, `replicator_password`, `patroni_admin_password`, `percona_password`, `pgpool_password`, `pcp_password`, `pmm_admin_password`, `pg_pmm_user_password` (all **strong random**), `vip_address` (`192.168.122.200`), and `vip_interface` (verify with `ip link`).
+Key variables you must change in `variables.yaml`: `patroni_scope` (cluster name, default `maruf`), `postgres_password`, `replicator_password`, `patroni_admin_password`, `percona_password`, `pgpool_password`, `pcp_password`, `pgpool_admin_password`, `watchdog_authkey`, `pmm_admin_password`, `pg_pmm_user_password` (all **strong random**), `vip_address` (`192.168.122.200`), and `vip_interface_override` (only if the auto-detected NIC is wrong — verify with `ip link`).
 
 > ⚠️ **Never commit `variables.yaml`** — it is in `.gitignore`. Only `variables.yaml.example` is committed. Details in §13.
 
@@ -855,23 +1951,24 @@ ETCDCTL_API=3 etcdctl --endpoints=http://192.168.122.150:2379 member list
 pcp_watchdog_info -h localhost -p 9898 -U pgpool_pcp -w
 ip addr show eth0 | grep 192.168.122.200
 
-# 4. You can connect through the VIP
+# 4. You can connect through the VIP (it will prompt for the postgres password
+#    you set in variables.yaml)
 psql -h 192.168.122.200 -p 9999 -U postgres -d postgres -c "SELECT 1;"
 
 # 5. Verify the pgBackRest stanza + first backup (play 05 runs stanza-create + full backup automatically)
 sudo -iu postgres pgbackrest --stanza=maruf info
 
-# 6. Log into PMM at https://192.168.122.153:443 (where enabled)
+# 6. (Only if you re-enabled PMM) log into https://192.168.122.153:443 — PMM is disabled by policy by default
 ```
 
 ### The playbook sequence (plain English)
 
 | # | Playbook | What it does |
 |---|----------|--------------|
-| 01 | `01_Install_Percona.yml` | Adds the Percona repository, enables EPEL + CRB (RHEL), installs PostgreSQL 16, Patroni, etcd, pgpool-II, pgBackRest, jq — and **purges old/broken installs** so you start clean. **On Debian:** purges any old `pgpool2`/`libpgpool2` packages; pgpool-II 4.7 is installed later from PGDG in playbook 04. |
+| 01 | `01_Install_Percona.yml` | Adds the Percona repository, enables EPEL + CRB (RHEL), installs PostgreSQL 16, Patroni, etcd, pgBackRest, jq — and **purges old/broken installs** so you start clean. **On RHEL** it also installs `percona-pgpool-II-pg16` (base). **On Debian** it purges any old `pgpool2`/`libpgpool2` packages and only adds the PGDG repo — pgpool-II 4.7 is installed later from PGDG in playbook 04. |
 | 02 | `02_Configure_Etcd.yml` | Writes the etcd config on all 3 nodes, starts etcd, verifies quorum. Only wipes etcd data when `etcd_force_reset: true` (fresh bootstrap / DR) — re-runs on a healthy cluster never wipe the DCS. |
 | 03 | `03_Configure_Patroni.yml` | Writes `patroni.yml` (full HA config, pgtune-calculated parameters, watchdog, callbacks), installs the systemd unit with an `ExecStartPre` that waits for etcd, **starts the primary first**, waits, then starts replicas — then verifies with `patronictl list`. Also deploys the `pgpool_role_signal.sh` `on_role_change` callback (fresh installs). |
-| 04 | `04_Configure_Pgpool.yml` | Adds the PGDG repo and installs pgpool-II 4.7 (Debian), writes `pgpool.conf` + **OS-conditional watchdog config** (CentOS: separate `pgpool_watchdog.conf`; Debian: inline params — both 4.7), `pool_hba.conf` + `pool_passwd` + `pcp.conf`, deploys Patroni-aware `failover.sh` / `follow_master.sh`, sets `pgpool_node_id`, and starts the watchdog cluster so the VIP is claimed. **Auto-detects the VIP interface.** |
+| 04 | `04_Configure_Pgpool.yml` | Adds the PGDG repo and installs pgpool-II 4.7 (Debian), writes `pgpool.conf` + **OS-conditional watchdog config** (CentOS: separate `pgpool_watchdog.conf`; Debian: inline params — both 4.7), `pool_hba.conf` + `pool_passwd` + `pcp.conf`, deploys Patroni-aware `failover.sh` / `follow_master.sh`, sets `pgpool_node_id`, and starts the watchdog cluster so the VIP is claimed. Also deploys the `pgpool-reattach.timer` (15 s) that re-attaches recovered backends. **Auto-detects the VIP interface.** |
 | 05 | `05_Configure_Pgbackrest.yml` | Installs/connects pgBackRest on the backup node, exchanges SSH keys with all PG nodes, writes `pgbackrest.conf` with stanza `maruf`, and **runs `stanza-create` + an initial `--type=full backup` automatically** (printing the equivalent manual commands as a fallback). |
 | 06 | `06_Configure_Cluster_Health.yml` | Deploys the self-healing timers (`patroni-self-heal.timer` every 30 s, `cluster-health.timer` every 60 s), the health log, Prometheus textfile metrics, an alert command hook, and the durable leader-event log. |
 | 07 | `07_Install_Pmm_Monitoring.yml` | Runs the PMM Server Docker container on the backup node (cleans stale `pmm-data` first), opens the firewall, installs PMM Client on all 3 PG nodes (skips `pg_stat_monitor` on Debian), registers them. **Disabled by policy — not imported by `site.yml`.** |
@@ -919,13 +2016,16 @@ ETCDCTL_API=3 etcdctl --endpoints=http://192.168.122.150:2379 get /percona_lab/m
 
 ### pgpool-II (PCP)
 
+> 🔑 The `pcp_*` commands below use `-w` (no password prompt), which reads the passfile. Run them with `PCPPASSFILE` pointing at the passfile created in Phase 4 (RHEL: `/etc/pgpool-II/.pcppass`, Debian: `/etc/pgpool2/.pcppass`), or as the `postgres` user whose home has a `.pcppass`.
+
 ```bash
+export PCPPASSFILE=/etc/pgpool-II/.pcppass    # RHEL; Debian: /etc/pgpool2/.pcppass
 pcp_watchdog_info -h localhost -p 9898 -U pgpool_pcp -w    # watchdog cluster / VIP owner
 pcp_node_info    -h localhost -p 9898 -U pgpool_pcp -w     # backend node status
 pcp_pool_status  -h localhost -p 9898 -U pgpool_pcp -w     # pool status per database
 pcp_attach_node  -h localhost -p 9898 -U pgpool_pcp -w 1   # re-attach backend node 1 (node id is positional)
 pcp_detach_node  -h localhost -p 9898 -U pgpool_pcp -w 1   # detach for maintenance
-journalctl -u pgpool -f                                    # pgpool logs
+journalctl -u pgpool -f                                    # pgpool logs (RHEL; Debian: pgpool2)
 ```
 
 ### Backups (pgBackRest — on the backup node)
@@ -949,6 +2049,7 @@ sudo -iu postgres pgbackrest --stanza=maruf --type=time --target="2026-08-07 12:
 |-------|----------|--------------|
 | `patroni-self-heal.timer` | 30 s | Restarts a **crashed/stopped/failed local** Patroni member. Never touches the leader. Remote crashed members are logged + alerted (manual `patronictl reinit` for corrupt data dirs). |
 | `cluster-health.timer` | 60 s | Checks etcd quorum, Patroni leader, pgpool watchdog quorum, backend status, VIP presence. Logs to `/var/log/patroni/cluster_health.log`, writes Prometheus textfile metrics for PMM, fires `health_alert_command` on CRITICAL. |
+| `pgpool-reattach.timer` | 15 s | Re-attaches pgpool backend nodes that recovered but are still marked down, and corrects routing-role mismatches (only when Patroni confirms the node is the Leader). Logs to `/var/log/pgpool/reattach.log`. |
 
 Metrics exposed (scraped by PMM's node_exporter textfile collector): `patroni_leader_present`, `patroni_leader{member}`, `patroni_members_total`, `patroni_members_nonrunning`, `etcd_healthy`, `etcd_quorum`, `pgpool_wd_quorum`, `pgpool_backends_total/up`, `vip_present`.
 
@@ -963,6 +2064,132 @@ tail -f /var/log/patroni/leader_events.log        # durable, ISO-8601 event log 
 ```
 
 Set `health_alert_command` (e.g. a webhook curl) in `variables.yaml` to get paged *before* an outage becomes permanent.
+
+### Restore from pgBackRest (disaster recovery)
+
+> ⚠️ **Restore is the most critical DR action — do it deliberately.** The steps below restore the whole cluster from the pgBackRest repository on `db-backup`.
+
+```bash
+# 1. Stop Patroni on ALL nodes so no PostgreSQL instance is running
+#    (a restore must not race a live primary).
+systemctl stop patroni        # on db1, db2, db3
+
+# 2. On the node you are restoring (e.g. db1), restore the data directory.
+#    --delta applies only the changed files; --force overwrites the existing dir.
+sudo -iu postgres pgbackrest --stanza=maruf --delta --force restore
+
+# 3. Start Patroni on the restored node first — it becomes the new primary.
+systemctl start patroni
+patronictl -c /etc/patroni/patroni.yml list
+
+# 4. Start Patroni on the other nodes — they rejoin as replicas via pg_basebackup.
+systemctl start patroni       # on db2, db3
+
+# 5. Verify
+patronictl -c /etc/patroni/patroni.yml list     # one Leader, two Streaming
+sudo -iu postgres pgbackrest --stanza=maruf info
+```
+
+> 📋 **Point-in-time restore (PITR):** to restore to a specific moment (not the latest backup), use `--type=time --target="YYYY-MM-DD HH:MM:SS"` instead of a plain restore. This requires the WAL archive to be complete up to that point (see §11 Backups). For a full-cluster DR, restore to one node, promote it, then let the others rejoin.
+
+### Upgrade path
+
+> **Golden rule: take a pgBackRest full backup before any upgrade, and test the upgrade on a non-production cluster first.**
+
+#### PostgreSQL minor upgrade (e.g. 16.1 → 16.4)
+
+```bash
+# 1. Take a backup
+sudo -iu postgres pgbackrest --stanza=maruf --type=full backup
+
+# 2. Install the new minor packages on all nodes (RHEL: dnf; Debian: apt)
+#    RHEL:  dnf update percona-postgresql16-server percona-postgresql16-contrib
+#    Debian: apt update && apt install -y percona-postgresql-16
+
+# 3. Rolling restart through Patroni (one node at a time, no downtime)
+patronictl -c /etc/patroni/patroni.yml restart maruf --no-wait
+#    Repeat until all nodes are on the new minor version.
+```
+
+#### PostgreSQL major upgrade (e.g. 16 → 17)
+
+> A major upgrade is a **planned, multi-step operation** — do not attempt it casually. The safe pattern under Patroni:
+
+1. Take a full pgBackRest backup.
+2. Build the new major version's binaries on all nodes (new Percona repo: `percona-release setup ppg-17`).
+3. Use `pg_upgrade` on the primary (offline) or a logical dump/restore; then point Patroni's `bin_dir`/`data_dir` at the new version in `patroni.yml`.
+4. Re-run the Patroni bootstrap so replicas re-clone from the upgraded primary.
+5. Validate with `patronictl list` and a full backup before decommissioning the old version.
+
+> 💡 For a production cluster, prefer a **new-cluster migration** (build a fresh 17 cluster alongside, replicate, cut over) over an in-place `pg_upgrade` — it is far easier to roll back.
+
+#### Patroni / pgpool / etcd package upgrades
+
+```bash
+# Patroni: install the new package, then rolling-restart through Patroni itself
+dnf update percona-patroni        # RHEL; Debian: apt install -y percona-patroni
+patronictl -c /etc/patroni/patroni.yml restart maruf --no-wait
+
+# pgpool: install the new package, then restart the service on each node
+dnf update percona-pgpool-II-pg16 # RHEL; Debian: apt install -y pgpool2
+systemctl restart pgpool          # RHEL; Debian: pgpool2
+
+# etcd: upgrade one node at a time, keeping quorum (never stop 2 at once)
+dnf update etcd                   # RHEL; Debian: apt install -y etcd
+systemctl restart etcd
+```
+
+### Adding & removing a node
+
+#### Add a 4th database node
+
+1. **etcd:** add the new host to the etcd cluster (`etcdctl member add <name> --peer-urls=http://<ip>:2380`), then start etcd on it with the updated `ETCD_INITIAL_CLUSTER`.
+2. **Patroni:** install Patroni + PostgreSQL on the new node, write `patroni.yml` (same scope, its own `name`/`connect_address`), and start it — it joins as a replica via `pg_basebackup`.
+3. **pgpool:** add a `backend_hostname3`/`backend_port3`/`backend_data_directory3` block and a `hostname3`/`wd_port3`/`pgpool_port3` watchdog tuple on **every** pgpool node, then reload pgpool.
+4. **pgBackRest:** add `pg4-host`/`pg4-path` to `pgbackrest.conf` on the backup node.
+
+> ⚠️ **etcd quorum changes are the risky part.** Going 3 → 4 nodes does **not** increase fault tolerance (quorum becomes 3 of 4). Prefer adding nodes in pairs, or jump straight to 5 for a real tolerance gain.
+
+#### Remove a node
+
+1. **Patroni:** `patronictl -c /etc/patroni/patroni.yml remove <scope> <member>` (or stop Patroni on the node and let it be forgotten).
+2. **etcd:** `etcdctl member remove <id>` — **never** remove below quorum (3-node cluster: never remove 2).
+3. **pgpool:** remove the node's `backend_hostnameN` block and `hostnameN`/`wd_portN` watchdog tuple from every pgpool node, renumber the remaining indexes, reload pgpool.
+4. **pgBackRest:** remove the node's `pgN-host`/`pgN-path` from `pgbackrest.conf`.
+
+### Teardown / uninstall (full cluster removal)
+
+> Use this to cleanly remove the cluster (e.g. after an evaluation). **This destroys all data.**
+
+```bash
+# 1. Stop the health/self-heal timers first (they would fight the teardown)
+systemctl disable --now patroni-self-heal.timer cluster-health.timer pgpool-reattach.timer
+
+# 2. Stop Patroni on all nodes (graceful — releases the leader lock)
+systemctl stop patroni        # on db1, db2, db3
+
+# 3. Stop pgpool and etcd
+systemctl stop pgpool pgpool2 etcd   # on all nodes (whichever exist)
+
+# 4. Remove the cluster from etcd (on any node with etcd running)
+ETCDCTL_API=3 etcdctl --endpoints=http://192.168.122.150:2379 del /percona_lab/maruf --prefix
+
+# 5. Remove data + config directories on all nodes
+rm -rf /var/lib/patroni /etc/patroni /var/log/patroni
+rm -rf /var/lib/pgsql/16/data/maruf /postgres/data/16/maruf   # data dir (per distro)
+rm -rf /var/lib/etcd /etc/etcd
+rm -rf /etc/pgpool-II /etc/pgpool2 /var/log/pgpool /var/log/pgpool2
+rm -rf /etc/pgbackrest.conf /var/lib/pgbackrest /postgres/pgbackup
+
+# 6. Disable the services so they don't come back on reboot
+systemctl disable patroni pgpool pgpool2 etcd
+
+# 7. (Optional) purge the packages
+#    RHEL:  dnf remove percona-postgresql16-server percona-patroni etcd percona-pgbackrest percona-pgpool-II-pg16
+#    Debian: apt purge percona-postgresql-16 percona-patroni etcd percona-pgbackrest pgpool2
+```
+
+> 💡 The VIP is released automatically when the last pgpool node stops (the watchdog `if_down_cmd` removes it). If you need to remove it manually: `ip addr del 192.168.122.200/24 dev <iface>`.
 
 ---
 
@@ -999,8 +2226,12 @@ All secrets live in **`variables.yaml`** (never in the playbooks):
 | `percona_password` | Percona monitoring user | **Strong random** |
 | `pgpool_password` | pgpool monitoring user | **Strong random** |
 | `pcp_password` | Pgpool PCP admin | **Strong random** |
+| `pgpool_admin_password` | pgpool admin user (created on PostgreSQL, used in `pool_passwd`) | **Strong random** |
+| `watchdog_authkey` | Shared pgpool watchdog auth key (must be identical on all nodes) | **Strong random** |
 | `pmm_admin_password` | PMM web UI admin | **Strong random** |
 | `pg_pmm_user_password` | PMM PostgreSQL monitor user | **Strong random** |
+
+> 🔑 **Replace every `CHANGE_ME_*` before going live.** The manual configs in §9 use `CHANGE_ME_*` placeholders. Map them to `variables.yaml` as follows: `CHANGE_ME_POSTGRES` → `postgres_password`, `CHANGE_ME_REPLICATOR` → `replicator_password`, `CHANGE_ME_ADMIN` → `patroni_admin_password`, `CHANGE_ME_PERCONA` → `percona_password`, `CHANGE_ME_PGPOOL` → `pgpool_password`, `CHANGE_ME_PCP` → `pcp_password`, `CHANGE_ME_PGPOOL_ADMIN` → `pgpool_admin_password`, `CHANGE_ME_WD_AUTH` → `watchdog_authkey`, `CHANGE_ME_HEALTH` → `pgpool_password` (the health-check user is `pgpool`).
 
 Non-negotiable rules:
 
@@ -1027,7 +2258,7 @@ Non-negotiable rules:
 | **Replicas stuck with lag** | Replication slot missing / WAL removed | `patronictl list`; check `pg_replication_slots`; a full `pg_basebackup` may be needed. |
 | **VIP not moving** | sudoers / capability issues | `sudoers.d/pgpool-vip` entry present? `journalctl -u pgpool` for vip_up/vip_down errors. |
 | **Watchdog not forming** | Firewall 9000, auth key mismatch, heartbeat port collision | Open UDP/TCP 9000 (wd_port) and 9694 (heartbeat_port) between nodes; `wd_authkey` identical everywhere; heartbeat_port MUST differ from wd_port; nodes reachable. |
-| **pgpool rejects config** | Unindexed `wd_*` params | Pgpool 4.5+ requires indexed `wd_port0/1/2`; remove bare `wd_port`, `wd_authkey`, etc. |
+| **pgpool rejects config** | Unindexed `wd_*` params | Pgpool 4.5+ requires **indexed** `hostname0`/`wd_port0`/`pgpool_port0` (and `heartbeat_hostname0`/`heartbeat_port0`); remove bare `wd_port`/`hostname`. **`wd_authkey` and `wd_priority` stay unindexed** in 4.7 — do not index them. |
 | **Debian pgpool2 missing / wrong version** | PGDG repo not added, or an old native 4.3.5 pin left over | Debian uses PGDG pgpool-II 4.7: ensure `/usr/share/keyrings/pgdg.gpg` + the `apt.postgresql.org` repo exist, remove any `/etc/apt/preferences.d/pgpool2` pin, then `apt install pgpool2=4.7.2-1.pgdg* libpgpoolpcp3=4.7.2-1.pgdg* postgresql-16-pgpool2=4.7.2-1.pgdg*`. |
 | **Cannot connect via VIP** | VIP on wrong node / pgpool not started | `ip addr` (who owns .200?), `pcp_watchdog_info`, `systemctl status pgpool`. |
 | **pool_passwd auth fails** | MD5 vs SCRAM mismatch | This repo uses a plaintext `pool_passwd` + `pool_hba.conf` (SCRAM-safe); keep file perms 0640. |
@@ -1106,19 +2337,30 @@ See §15. Zero lost commits were observed empirically, but an async model cannot
 
 The 34–38 s write interruption is real and client-visible. A stateful application must handle connection errors and retry. This is standard for async streaming-replication HA and is the honest trade-off for automatic failover — it is *downtime-minimizing*, not *downtime-free*.
 
-### 4. First-host-loss tolerance only (by default)
+### 4. Client connection requirements (what your application must do)
+
+For applications to survive failover cleanly, follow these rules:
+
+1. **Connect only to the VIP** (`192.168.122.200:9999`) — never to individual node IPs. Node IPs change role and can be down; the VIP is the only stable address.
+2. **Retry window must exceed the failover time.** Retry for **at least 60–90 s** (the measured failover is 38–43 s; add margin). A client that gives up after 10 s will fail during every failover.
+3. **Use a connection pooler or retry with backoff.** On a connection error, reconnect with a short backoff (e.g. 1–2 s, doubling up to ~10 s) for the full retry window.
+4. **Set sane timeouts.** `connect_timeout` ≥ 10 s, and keepalive/idle timeouts long enough that a failover (which can pause writes for ~40 s) does not kill idle sessions prematurely.
+5. **Handle in-flight transactions.** A transaction in flight during failover will error — the client must roll back and retry. Idempotent writes (or a dedup key) make retries safe.
+6. **Do not pin to a node.** No hardcoded `db1`/`db2`/`db3` hostnames in application config; use the VIP hostname only.
+
+### 5. First-host-loss tolerance only (by default)
 
 The default co-located topology tolerates losing **any single host**. Losing **two** DB hosts at once kills etcd quorum → correctly no leader (safe, but unavailable). The 3–5 witness etcd topology (above) is the fix. "All hosts down" is disaster recovery, not HA — the documented restore path is: bring etcd up first, then Patroni, then the rest, or restore from pgBackRest if data is unrecoverable.
 
-### 5. Known non-blockers (open follow-ups in this deployment)
+### 6. Known non-blockers (open follow-ups in this deployment)
 
 | Item | Status | Action |
 |------|--------|--------|
-| br1 (backup host) under-provisioned (2 vCPU running ClickHouse + Docker + Grafana + VictoriaMetrics + PMM; thrashes to loadavg 60+; caused an sshd wedge during Test 2) | Open — not a blocker | Resize br1 or split the metrics stack |
+| `db-backup` (the backup host, .153) under-provisioned (2 vCPU; in this lab it also ran an unrelated metrics stack — ClickHouse + Docker + Grafana + VictoriaMetrics + PMM — which thrashed it to loadavg 60+ and caused an sshd wedge during Test 2) | Open — not a blocker | Resize the backup host or move the metrics stack off it |
 | pgBackRest **archive-push** can silently wedge for hours with no monitoring alert (observed ~2.5 h before Test 2) | Open — not a blocker | Add an archive-staleness/backlog check (oldest unarchived WAL age) to the health monitor |
-| PMM monitoring | **Disabled by policy** on br1 | Keep PMM off; do not redeploy; the stack is fully validated without it |
+| PMM monitoring | **Disabled by policy** on `db-backup` | Keep PMM off; do not redeploy; the stack is fully validated without it |
 
-### 6. Watchdog/VIP hard facts
+### 7. Watchdog/VIP hard facts
 
 - `wd_quorum_exit = on` (default): a pgpool instance that loses watchdog quorum **exits** rather than serving the VIP alone → no split-brain VIP.
 - The VIP is served by the *watchdog leader*, which is elected independently of the PostgreSQL primary — the VIP may move without a DB failover (and vice versa). If the pgpool process on the VIP-holding node dies, the VIP must move (measured ~50 s blip in one test) — applications should retry connections.
