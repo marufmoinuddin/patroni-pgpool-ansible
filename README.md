@@ -11,7 +11,7 @@ This repository deploys a **production-grade, 3-node high-availability PostgreSQ
 - **etcd** — the distributed consensus store that holds the leader lock
 - **pgpool-II + Watchdog** — the "traffic controller" that gives applications one Virtual IP (VIP)
   - **CentOS/RHEL:** pgpool-II 4.7 (Percona package, config in `/etc/pgpool-II`, separate `pgpool_watchdog.conf`)
-  - **Debian/Ubuntu:** native `pgpool2` 4.3.5 (Debian repo, config in `/etc/pgpool2`, watchdog params inline in `pgpool.conf`)
+  - **Debian/Ubuntu:** pgpool-II 4.7 (PGDG repo, config in `/etc/pgpool2`, watchdog params inline in `pgpool.conf`)
 - **pgBackRest** — backup & point-in-time recovery
 - **PMM** (Percona Monitoring & Management) — dashboards and alerts (optional, policy-controlled)
 

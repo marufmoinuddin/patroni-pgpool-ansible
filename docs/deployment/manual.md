@@ -14,7 +14,7 @@
 | Patroni binary | `/usr/bin/patroni` | `/bin/patroni` |
 | **Pgpool config dir** | `/etc/pgpool-II` | `/etc/pgpool2` |
 | **Pgpool service name** | `pgpool` | `pgpool2` |
-| **Pgpool package** | `percona-pgpool-II-pg16` (4.7) | **native `pgpool2` (4.3.5)** — NOT `postgresql-16-pgpool2` |
+| **Pgpool package** | `percona-pgpool-II-pg16` (4.7) | **PGDG `pgpool2` 4.7.2** + `postgresql-16-pgpool2` |
 | Postgres user home | `/var/lib/pgsql` | `/var/lib/postgresql` |
 
 ---
@@ -92,20 +92,12 @@ apt install -y ./percona-release_latest.generic_all.deb
 # 3. Enable the PostgreSQL 16 Percona repository
 percona-release setup ppg-16
 
-# 4. Install native pgpool2 FIRST (from Debian repo) to avoid Percona libpgpool2 conflict
-#    Then pin libpgpool2 to 4.3.5* so Percona's 4.7.0 doesn't upgrade it
+# 4. Add the PGDG repo + key, then install pgpool2 4.7.2 (pinned)
+#    pgpool-II comes from PGDG (apt.postgresql.org), NOT Percona
+wget -qO - https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor | tee /usr/share/keyrings/pgdg.gpg > /dev/null
+echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list
 apt update
-apt install -y pgpool2 libpgpool2=4.3.5-1+deb12u1
-# Pin the version (write before any Percona install)
-cat > /etc/apt/preferences.d/pgpool2 <<'EOF'
-Package: pgpool2
-Pin: version 4.3.5*
-Pin-Priority: 1001
-
-Package: libpgpool2
-Pin: version 4.3.5*
-Pin-Priority: 1001
-EOF
+apt install -y pgpool2=4.7.2-1.pgdg* libpgpoolpcp3=4.7.2-1.pgdg* postgresql-16-pgpool2=4.7.2-1.pgdg*
 
 # 5. Install the rest from Percona
 apt install -y \
@@ -114,7 +106,7 @@ apt install -y \
   percona-pgbackrest
 ```
 
-> ⚠️ **Critical Debian pgpool2 note:** The Percona package `postgresql-16-pgpool2` is a **PostgreSQL 16 extension module only** (no pgpool daemon, no systemd unit, no `/etc/pgpool2` config dir). It also installs `libpgpool2=4.7.0` which **hard-conflicts** with native `pgpool2` 4.3.5's `libpgpool2=4.3.5`. **Use native `pgpool2` only** — do not install `postgresql-16-pgpool2`.
+> ⚠️ **Debian pgpool2 note:** pgpool-II is installed from **PGDG** (`apt.postgresql.org`) at **4.7.2**, not from the Percona repo (which ships no pgpool-II daemon for Debian). The playbooks add the PGDG repo, remove any old apt pin, and install `pgpool2` + `libpgpoolpcp3` + `postgresql-16-pgpool2` (the extension module) pinned to `4.7.2-1.pgdg*`. Do **not** install the native Debian `pgpool2` 4.3.5 — the playbooks expect 4.7.
 
 ---
 
@@ -215,8 +207,8 @@ bootstrap:
       parameters:
         wal_level: replica
         hot_standby: "on"
-        max_wal_senders: 5
-        max_replication_slots: 10
+        max_wal_senders: 10
+        max_replication_slots: 20
         wal_log_hints: "on"
         logging_collector: "on"
         max_wal_size: '10GB'
@@ -381,7 +373,7 @@ The full `pgpool.conf` is long — here is the **watchdog-relevant essence** (pe
 
 > 📋 **Config directory and package version differences:**
 > - **RHEL/CentOS:** `/etc/pgpool-II`, pgpool-II 4.7 (Percona package), watchdog in **separate `pgpool_watchdog.conf`**
-> - **Debian/Ubuntu:** `/etc/pgpool2`, native `pgpool2` 4.3.5 (Debian repo), watchdog **inline in `pgpool.conf`** with legacy parameter names
+> - **Debian/Ubuntu:** `/etc/pgpool2`, pgpool-II 4.7 (PGDG repo), watchdog **inline in `pgpool.conf`**
 
 #### RHEL/CentOS (pgpool-II 4.7) — Separate Watchdog Config
 
@@ -410,8 +402,8 @@ backend_data_directory2 = '/var/lib/pgsql/16/data/maruf'   # RHEL PATH
 backend_flag2 = 'ALLOW_TO_FAILOVER'
 
 # Health checks
-health_check_period = 10
-health_check_timeout = 20
+health_check_period = 5
+health_check_timeout = 10
 health_check_user = 'pgpool'
 health_check_password = 'CHANGE_ME_HEALTH'
 
@@ -419,7 +411,7 @@ health_check_password = 'CHANGE_ME_HEALTH'
 sr_check_period = 3
 sr_check_user = 'pgpool'
 sr_check_password = 'CHANGE_ME_HEALTH'
-delay_threshold = 1048576
+delay_threshold = 10000000
 
 # PCP
 pcp_listen_addresses = '*'
@@ -432,38 +424,45 @@ And the watchdog section in **separate `pgpool_watchdog.conf`** (4.7 parameter n
 ```ini
 # pgpool_watchdog.conf (db1 example)
 use_watchdog = on
+wd_lifecheck_method = heartbeat
+wd_monitoring_interfaces_list = 'eth0'
 
-wd_hostname = '192.168.122.150'
-wd_port = 9000
+# Watchdog nodes — indexed tuples, ALL 3 on EVERY node (Pgpool 4.7 format)
+hostname0 = '192.168.122.150'
+wd_port0 = 9000
+pgpool_port0 = 9999
+hostname1 = '192.168.122.151'
+wd_port1 = 9000
+pgpool_port1 = 9999
+hostname2 = '192.168.122.152'
+wd_port2 = 9000
+pgpool_port2 = 9999
+
+# Local node priority + auth key (unindexed in 4.7)
 wd_priority = 1
 wd_authkey = 'CHANGE_ME_WD_AUTH'
 
-# Watchdog peers — IMPORTANT: list ALL nodes on every node (4.7 requires indexed params)
-wd_hostname0 = '192.168.122.150'
-wd_port0 = 9000
-wd_hostname1 = '192.168.122.151'
-wd_port1 = 9000
-wd_hostname2 = '192.168.122.152'
-wd_port2 = 9000
+# Exit pgpool if the watchdog loses quorum (prevents split-brain VIP)
+wd_quorum_exit = on
 
 # Heartbeat (4.7 names: heartbeat_hostname, heartbeat_port, heartbeat_device)
-heartbeat_destination0 = '192.168.122.151'
+heartbeat_hostname0 = '192.168.122.151'
 heartbeat_port0 = 9694
 heartbeat_device0 = 'eth0'
-heartbeat_destination1 = '192.168.122.152'
+heartbeat_hostname1 = '192.168.122.152'
 heartbeat_port1 = 9694
 heartbeat_device1 = 'eth0'
 
 # Virtual IP — only active on the watchdog leader
-vip = 1
-vip_ip = '192.168.122.200'
-vip_ifconfig = 'ifconfig eth0:0 192.168.122.200/24'
-vip_arping = 'arping -U -I eth0 -c 3 192.168.122.200'
-vip_cidr_prefix_length = 24
 delegate_ip = '192.168.122.200'
+if_cmd_path = '/usr/sbin'
+if_up_cmd = '/usr/sbin/ip addr add 192.168.122.200/24 dev eth0 label eth0:pgpool'
+if_down_cmd = '/usr/sbin/ip addr del 192.168.122.200/24 dev eth0'
+arping_path = '/usr/sbin'
+arping_cmd = '/usr/sbin/arping -U 192.168.122.200 -w 1 -I eth0'
 ```
 
-#### Debian/Ubuntu (pgpool2 4.3.5) — Inline Watchdog Config
+#### Debian/Ubuntu (pgpool-II 4.7) — Inline Watchdog Config
 
 ```ini
 # pgpool.conf  (db1 example — key lines, watchdog INLINE)
@@ -490,8 +489,8 @@ backend_data_directory2 = '/postgres/data/16/maruf'   # DEBIAN PATH
 backend_flag2 = 'ALLOW_TO_FAILOVER'
 
 # Health checks
-health_check_period = 10
-health_check_timeout = 20
+health_check_period = 5
+health_check_timeout = 10
 health_check_user = 'pgpool'
 health_check_password = 'CHANGE_ME_HEALTH'
 
@@ -499,57 +498,55 @@ health_check_password = 'CHANGE_ME_HEALTH'
 sr_check_period = 3
 sr_check_user = 'pgpool'
 sr_check_password = 'CHANGE_ME_HEALTH'
-delay_threshold = 1048576
+delay_threshold = 10000000
 
 # PCP
 pcp_listen_addresses = '*'
 pcp_port = 9898
 pcp_socket_dir = '/var/run/pgpool'
 
-# Watchdog (INLINE in pgpool.conf — 4.3.5 legacy parameter names)
+# Watchdog (INLINE in pgpool.conf — 4.7 parameter names)
 use_watchdog = on
 wd_lifecheck_method = 'heartbeat'
 
-wd_hostname = '192.168.122.150'
-wd_port = 9000
-wd_priority0 = 1
-wd_authkey0 = 'CHANGE_ME_WD_AUTH'
-
-# Watchdog peers (indexed: 0,1,2 — must list ALL nodes)
-wd_hostname0 = '192.168.122.150'
+# Watchdog nodes (indexed: 0,1,2 — must list ALL nodes)
+hostname0 = '192.168.122.150'
 wd_port0 = 9000
-wd_hostname1 = '192.168.122.151'
+pgpool_port0 = 9999
+hostname1 = '192.168.122.151'
 wd_port1 = 9000
-wd_hostname2 = '192.168.122.152'
+pgpool_port1 = 9999
+hostname2 = '192.168.122.152'
 wd_port2 = 9000
+pgpool_port2 = 9999
 
-# Heartbeat (4.3.5 legacy names: heartbeat_destination, heartbeat_destination_port, heartbeat_interface)
-heartbeat_destination0 = '192.168.122.151'
-heartbeat_destination_port0 = 9694
-heartbeat_interface0 = 'enp3s0'
-heartbeat_destination1 = '192.168.122.152'
-heartbeat_destination_port1 = 9694
-heartbeat_interface1 = 'enp3s0'
+# Local node priority + auth key (unindexed in 4.7)
+wd_priority = 1
+wd_authkey = 'CHANGE_ME_WD_AUTH'
 
-# Virtual IP
-vip = 1
-vip_ip = '192.168.122.200'
-vip_ifconfig = 'ifconfig enp3s0:0 192.168.122.200/24'
-vip_arping = 'arping -U -I enp3s0 -c 3 192.168.122.200'
-vip_cidr_prefix_length = 24
+# Heartbeat (4.7 names: heartbeat_hostname, heartbeat_port, heartbeat_device)
+heartbeat_hostname0 = '192.168.122.151'
+heartbeat_port0 = 9694
+heartbeat_device0 = 'enp3s0'
+heartbeat_hostname1 = '192.168.122.152'
+heartbeat_port1 = 9694
+heartbeat_device1 = 'enp3s0'
+
+# Virtual IP — only active on the watchdog leader
 delegate_IP = '192.168.122.200'
+if_cmd_path = '/usr/sbin'
+if_up_cmd = '/usr/sbin/ip addr add 192.168.122.200/24 dev enp3s0 label enp3s0:pgpool'
+if_down_cmd = '/usr/sbin/ip addr del 192.168.122.200/24 dev enp3s0'
+arping_path = '/usr/sbin'
+arping_cmd = '/usr/sbin/arping -U 192.168.122.200 -w 1 -I enp3s0'
 ```
 
-> 🔑 **Key 4.3.5 vs 4.7 parameter differences:**
-> | 4.7 (CentOS, separate file) | 4.3.5 (Debian, inline) |
+> 🔑 **Debian vs RHEL parameter differences (both 4.7):**
+> | 4.7 (CentOS, separate file) | 4.7 (Debian, inline) |
 > |-----------------------------|------------------------|
-> | `heartbeat_hostnameN` | `heartbeat_destinationN` |
-> | `heartbeat_portN` | `heartbeat_destination_portN` |
-> | `heartbeat_deviceN` | `heartbeat_interfaceN` |
-> | `wd_priority` (unindexed) | `wd_priority0` (indexed) |
-> | `wd_authkey` (unindexed) | `wd_authkey0` (indexed) |
 > | `delegate_ip` | `delegate_IP` (uppercase) |
 > | `pgpool_watchdog.conf` | inline in `pgpool.conf` |
+> | (all other watchdog params identical) | |
 
 Per-node files (identical on both distros except config dir):
 
@@ -558,9 +555,9 @@ Per-node files (identical on both distros except config dir):
 echo -n "0" > /etc/pgpool-II/pgpool_node_id    # RHEL path
 # echo -n "0" > /etc/pgpool2/pgpool_node_id    # Debian path
 
-# pgpool needs to raise the VIP → sudoers entry
+# postgres needs to raise the VIP → sudoers entry
 cat > /etc/sudoers.d/pgpool-vip <<'EOF'
-pgpool ALL=(root) NOPASSWD: /sbin/ip, /usr/sbin/arping
+postgres ALL=(ALL) NOPASSWD: /usr/sbin/ip, /usr/sbin/arping
 EOF
 chmod 440 /etc/sudoers.d/pgpool-vip
 ```
@@ -578,8 +575,8 @@ pg_md5 -p -u pgpool_pcp   # enter the password when prompted → /etc/pgpool-II/
 # PostgreSQL user passwords for pgpool (plaintext file works with SCRAM)
 echo "postgres:CHANGE_ME_POSTGRES" > /etc/pgpool-II/pool_passwd
 echo "pgpool:CHANGE_ME_PGPOOL"   >> /etc/pgpool-II/pool_passwd
-chown pgpool:pgpool /etc/pgpool-II/pool_passwd /etc/pgpool-II/pcp.conf
-chmod 600 /etc/pgpool-II/pool_passwd /etc/pgpool-II/pcp.conf
+chown postgres:postgres /etc/pgpool-II/pool_passwd /etc/pgpool-II/pcp.conf
+chmod 0640 /etc/pgpool-II/pool_passwd /etc/pgpool-II/pcp.conf
 ```
 
 > 📋 **Config dir for these files:**
@@ -647,7 +644,8 @@ chown -R postgres:postgres /postgres
 cat > /etc/pgbackrest.conf <<'EOF'
 [global]
 repo1-path = /postgres/pgbackup
-repo1-retention-full = 2
+repo1-retention-archive-type = full
+repo1-retention-full = 1
 
 [maruf]
 pg1-host = 192.168.122.150

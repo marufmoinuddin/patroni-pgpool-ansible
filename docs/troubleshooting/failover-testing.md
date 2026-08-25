@@ -100,7 +100,7 @@ a pure-polling design is bounded by polling cadence plus detection time.
 
 **Fix (implemented 2026-08-12, PR #6 — `fix/switchover-detection`):**
 a Patroni `on_role_change` callback (`/usr/local/sbin/pgpool_role_signal.sh`,
-deployed by `08_Configure_Switchover_Signal.yml`) that, on promotion, confirms
+deployed by `03_Configure_Patroni.yml` on fresh installs / `Optional_Configure_Switchover_Signal.yml` to retrofit) that, on promotion, confirms
 via `patronictl` that this node is the Patroni Leader and immediately runs
 `pcp_promote_node` for its backend id on **all** pgpool nodes (including the
 VIP-holding watchdog leader). Plus `sr_check_period` tightened 10 → 3 as a

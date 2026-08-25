@@ -89,13 +89,13 @@ The repo deploys pgpool-II on **both** distro families with OS-conditional confi
 
 | Aspect | RHEL / CentOS / Stream 9 | Debian / Ubuntu |
 |--------|--------------------------|-----------------|
-| Package | `percona-pgpool-II-pg16` (4.7) | native `pgpool2` (4.3.5) — NOT `postgresql-16-pgpool2` |
+| Package | `percona-pgpool-II-pg16` (4.7) | PGDG `pgpool2` 4.7.2 + `postgresql-16-pgpool2` |
 | Config dir | `/etc/pgpool-II` | `/etc/pgpool2` |
 | Service | `pgpool` | `pgpool2` |
-| Watchdog config | separate `pgpool_watchdog.conf` | inline in `pgpool.conf` (legacy param names) |
-| Watchdog params | `heartbeat_hostnameN`, `heartbeat_portN`, `heartbeat_deviceN`, `wd_priority` (unindexed) | `heartbeat_destinationN`, `heartbeat_destination_portN`, `heartbeat_interfaceN`, `wd_priority0` (indexed) |
+| Watchdog config | separate `pgpool_watchdog.conf` | inline in `pgpool.conf` |
+| Watchdog params | `heartbeat_hostnameN`, `heartbeat_portN`, `heartbeat_deviceN`, `wd_priority` (unindexed) | same 4.7 names, inline; `delegate_IP` (uppercase) |
 
-> ⚠️ **Debian pitfall:** The Percona package `postgresql-16-pgpool2` is a **PostgreSQL 16 extension module only** — no daemon, no systemd unit, no config dir. It also installs `libpgpool2=4.7.0` which **hard-conflicts** with native `pgpool2` 4.3.5. Use native `pgpool2` only.
+> ⚠️ **Debian note:** pgpool-II is installed from **PGDG** (`apt.postgresql.org`) at **4.7.2** — the Percona repo ships no pgpool-II daemon for Debian. The playbooks add the PGDG repo, remove any old apt pin, and install `pgpool2` + `libpgpoolpcp3` + `postgresql-16-pgpool2` (the extension module) pinned to `4.7.2-1.pgdg*`. Do **not** install the native Debian `pgpool2` 4.3.5.
 
 ---
 

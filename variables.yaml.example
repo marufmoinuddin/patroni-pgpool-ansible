@@ -65,7 +65,7 @@ pgbackrest_repo_path: "/postgres/pgbackup"
 pmm_admin_password: "CHANGE_ME_PMM_ADMIN_PASSWORD"
 pg_pmm_user_password: "CHANGE_ME_PG_PMM_PASSWORD"
 
-# --- Cluster Health Monitoring (07_Configure_Cluster_Health.yml) ---
+# --- Cluster Health Monitoring (06_Configure_Cluster_Health.yml) ---
 # Command executed when the cluster is CRITICAL (etcd quorum lost / no Patroni
 # leader / pgpool watchdog quorum lost). Example:
 #   health_alert_command: "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"text\":\"$1\"}' https://hooks.example.com/webhook"
@@ -100,7 +100,7 @@ watchdog_authkey: ""
 
 # Exit pgpool when the watchdog loses quorum. Prevents a split-brain VIP
 # (two pgpool instances serving the VIP). 'on' recommended; 'off' keeps
-# pgpool running without quorum (riskier). Debian pgpool2 4.3.5+ supports it.
+# pgpool running without quorum (riskier). Debian pgpool2 4.7 supports it.
 pgpool_wd_quorum_exit: on
 
 # --- PostgreSQL Version ---

@@ -96,7 +96,7 @@ sudo -iu postgres pgbackrest --stanza=maruf --type=time \
   pmm-admin add postgresql   # add a PostgreSQL service
   ```
 
-## Health & Self-Healing (installed by playbook 07)
+## Health & Self-Healing (installed by playbook 06)
 
 ```bash
 # Self-heal timer status

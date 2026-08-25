@@ -141,7 +141,7 @@
         mode: '0755'
       when: ansible_os_family == "Debian"
 
-    # Ensure pid directory exists (Debian native pgpool2 4.3.5 fails without it)
+    # Ensure pid directory exists (Debian pgpool2 fails without it)
     - name: Ensure Pgpool pid directory exists (Debian)
       file:
         path: "/var/run/pgpool"
@@ -422,7 +422,7 @@
           # WATCHDOG CONFIGURATION - OS-conditional
           # ============================================================
           {% if ansible_os_family == "Debian" %}
-          # Debian native pgpool2 4.3.5: watchdog params in pgpool.conf
+          # Debian PGDG pgpool2 4.7: watchdog params in pgpool.conf
           # (verified against /usr/share/doc/pgpool2/examples/pgpool.conf.sample)
           use_watchdog = on
           wd_lifecheck_method = heartbeat
@@ -444,7 +444,7 @@
           heartbeat_port{{ loop.index0 }} = {{ heartbeat_port | default(9694) }}
           heartbeat_device{{ loop.index0 }} = '{{ vip_interface }}'
           {% endfor %}
-          # Virtual IP - 4.3.5 uses delegate_IP (uppercase IP)
+          # Virtual IP - Debian uses delegate_IP (uppercase IP)
           delegate_IP = '{{ vip }}'
           {% else %}
           # RHEL/CentOS Percona pgpool-II 4.7+: modern params in pgpool.conf

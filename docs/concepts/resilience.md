@@ -34,7 +34,7 @@ To use dedicated witnesses: add an `[etcd_nodes]` group (odd member count) to `h
 - `wd_authkey` is configurable via `watchdog_authkey` (identical on all nodes).
 - Duplicate config keys were removed from `pgpool.conf` (last-wins behaviour was a silent trap).
 
-## Self-Healing (07_Configure_Cluster_Health.yml)
+## Self-Healing (06_Configure_Cluster_Health.yml)
 
 | Timer | Interval | What it does |
 |-------|----------|--------------|
@@ -48,9 +48,9 @@ Durable event log (Test 4 instrumentation): every leader election/change, leader
 
 Set `health_alert_command` (e.g. a webhook curl) in `variables.yaml` to get paged *before* an outage becomes permanent.
 
-## Active Switchover Notification (08_Configure_Switchover_Signal.yml)
+## Active Switchover Notification (Optional_Configure_Switchover_Signal.yml)
 
-Patroni's `on_role_change` callback (`files/pgpool_role_signal.sh`) eliminates the ~4-minute polling gap on clean switchover:
+Patroni's `on_role_change` callback (`files/pgpool_role_signal.sh`) eliminates the ~4-minute polling gap on clean switchover. The callback is **baked into `03_Configure_Patroni.yml` for fresh installs**; the Optional playbook retrofits it onto an existing cluster.
 
 1. **Trigger:** Patroni invokes callback on promotion to primary
 2. **Authority check:** Confirms via `patronictl list -f json` that THIS node holds the DCS leader lease (etcd is the single source of truth — blocks old primary during any split-brain window)
