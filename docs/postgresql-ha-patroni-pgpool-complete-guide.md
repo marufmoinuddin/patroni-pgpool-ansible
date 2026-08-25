@@ -564,8 +564,9 @@ hostnamectl set-hostname db1      # db2, db3, db-backup respectively
 dnf install -y epel-release && dnf config-manager --set-enabled crb
 dnf install -y https://repo.percona.com/yum/percona-release-latest.noarch.rpm
 percona-release setup ppg-16
-dnf install -y percona-postgresql16-server percona-patroni percona-patroni-etcd \
-  etcd jq percona-pgpool-II-pg16 percona-pgpool-II-pg16-extensions percona-pgbackrest
+dnf install -y percona-postgresql16-server percona-postgresql16-contrib percona-patroni \
+  etcd jq percona-pgbackrest
+# pgpool-II 4.7 + extensions are installed in Phase 4 (playbook 04)
 
 # Debian — pgpool-II comes from PGDG (apt.postgresql.org), NOT Percona
 # Add the PGDG repo + key first, then install pgpool2 4.7.2 pinned
@@ -619,7 +620,7 @@ restapi:
   connect_address: 192.168.122.150:8008   # this node's IP
 
 etcd3:
-  host: 192.168.122.150:2379               # this node's etcd
+  hosts: 192.168.122.150:2379,192.168.122.151:2379,192.168.122.152:2379   # ALL etcd endpoints (DCS redundancy)
 
 bootstrap:
   dcs:
@@ -636,7 +637,7 @@ bootstrap:
         max_wal_senders: 10
         max_replication_slots: 20
         wal_log_hints: "on"
-        max_wal_size: '10GB'
+        max_wal_size: '10GB'         # pgtune-calculated in the playbook (dynamic)
         archive_mode: "off"          # pgBackRest handles archiving
         archive_timeout: 600s
 
@@ -767,14 +768,16 @@ repo1-path = /postgres/pgbackup
 repo1-retention-archive-type = full
 repo1-retention-full = 1
 [maruf]
-pg1-host = 192.168.122.150
+pg1-host = db1                          # hostname (the playbook uses node fqdn)
+pg1-host-user = postgres
 pg1-path = /postgres/data/16/maruf      # or RHEL path
 pg1-port = 5432
 
 # On each PG node (client only, for archiving)
 [global]
-repo1-host = 192.168.122.153
-repo1-path = /postgres/pgbackup
+repo1-host = db-backup                  # hostname of the backup node
+repo1-host-user = postgres
+protocol-timeout = 30                   # fail fast on a hung SSH session
 [maruf]
 pg1-path = /postgres/data/16/maruf
 
@@ -797,7 +800,7 @@ docker exec pmm-server change-admin-password YourNewPassword
 percona-release enable pmm3-client release
 # dnf install -y pmm3-client percona-pg_stat_monitor16   (RHEL; pg_stat_monitor not on Debian)
 pmm-admin config --server-insecure-tls --server-url=https://admin:YourNewPassword@192.168.122.153:443 --force
-pmm-admin add postgresql --username=pg_pmm --password=CHANGE_ME --service-name=db1-pg --host=localhost --port=5432
+pmm-admin add postgresql --username=pmm --password=CHANGE_ME --skip-connection-check
 # Browse to https://192.168.122.153:443
 ```
 
@@ -917,8 +920,8 @@ ETCDCTL_API=3 etcdctl --endpoints=http://192.168.122.150:2379 get /percona_lab/m
 pcp_watchdog_info -h localhost -p 9898 -U pgpool_pcp -w    # watchdog cluster / VIP owner
 pcp_node_info    -h localhost -p 9898 -U pgpool_pcp -w     # backend node status
 pcp_pool_status  -h localhost -p 9898 -U pgpool_pcp -w     # pool status per database
-pcp_attach_node  -h localhost -p 9898 -U pgpool_pcp -w -n 1   # re-attach a backend
-pcp_detach_node  -h localhost -p 9898 -U pgpool_pcp -w -n 1   # detach for maintenance
+pcp_attach_node  -h localhost -p 9898 -U pgpool_pcp -w 1   # re-attach backend node 1 (node id is positional)
+pcp_detach_node  -h localhost -p 9898 -U pgpool_pcp -w 1   # detach for maintenance
 journalctl -u pgpool -f                                    # pgpool logs
 ```
 
@@ -962,10 +965,10 @@ Set `health_alert_command` (e.g. a webhook curl) in `variables.yaml` to get page
 
 ## 12. Production Recommendations
 
-1. **Verify the VIP interface** — the playbook defaults to `eth0`; check `ip link` and set `vip_interface` accordingly (e.g. `ens3`, `enp1s0`).
+1. **Verify the VIP interface** — the playbook **auto-detects** the default NIC (`eth0` on CentOS Stream 9, `enp3s0`/`enp1s0` on Debian 12). If that's wrong, set `vip_interface_override` in `variables.yaml` (check `ip link` first).
 2. **Tune failover timing** — defaults (`ttl: 30`, `loop_wait: 10`) give ~40 s failover. For faster failover, lower `ttl` to 15–20 s (keep it comfortably above `loop_wait`). Remember: a higher `ttl` also means *longer* downtime before a failover completes — that is the "wait for preferred leader" knob.
 3. **Set `maximum_lag_on_failover` sensibly** — 1 MB (current default) is conservative; consider 100 MB–1 GB for busy workloads so a slightly-lagged replica can still be promoted.
-4. **Use `wal_keep_size`** rather than legacy `wal_keep_segments` on PG 16 if tuning WAL retention manually (Patroni's defaults with slots are fine for most setups).
+4. **WAL retention** — the playbook already sets `wal_keep_size: 1GB` (PG 16); no need for the legacy `wal_keep_segments`.
 5. **Separate disks** — put `/postgres/data` and `/var/lib/etcd` on dedicated NVMe/SSD storage; etcd is latency-sensitive. (The playbooks refuse to run when etcd/PostgreSQL data sits on volatile tmpfs/ramfs.)
 6. **Automate backups** — the playbook stops at printing the pgBackRest commands by design; in production schedule them:
    ```bash

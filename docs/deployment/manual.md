@@ -73,10 +73,10 @@ percona-release setup ppg-16
 
 # 4. Install everything
 dnf install -y \
-  percona-postgresql16-server \
-  percona-patroni percona-patroni-etcd etcd jq \
-  percona-pgpool-II-pg16 percona-pgpool-II-pg16-extensions \
+  percona-postgresql16-server percona-postgresql16-contrib \
+  percona-patroni etcd jq \
   percona-pgbackrest
+# pgpool-II 4.7 + extensions are installed in Phase 4 (playbook 04)
 ```
 
 #### Debian / Ubuntu
@@ -192,7 +192,7 @@ restapi:
   connect_address: 192.168.122.150:8008   # this node's IP
 
 etcd3:
-  host: 192.168.122.150:2379               # this node's etcd
+  hosts: 192.168.122.150:2379,192.168.122.151:2379,192.168.122.152:2379   # ALL etcd endpoints (DCS redundancy)
 
 bootstrap:
   dcs:
@@ -211,7 +211,7 @@ bootstrap:
         max_replication_slots: 20
         wal_log_hints: "on"
         logging_collector: "on"
-        max_wal_size: '10GB'
+        max_wal_size: '10GB'         # pgtune-calculated in the playbook (dynamic)
         archive_mode: "off"
         archive_timeout: 600s
         archive_command: "cp -f %p /postgres/pgbackup/maruf/archive/%f"
@@ -569,8 +569,10 @@ chmod 440 /etc/sudoers.d/pgpool-vip
 Create the PCP passfile and pool password file:
 
 ```bash
-# PCP user (pgpool_pcp / your password) — generates a pg_md5 hash
-pg_md5 -p -u pgpool_pcp   # enter the password when prompted → /etc/pgpool-II/pcp.conf
+# PCP user (pgpool_pcp / your password) — MD5 hash
+# NOTE: the playbook computes this via Ansible's hash('md5') filter (not pg_md5)
+# so passwords containing shell metacharacters like '$' are hashed correctly.
+pg_md5 -p -u pgpool_pcp   # manual alternative → /etc/pgpool-II/pcp.conf
 
 # PostgreSQL user passwords for pgpool (plaintext file works with SCRAM)
 echo "postgres:CHANGE_ME_POSTGRES" > /etc/pgpool-II/pool_passwd
@@ -648,7 +650,8 @@ repo1-retention-archive-type = full
 repo1-retention-full = 1
 
 [maruf]
-pg1-host = 192.168.122.150
+pg1-host = db1                          # hostname (the playbook uses node fqdn)
+pg1-host-user = postgres
 pg1-path = /postgres/data/16/maruf      # DEBIAN PATH — change for RHEL
 pg1-port = 5432
 EOF
@@ -656,8 +659,9 @@ EOF
 # /etc/pgbackrest.conf on each PG NODE (client only, for archiving)
 cat > /etc/pgbackrest.conf <<'EOF'
 [global]
-repo1-host = 192.168.122.153
-repo1-path = /postgres/pgbackup
+repo1-host = db-backup                  # hostname of the backup node
+repo1-host-user = postgres
+protocol-timeout = 30                   # fail fast on a hung SSH session
 
 [maruf]
 pg1-path = /postgres/data/16/maruf      # DEBIAN PATH — change for RHEL
@@ -704,8 +708,7 @@ pmm-admin config --server-insecure-tls \
   --server-url=https://admin:YourNewPassword@192.168.122.153:443 --force
 
 # 4. Add PostgreSQL monitoring (repeat on each node)
-pmm-admin add postgresql --username=pg_pmm --password=CHANGE_ME \
-  --service-name=db1-pg --host=localhost --port=5432
+pmm-admin add postgresql --username=pmm --password=CHANGE_ME --skip-connection-check
 
 # 5. Browse to https://192.168.122.153:443 and watch the dashboards!
 ```
@@ -734,8 +737,7 @@ pmm-admin config --server-insecure-tls \
   --server-url=https://admin:YourNewPassword@192.168.122.153:443 --force
 
 # 4. Add PostgreSQL monitoring (repeat on each node)
-pmm-admin add postgresql --username=pg_pmm --password=CHANGE_ME \
-  --service-name=db1-pg --host=localhost --port=5432
+pmm-admin add postgresql --username=pmm --password=CHANGE_ME --skip-connection-check
 
 # 5. Browse to https://192.168.122.153:443 and watch the dashboards!
 ```

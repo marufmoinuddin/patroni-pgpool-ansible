@@ -3,7 +3,7 @@
 1. **Change the VIP interface** — the playbook defaults to `eth0`; verify with `ip link` and set `vip_interface` accordingly (e.g. `ens3`, `enp1s0`).
 2. **Tune failover timing** — the defaults (`ttl: 30`, `loop_wait: 10`) give ~40s failover. For faster failover, lower `ttl` to 15–20s (but keep it comfortably above `loop_wait`).
 3. **Set `maximum_lag_on_failover` sensibly** — 1 MB (current default) prevents promoting a far-behind replica; consider 100 MB–1 GB for busy workloads so a slightly-lagged replica can still be promoted.
-4. **Use `wal_keep_size`** instead of the legacy `wal_keep_segments` on PG 16 if you tune WAL retention manually (Patroni's defaults with slots are fine for most setups).
+4. **WAL retention** — the playbook already sets `wal_keep_size: 1GB` (PG 16); no need for the legacy `wal_keep_segments`.
 5. **Separate disks** — put `/postgres/data` and `/var/lib/etcd` on dedicated NVMe/SSD storage; etcd is latency-sensitive.
 6. **Automate the first backup** — the playbook intentionally stops at printing the pgBackRest commands. In production, schedule:
    ```bash

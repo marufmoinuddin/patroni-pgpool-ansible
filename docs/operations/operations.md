@@ -61,9 +61,9 @@ pcp_node_info -h localhost -p 9898 -U pgpool_pcp -w
 # Pool status per database
 pcp_pool_status -h localhost -p 9898 -U pgpool_pcp -w
 
-# Attach / detach a backend manually
-pcp_attach_node -h localhost -p 9898 -U pgpool_pcp -w -n 1
-pcp_detach_node -h localhost -p 9898 -U pgpool_pcp -w -n 1
+# Attach / detach a backend manually (node id is positional)
+pcp_attach_node -h localhost -p 9898 -U pgpool_pcp -w 1
+pcp_detach_node -h localhost -p 9898 -U pgpool_pcp -w 1
 
 # pgpool logs
 journalctl -u pgpool -f
