@@ -103,7 +103,7 @@ ansible-playbook -i hosts site.yml --ask-vault-pass
 ansible-playbook -i hosts site.yml
 ```
 
-> ⏳ What you'll see: play 01 installs packages on all nodes (slowest), play 02 forms the etcd quorum, play 03 bootstraps PostgreSQL with Patroni (primary first, then replicas), play 04 starts the pgpool watchdog cluster, play 05 wires up pgBackRest, play 06 brings up PMM. **Green = done.**
+> ⏳ What you'll see: play 01 installs packages on all nodes (slowest), play 02 forms the etcd quorum, play 03 bootstraps PostgreSQL with Patroni (primary first, then replicas), play 04 starts the pgpool watchdog cluster, play 05 wires up pgBackRest, play 06 deploys the cluster self-heal + health monitoring. **Green = done.** (PMM, play 07, is **disabled by policy** — commented out in `site.yml`.)
 
 ## Step 5 — Post-Deployment Checklist
 
@@ -130,17 +130,12 @@ ansible-playbook -i hosts site.yml
    psql -h 192.168.122.200 -p 9999 -U postgres -d postgres -c "SELECT 1;"
    ```
 
-5. **Create the pgBackRest stanza + first backup** (the playbook prints these, by design — they're intentionally manual so *you* decide when to take the first backup):
+5. **pgBackRest stanza + first backup** — play 05 runs `stanza-create` and an initial `--type=full backup` automatically. Verify them (and schedule ongoing backups):
    ```bash
-   sudo -iu postgres pgbackrest --stanza=maruf stanza-create
-   sudo -iu postgres pgbackrest --stanza=maruf --type=full backup
    sudo -iu postgres pgbackrest --stanza=maruf info
    ```
 
-6. **Log into PMM:**
-   - URL: `https://192.168.122.153:443`
-   - User: `admin` / your chosen password
-   - You should see 3 PostgreSQL nodes reporting metrics
+6. **PMM (optional)** — PMM is **disabled by policy** in `site.yml` (play 07 is commented out). If you re-enable it, the PMM web UI is at `https://192.168.122.153:443` (user `admin` / your chosen password) and you should see 3 PostgreSQL nodes reporting metrics.
 
 ## Rerunning Safely
 
@@ -150,7 +145,7 @@ Every playbook is idempotent. If something failed midway, fix it and re-run:
 ansible-playbook -i hosts site.yml
 ```
 
-Only play 02 wipes etcd data **by design** (it bootstraps a fresh cluster). If your cluster is already healthy and you re-run, Patroni will simply reconnect — **your data is safe**. On later builds, re-running `site.yml` no longer wipes etcd at all — only `etcd_force_reset: true` (fresh bootstrap / DR restore) wipes the DCS (see [Resilience](../concepts/resilience.md)).
+Play 02 never wipes etcd data on re-runs — the destructive wipe happens **only when `etcd_force_reset: true`** (fresh bootstrap / DR restore). If your cluster is already healthy and you re-run, Patroni will simply reconnect — **your data is safe** (see [Resilience](../concepts/resilience.md)).
 
 ---
 

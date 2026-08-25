@@ -51,7 +51,7 @@ ansible-playbook -i hosts site.yml --syntax-check
 ansible-playbook -i hosts site.yml --ask-vault-pass
 ```
 
-> ⏳ Play 01 installs packages (slowest), play 02 forms the etcd quorum, play 03 bootstraps PostgreSQL + Patroni, play 04 starts the pgpool watchdog cluster + VIP, play 05 wires pgBackRest, play 06 brings up PMM, play 07 deploys self-healing timers, play 08 deploys the switchover-signal callback. **Green = done.**
+> ⏳ Play 01 installs packages (slowest), play 02 forms the etcd quorum, play 03 bootstraps PostgreSQL + Patroni, play 04 starts the pgpool watchdog cluster + VIP, play 05 wires pgBackRest, play 06 deploys the cluster self-heal + health monitoring. **Green = done.** (PMM, play 07, is **disabled by policy** — commented out in `site.yml`; the switchover-signal callback is baked into play 03 for fresh installs.)
 
 ## 5. Post-Deployment Checklist
 
@@ -77,14 +77,12 @@ ansible-playbook -i hosts site.yml --ask-vault-pass
    psql -h 192.168.122.200 -p 9999 -U postgres -d postgres -c "SELECT 1;"
    ```
 
-5. **Create the pgBackRest stanza + first backup** (intentionally manual — you decide when):
+5. **pgBackRest stanza + first backup** — play 05 runs `stanza-create` and an initial `--type=full backup` automatically. Verify them (and schedule ongoing backups):
    ```bash
-   sudo -iu postgres pgbackrest --stanza=maruf stanza-create
-   sudo -iu postgres pgbackrest --stanza=maruf --type=full backup
    sudo -iu postgres pgbackrest --stanza=maruf info
    ```
 
-6. **Log into PMM:** `https://192.168.122.153:443` (user `admin` / your password) — 3 PostgreSQL nodes reporting.
+6. **PMM (optional)** — PMM is **disabled by policy** in `site.yml` (play 07 is commented out). If you re-enable it, the PMM web UI is at `https://192.168.122.153:443` (user `admin` / your password) — 3 PostgreSQL nodes reporting.
 
 ## Rerunning Safely
 

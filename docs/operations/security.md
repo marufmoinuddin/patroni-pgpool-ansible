@@ -19,9 +19,9 @@
 - Use **Ansible Vault** for the entire `variables.yaml`: `ansible-vault encrypt variables.yaml` — then run playbooks with `--ask-vault-pass`
 - **Never commit `variables.yaml` to git** — it's in `.gitignore`. Only `variables.yaml.example` is committed.
 - Restrict firewall rules to the **cluster subnet** only
-- Never expose etcd (:2379/2380), Patroni REST (:8008), or PostgreSQL (:5432) to the public internet — only the pgpool VIP (:9999) and PMM (:443) should be reachable by application/admin networks
+- Never expose etcd (:2379/2380), Patroni REST (:8008), or PostgreSQL (:5432) to the public internet — only the pgpool VIP (:9999) should be reachable by application/admin networks (and PMM :443, where enabled — it is disabled by policy in `site.yml`)
 - Put the `pgpass` file somewhere private with `0600` permissions (the playbook uses `/tmp/pgpass0` for bootstrap simplicity — move it after first boot if you prefer)
-- Keep PMM behind a VPN or at minimum behind strong auth (change the admin password on first login)
+- Keep PMM behind a VPN or at minimum behind strong auth (change the admin password on first login) — relevant only if you re-enable PMM (play 07)
 
 ---
 

@@ -86,7 +86,9 @@ sudo -iu postgres pgbackrest --stanza=maruf --type=time \
   --target="2026-08-07 12:00:00" restore
 ```
 
-## Monitoring (PMM)
+## Monitoring (PMM) — optional, disabled by policy
+
+PMM is **disabled by policy** in `site.yml` (play 07 is commented out). If you re-enable it:
 
 - **Web UI:** `https://192.168.122.153:443` — PostgreSQL Overview, replication graphs, query analytics
 - **CLI from any PG node:**
@@ -95,6 +97,8 @@ sudo -iu postgres pgbackrest --stanza=maruf --type=time \
   pmm-admin status        # agent health
   pmm-admin add postgresql   # add a PostgreSQL service
   ```
+
+Without PMM, cluster health is still monitored by playbook 06's `cluster_health.sh` (see below).
 
 ## Health & Self-Healing (installed by playbook 06)
 

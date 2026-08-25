@@ -75,7 +75,7 @@ Without slots, a slow or disconnected replica could cause the primary to recycle
 
 Patroni uses etcd's **Raft consensus algorithm** for leader election. Simplified:
 
-1. Each Patroni node tries to acquire a lock in etcd: `/service/<scope>/leader`
+1. Each Patroni node tries to acquire a lock in etcd: `/percona_lab/maruf/leader` (namespace `percona_lab` + scope `maruf`)
 2. The lock is a key with a **TTL** (time-to-live, e.g. 30 seconds)
 3. The node that creates the key becomes leader; the others become followers
 4. The leader must **renew the lock** (heartbeat) before the TTL expires

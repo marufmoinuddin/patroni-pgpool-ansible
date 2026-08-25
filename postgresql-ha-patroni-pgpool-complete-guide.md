@@ -194,7 +194,7 @@ Plus a 4th node (db-backup, 192.168.122.153):
 | db1 | 192.168.122.150 | PostgreSQL 16 + Patroni + etcd + pgpool-II |
 | db2 | 192.168.122.151 | PostgreSQL 16 + Patroni + etcd + pgpool-II |
 | db3 | 192.168.122.152 | PostgreSQL 16 + Patroni + etcd + pgpool-II |
-| db-backup | 192.168.122.153 | pgBackRest server + PMM Server (Docker) |
+| db-backup | 192.168.122.153 | pgBackRest server + PMM Server (Docker) — **PMM optional, disabled by policy** |
 
 **Applications connect ONLY to the Virtual IP `192.168.122.200:9999` and never touch individual nodes.**
 
@@ -566,7 +566,7 @@ dnf install -y https://repo.percona.com/yum/percona-release-latest.noarch.rpm
 percona-release setup ppg-16
 dnf install -y percona-postgresql16-server percona-postgresql16-contrib percona-patroni \
   etcd jq percona-pgbackrest
-# pgpool-II 4.7 + extensions are installed in Phase 4 (playbook 04)
+# pgpool-II 4.7 is installed in playbook 01 (percona-pgpool-II-pg16); extensions are added in playbook 04
 
 # Debian — pgpool-II comes from PGDG (apt.postgresql.org), NOT Percona
 # Add the PGDG repo + key first, then install pgpool2 4.7.2 pinned
@@ -637,7 +637,7 @@ bootstrap:
         max_wal_senders: 10
         max_replication_slots: 20
         wal_log_hints: "on"
-        max_wal_size: '10GB'         # pgtune-calculated in the playbook (dynamic)
+        # max_wal_size is pgtune-calculated dynamically in the playbook (not a fixed 10GB)
         archive_mode: "off"          # pgBackRest handles archiving
         archive_timeout: 600s
 
@@ -725,7 +725,9 @@ hostname2 = '192.168.122.152'
 wd_port2 = 9000
 pgpool_port2 = 9999
 # Local node priority + auth key (unindexed in 4.7)
-wd_priority = 1
+# wd_priority is computed per node as wd_priority_base + (3 - node_index):
+# db1=3, db2=2, db3=1 (this is the db1 example)
+wd_priority = 3
 wd_authkey = 'CHANGE_ME_WD_AUTH'
 # Exit pgpool if the watchdog loses quorum (prevents split-brain VIP)
 wd_quorum_exit = on
@@ -789,7 +791,9 @@ sudo -iu postgres pgbackrest --stanza=maruf info
 
 > Archiving must be in place **before** the first backup for a complete point-in-time-recovery chain.
 
-### Phase 6 — PMM (optional, backup node `.153` + PG nodes)
+### Phase 6 — PMM (optional, backup node `.153` + PG nodes) — disabled by policy
+
+> ⚠️ **PMM is disabled by policy** in `site.yml` (play 07 is commented out). The steps below are for reference if you re-enable it. The playbook installs the `pmm-client` package (not `pmm3-client`).
 
 ```bash
 # On the backup node — PMM Server as a Docker container (image listens on 8443 internally)
@@ -798,7 +802,7 @@ docker exec pmm-server change-admin-password YourNewPassword
 
 # On each PG node — PMM Client
 percona-release enable pmm3-client release
-# dnf install -y pmm3-client percona-pg_stat_monitor16   (RHEL; pg_stat_monitor not on Debian)
+# dnf install -y pmm-client percona-pg_stat_monitor16   (RHEL; pg_stat_monitor not on Debian)
 pmm-admin config --server-insecure-tls --server-url=https://admin:YourNewPassword@192.168.122.153:443 --force
 pmm-admin add postgresql --username=pmm --password=CHANGE_ME --skip-connection-check
 # Browse to https://192.168.122.153:443
@@ -854,9 +858,8 @@ ip addr show eth0 | grep 192.168.122.200
 # 4. You can connect through the VIP
 psql -h 192.168.122.200 -p 9999 -U postgres -d postgres -c "SELECT 1;"
 
-# 5. Create the pgBackRest stanza + first backup (intentionally manual — you decide when)
-sudo -iu postgres pgbackrest --stanza=maruf stanza-create
-sudo -iu postgres pgbackrest --stanza=maruf --type=full backup
+# 5. Verify the pgBackRest stanza + first backup (play 05 runs stanza-create + full backup automatically)
+sudo -iu postgres pgbackrest --stanza=maruf info
 
 # 6. Log into PMM at https://192.168.122.153:443 (where enabled)
 ```
@@ -869,7 +872,7 @@ sudo -iu postgres pgbackrest --stanza=maruf --type=full backup
 | 02 | `02_Configure_Etcd.yml` | Writes the etcd config on all 3 nodes, starts etcd, verifies quorum. Only wipes etcd data when `etcd_force_reset: true` (fresh bootstrap / DR) — re-runs on a healthy cluster never wipe the DCS. |
 | 03 | `03_Configure_Patroni.yml` | Writes `patroni.yml` (full HA config, pgtune-calculated parameters, watchdog, callbacks), installs the systemd unit with an `ExecStartPre` that waits for etcd, **starts the primary first**, waits, then starts replicas — then verifies with `patronictl list`. Also deploys the `pgpool_role_signal.sh` `on_role_change` callback (fresh installs). |
 | 04 | `04_Configure_Pgpool.yml` | Adds the PGDG repo and installs pgpool-II 4.7 (Debian), writes `pgpool.conf` + **OS-conditional watchdog config** (CentOS: separate `pgpool_watchdog.conf`; Debian: inline params — both 4.7), `pool_hba.conf` + `pool_passwd` + `pcp.conf`, deploys Patroni-aware `failover.sh` / `follow_master.sh`, sets `pgpool_node_id`, and starts the watchdog cluster so the VIP is claimed. **Auto-detects the VIP interface.** |
-| 05 | `05_Configure_Pgbackrest.yml` | Installs/connects pgBackRest on the backup node, exchanges SSH keys with all PG nodes, writes `pgbackrest.conf` with stanza `maruf`, and prints the commands for the first backup. |
+| 05 | `05_Configure_Pgbackrest.yml` | Installs/connects pgBackRest on the backup node, exchanges SSH keys with all PG nodes, writes `pgbackrest.conf` with stanza `maruf`, and **runs `stanza-create` + an initial `--type=full backup` automatically** (printing the equivalent manual commands as a fallback). |
 | 06 | `06_Configure_Cluster_Health.yml` | Deploys the self-healing timers (`patroni-self-heal.timer` every 30 s, `cluster-health.timer` every 60 s), the health log, Prometheus textfile metrics, an alert command hook, and the durable leader-event log. |
 | 07 | `07_Install_Pmm_Monitoring.yml` | Runs the PMM Server Docker container on the backup node (cleans stale `pmm-data` first), opens the firewall, installs PMM Client on all 3 PG nodes (skips `pg_stat_monitor` on Debian), registers them. **Disabled by policy — not imported by `site.yml`.** |
 | Optional | `Optional_Configure_Switchover_Signal.yml` | Deploys `pgpool_role_signal.sh` as Patroni's `on_role_change` callback — on promotion to primary, it confirms the node holds the DCS leader lease, maps the IP to a pgpool backend node_id, and runs `pcp_promote_node` on **all** pgpool nodes. This is the fix that eliminated the ~4-minute switchover detection gap (now ~3–4 s). **Baked into `03_Configure_Patroni.yml` for fresh installs; this playbook is only needed to retrofit an existing cluster. Not imported by `site.yml`.** |
@@ -970,7 +973,7 @@ Set `health_alert_command` (e.g. a webhook curl) in `variables.yaml` to get page
 3. **Set `maximum_lag_on_failover` sensibly** — 1 MB (current default) is conservative; consider 100 MB–1 GB for busy workloads so a slightly-lagged replica can still be promoted.
 4. **WAL retention** — the playbook already sets `wal_keep_size: 1GB` (PG 16); no need for the legacy `wal_keep_segments`.
 5. **Separate disks** — put `/postgres/data` and `/var/lib/etcd` on dedicated NVMe/SSD storage; etcd is latency-sensitive. (The playbooks refuse to run when etcd/PostgreSQL data sits on volatile tmpfs/ramfs.)
-6. **Automate backups** — the playbook stops at printing the pgBackRest commands by design; in production schedule them:
+6. **Automate backups** — play 05 runs the initial `stanza-create` + full backup automatically; in production schedule the ongoing ones:
    ```bash
    # cron on the backup node
    0 1 * * * sudo -iu postgres pgbackrest --stanza=maruf --type=incr backup

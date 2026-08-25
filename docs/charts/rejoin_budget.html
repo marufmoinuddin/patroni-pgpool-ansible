@@ -17,7 +17,7 @@
 <h1>Killed-node rejoin — vs the ≤10-minute budget</h1>
 <p class="sub">Time from vm-start to replication authorized (Patroni state: streaming, 0 lag), per iteration</p>
 <div id="container"></div>
-<p class="note">Source: docs/step6_failover_report.md §3. Budget line at 600s. All 5 rejoins landed 36–40s — a 15× margin. Recovery via Patroni normal re-bootstrap (pg_rewind + WAL catch-up); no Ansible re-provisioning.</p>
+<p class="note">Source: docs/solutions/failover-test-report.md §3. Budget line at 600s. All 5 rejoins landed 36–40s — a 15× margin. Recovery via Patroni normal re-bootstrap (pg_rewind + WAL catch-up); no Ansible re-provisioning.</p>
 <script>
   const chart = new G2.Chart({ container: 'container', autoFit: true });
 

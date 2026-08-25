@@ -1,6 +1,6 @@
 # Patroni + PostgreSQL + pgpool-II High Availability Cluster
 
-> **Automated, validated, 3-node HA PostgreSQL 16** (with pgBackRest + PMM) on CentOS Stream 9 / RHEL 9 and Debian 12 / Ubuntu — deployed with Ansible or by hand.
+> **Automated, validated, 3-node HA PostgreSQL 16** (with pgBackRest; PMM optional and disabled by policy) on CentOS Stream 9 / RHEL 9 and Debian 12 / Ubuntu — deployed with Ansible or by hand.
 
 ## Abstract
 
@@ -13,7 +13,7 @@ This repository deploys a **production-grade, 3-node high-availability PostgreSQ
   - **CentOS/RHEL:** pgpool-II 4.7 (Percona package, config in `/etc/pgpool-II`, separate `pgpool_watchdog.conf`)
   - **Debian/Ubuntu:** pgpool-II 4.7 (PGDG repo, config in `/etc/pgpool2`, watchdog params inline in `pgpool.conf`)
 - **pgBackRest** — backup & point-in-time recovery
-- **PMM** (Percona Monitoring & Management) — dashboards and alerts (optional, policy-controlled)
+- **PMM** (Percona Monitoring & Management) — dashboards and alerts (**optional, disabled by policy** — playbook 07 is commented out in `site.yml`; see below)
 
 You can deploy everything **automatically with Ansible** (recommended), or **step-by-step by hand** (great for learning exactly what is happening under the hood). Both paths are documented.
 
@@ -81,7 +81,7 @@ App → pgpool-II VIP 192.168.122.200:9999 (watchdog cluster, 3 nodes)
    ↘ pgpool back to → PG nodes
         ↘ VIP floats via watchdog quorum
 
-Backup node (.153): pgBackRest + PMM Server (Docker)
+Backup node (.153): pgBackRest (PMM Server Docker container is optional and disabled by policy)
 ```
 
 **Patroni owns the data plane** — which node is primary, replication, failover, slots, config.

@@ -55,7 +55,7 @@
 
 Plus a **backup/monitoring node** (db-backup: 192.168.122.153):
 - **pgBackRest** — receives archived WAL + makes full backups of the cluster
-- **PMM Server** — monitoring web dashboard (Docker container)
+- **PMM Server** — monitoring web dashboard (Docker container; **optional, disabled by policy** — play 07 is commented out in `site.yml`)
 
 ---
 
@@ -68,7 +68,7 @@ Plus a **backup/monitoring node** (db-backup: 192.168.122.153):
 | **etcd** | Distributed consensus store — holds leader lock, cluster state, configuration | Does not manage PostgreSQL; does not understand SQL |
 | **pgpool-II** | Connection middleware — routing, pooling, read balancing, VIP management | Does not manage PostgreSQL replication; does not elect leaders |
 | **pgBackRest** | Backup & restore engine — full/incremental backups, archiving, PITR | Does not manage HA; does not route traffic |
-| **PMM** | Monitoring — dashboards, alerting, query analytics (pg_stat_monitor) | Does not manage HA; is not required for failover |
+| **PMM** | Monitoring — dashboards, alerting, query analytics (pg_stat_monitor) — **optional, disabled by policy** | Does not manage HA; is not required for failover |
 
 ---
 
@@ -82,7 +82,7 @@ Plus a **backup/monitoring node** (db-backup: 192.168.122.153):
 6. When the primary fails, Patroni on a replica **acquires the lock and promotes** PostgreSQL
 7. pgpool-II detects the new primary via health checks and **routes traffic there**
 8. The **VIP moves** to the pgpool-II node that is currently the watchdog leader (independent of the PostgreSQL primary)
-9. **pgBackRest** keeps archiving WAL; **PMM** keeps graphing everything
+9. **pgBackRest** keeps archiving WAL; **PMM** keeps graphing everything (where enabled).
 
 ---
 
@@ -93,13 +93,14 @@ Plus a **backup/monitoring node** (db-backup: 192.168.122.153):
 | SSH | 22 | Admin → All nodes | Remote administration |
 | **pgpool-II (VIP)** | **9999** | App servers → VIP | **Client connection endpoint** |
 | PCP (pgpool control) | 9898 | Admin → All nodes | pcp_* admin commands |
-| Watchdog heartbeat | 9000 | All nodes ↔ All nodes | pgpool-II watchdog inter-node checks |
+| Watchdog control (wd_port) | 9000 | All nodes ↔ All nodes | pgpool-II watchdog inter-node control |
+| Watchdog heartbeat | 9694 | All nodes ↔ All nodes | pgpool-II watchdog heartbeat lifecheck (must differ from wd_port 9000) |
 | PostgreSQL | 5432 | All nodes ↔ All nodes | Replication + pgpool health checks |
 | Patroni REST API | 8008 | All nodes ↔ All nodes | Health checks, `patronictl` |
 | etcd client | 2379 | All nodes ↔ All nodes | Patroni ↔ etcd communication |
 | etcd peer | 2380 | All nodes ↔ All nodes | etcd Raft (cluster) communication |
 | pgBackRest | 22 (SSH) | PG nodes → backup node | WAL archiving / backups |
-| PMM Server | 443 | Admin / PG nodes → backup node | Monitoring web UI (HTTPS) |
+| PMM Server | 443 | Admin / PG nodes → backup node | Monitoring web UI (HTTPS) — **optional, disabled by policy** |
 
 > 🔥 **Firewall rule:** Allow these ports **only between cluster nodes** (source = cluster subnet). Do not expose etcd, the Patroni REST API, or PostgreSQL directly to application networks — **only the pgpool-II VIP**.
 

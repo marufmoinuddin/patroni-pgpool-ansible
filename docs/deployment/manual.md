@@ -136,10 +136,13 @@ cat > /etc/systemd/system/etcd.service <<'EOF'
 [Unit]
 Description=etcd key-value store
 Documentation=https://etcd.io/docs/
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Environment="TOKEN=PostgreSQL_HA_Cluster_1"
+# initial-cluster-state is 'new' on a fresh bootstrap, 'existing' on re-runs/reboots
+# (the playbook derives this from whether /var/lib/etcd/member already exists)
 Environment="CLUSTER_STATE=new"
 Environment="THIS_NAME={{ ansible_hostname }}"
 Environment="THIS_IP={{ ansible_default_ipv4.address }}"
@@ -158,6 +161,7 @@ ExecStart=/usr/bin/etcd \
 
 Restart=always
 RestartSec=5
+LimitNOFILE=65535
 
 [Install]
 WantedBy=multi-user.target
@@ -194,6 +198,14 @@ restapi:
 etcd3:
   hosts: 192.168.122.150:2379,192.168.122.151:2379,192.168.122.152:2379   # ALL etcd endpoints (DCS redundancy)
 
+# Self-fencing: if this Patroni loses DCS quorum / becomes partitioned, it stops
+# feeding the kernel watchdog (softdog) and the host is rebooted — preventing a
+# stale primary from accepting writes (split-brain protection).
+watchdog:
+  mode: automatic
+  device: /dev/watchdog
+  safety_margin: 5
+
 bootstrap:
   dcs:
     ttl: 30
@@ -210,11 +222,14 @@ bootstrap:
         max_wal_senders: 10
         max_replication_slots: 20
         wal_log_hints: "on"
+        wal_keep_size: "1GB"
         logging_collector: "on"
-        max_wal_size: '10GB'         # pgtune-calculated in the playbook (dynamic)
+        # max_wal_size is pgtune-calculated dynamically in the playbook (not a fixed 10GB)
         archive_mode: "off"
         archive_timeout: 600s
-        archive_command: "cp -f %p /postgres/pgbackup/maruf/archive/%f"
+        # NOTE: no archive_command here — archiving is OFF by default. If you run
+        # pgBackRest (play 05), it re-enables archive_mode and sets the pgbackrest
+        # archive-push/archive-get commands.
 
   initdb:
     - encoding: UTF8
@@ -264,6 +279,13 @@ postgresql:
   basebackup:
     checkpoint: 'fast'
 
+  # Active switchover signal: on promotion, immediately tell pgpool
+  # (pcp_promote_node on every pgpool node) instead of waiting for sr_check
+  # polling to notice the role change. Patroni reads callbacks from the
+  # postgresql: subsection.
+  callbacks:
+    on_role_change: /usr/local/sbin/pgpool_role_signal.sh
+
 tags:
   nofailover: false
   noloadbalance: false
@@ -288,18 +310,23 @@ chown -R postgres:postgres /var/lib/pgsql
 cat > /etc/systemd/system/patroni.service <<'EOF'
 [Unit]
 Description=Runners to orchestrate a high-availability PostgreSQL
-After=syslog.target network.target etcd.service
+After=syslog.target network-online.target etcd.service
+Wants=network-online.target
+Requires=etcd.service   # etcd is co-located on this node
 
 [Service]
 Type=simple
 User=postgres
 Group=postgres
+ExecStartPre=/usr/local/sbin/wait_for_etcd.sh
 ExecStart=/usr/bin/patroni /etc/patroni/patroni.yml
 ExecReload=/bin/kill -s HUP $MAINPID
 KillMode=process
 TimeoutSec=30
-Restart=always
-RestartSec=10s
+Restart=on-failure
+RestartSec=15s
+# Never let systemd give up on Patroni - it must retry forever
+StartLimitIntervalSec=0
 
 [Install]
 WantedBy=multi-user.target
@@ -325,18 +352,23 @@ pg_ctlcluster 16 maruf stop
 cat > /etc/systemd/system/patroni.service <<'EOF'
 [Unit]
 Description=Runners to orchestrate a high-availability PostgreSQL
-After=syslog.target network.target etcd.service
+After=syslog.target network-online.target etcd.service
+Wants=network-online.target
+Requires=etcd.service   # etcd is co-located on this node
 
 [Service]
 Type=simple
 User=postgres
 Group=postgres
+ExecStartPre=/usr/local/sbin/wait_for_etcd.sh
 ExecStart=/bin/patroni /etc/patroni/patroni.yml
 ExecReload=/bin/kill -s HUP $MAINPID
 KillMode=process
 TimeoutSec=30
-Restart=always
-RestartSec=10s
+Restart=on-failure
+RestartSec=15s
+# Never let systemd give up on Patroni - it must retry forever
+StartLimitIntervalSec=0
 
 [Install]
 WantedBy=multi-user.target
@@ -381,7 +413,7 @@ The full `pgpool.conf` is long — here is the **watchdog-relevant essence** (pe
 # pgpool.conf  (db1 example — key lines)
 listen_addresses = '*'
 port = 9999
-socket_dir = '/var/run/pgpool'
+socket_dir = '/var/run/postgresql'
 
 backend_hostname0 = '192.168.122.150'
 backend_port0 = 5432
@@ -416,7 +448,7 @@ delay_threshold = 10000000
 # PCP
 pcp_listen_addresses = '*'
 pcp_port = 9898
-pcp_socket_dir = '/var/run/pgpool'
+pcp_socket_dir = '/var/run/postgresql'
 ```
 
 And the watchdog section in **separate `pgpool_watchdog.conf`** (4.7 parameter names):
@@ -439,7 +471,9 @@ wd_port2 = 9000
 pgpool_port2 = 9999
 
 # Local node priority + auth key (unindexed in 4.7)
-wd_priority = 1
+# wd_priority is computed per node as wd_priority_base + (3 - node_index):
+# db1=3, db2=2, db3=1 (this is the db1 example)
+wd_priority = 3
 wd_authkey = 'CHANGE_ME_WD_AUTH'
 
 # Exit pgpool if the watchdog loses quorum (prevents split-brain VIP)
@@ -468,7 +502,7 @@ arping_cmd = '/usr/sbin/arping -U 192.168.122.200 -w 1 -I eth0'
 # pgpool.conf  (db1 example — key lines, watchdog INLINE)
 listen_addresses = '*'
 port = 9999
-socket_dir = '/var/run/pgpool'
+socket_dir = '/var/run/postgresql'
 
 backend_hostname0 = '192.168.122.150'
 backend_port0 = 5432
@@ -503,7 +537,7 @@ delay_threshold = 10000000
 # PCP
 pcp_listen_addresses = '*'
 pcp_port = 9898
-pcp_socket_dir = '/var/run/pgpool'
+pcp_socket_dir = '/var/run/postgresql'
 
 # Watchdog (INLINE in pgpool.conf — 4.7 parameter names)
 use_watchdog = on
@@ -521,7 +555,9 @@ wd_port2 = 9000
 pgpool_port2 = 9999
 
 # Local node priority + auth key (unindexed in 4.7)
-wd_priority = 1
+# wd_priority is computed per node as wd_priority_base + (3 - node_index):
+# db1=3, db2=2, db3=1 (this is the db1 example)
+wd_priority = 3
 wd_authkey = 'CHANGE_ME_WD_AUTH'
 
 # Heartbeat (4.7 names: heartbeat_hostname, heartbeat_port, heartbeat_device)
@@ -575,8 +611,10 @@ Create the PCP passfile and pool password file:
 pg_md5 -p -u pgpool_pcp   # manual alternative → /etc/pgpool-II/pcp.conf
 
 # PostgreSQL user passwords for pgpool (plaintext file works with SCRAM)
-echo "postgres:CHANGE_ME_POSTGRES" > /etc/pgpool-II/pool_passwd
-echo "pgpool:CHANGE_ME_PGPOOL"   >> /etc/pgpool-II/pool_passwd
+# The playbook writes pgpool_admin, health_check_user (pgpool), and postgres entries
+echo "pgpool_admin:CHANGE_ME_PGPOOL_ADMIN" > /etc/pgpool-II/pool_passwd
+echo "pgpool:CHANGE_ME_PGPOOL"            >> /etc/pgpool-II/pool_passwd
+echo "postgres:CHANGE_ME_POSTGRES"        >> /etc/pgpool-II/pool_passwd
 chown postgres:postgres /etc/pgpool-II/pool_passwd /etc/pgpool-II/pcp.conf
 chmod 0640 /etc/pgpool-II/pool_passwd /etc/pgpool-II/pcp.conf
 ```
@@ -638,7 +676,7 @@ mkdir -p /postgres/pgbackup
 chown -R postgres:postgres /postgres
 
 # SSH key exchange: backup node ↔ each PG node (as postgres user)
-# 1. On backup node:  sudo -iu postgres ssh-keygen -t ed25519
+# 1. On backup node:  sudo -iu postgres ssh-keygen -t rsa -b 4096
 # 2. Copy key to each PG node:  sudo -iu postgres ssh-copy-id postgres@db1 (etc.)
 # 3. Also allow postgres@dbX to SSH into the backup node (for archiving)
 
@@ -679,11 +717,13 @@ sudo -iu postgres pgbackrest --stanza=maruf --type=full backup
 sudo -iu postgres pgbackrest --stanza=maruf info
 ```
 
-> The `archive_command` in Patroni (Phase 3) sends WAL to `/postgres/pgbackup/maruf/archive/` — pgBackRest picks it up from there. Archiving must be enabled **before** the first backup for a complete PITR chain.
+> When you run pgBackRest (play 05), it re-enables `archive_mode` and sets the `archive_command` to `pgbackrest --stanza=maruf archive-push …/pg_wal/%f` (and `restore_command` to `pgbackrest … archive-get`). Archiving must be enabled **before** the first backup for a complete PITR chain.
 
 ---
 
-## Phase 6 — PMM (backup node `.153` + PG nodes)
+## Phase 6 — PMM (backup node `.153` + PG nodes) — optional, disabled by policy
+
+> ⚠️ **PMM is disabled by policy** in `site.yml` (play 07 is commented out). The steps below are for reference if you re-enable it. The playbook installs the `pmm-client` package (not `pmm3-client`).
 
 #### RHEL / CentOS / Stream 9
 
@@ -701,7 +741,7 @@ docker exec pmm-server change-admin-password YourNewPassword
 
 # 2. On each PG node — install PMM Client
 percona-release enable pmm3-client release
-dnf install -y pmm3-client percona-pg_stat_monitor16
+dnf install -y pmm-client percona-pg_stat_monitor16
 
 # 3. Register each node with the server (retry until it succeeds)
 pmm-admin config --server-insecure-tls \
@@ -729,7 +769,7 @@ docker exec pmm-server change-admin-password YourNewPassword
 
 # 2. On each PG node — install PMM Client
 percona-release enable pmm3-client release
-apt update && apt install -y pmm3-client
+apt update && apt install -y pmm-client
 # Note: percona-pg-stat-monitor16 is NOT available on Debian/Ubuntu — skip it
 
 # 3. Register each node with the server (retry until it succeeds)

@@ -1,6 +1,6 @@
 # Deployment Result — Validated
 
-> **Scope:** Evidence that this architecture works under real fault injection. This is a summary — the full per-iteration data lives in [step6_failover_report.md](../solutions/failover-test-report.md) and the procedures in [FAILOVER_TESTING.md](../troubleshooting/failover-testing.md).
+> **Scope:** Evidence that this architecture works under real fault injection. This is a summary — the full per-iteration data lives in [failover-test-report.md](../solutions/failover-test-report.md) and the procedures in [FAILOVER_TESTING.md](../troubleshooting/failover-testing.md).
 
 This architecture has been **deployed end-to-end and validated on real hardware (kernel-level VMs), not just designed**. The automated failover harness in [`tests/`](../../tests/) was used to power-loss kill the cluster's leader five times in a row (`virsh destroy` — no graceful stops), observe every failover, and verify the recovery.
 
@@ -50,6 +50,6 @@ Beyond the shell harness, the stack is validated with a **realistic customer-fac
 | Document | Purpose |
 |----------|---------|
 | [`FAILOVER_TESTING.md`](../troubleshooting/failover-testing.md) | How to run the tests: manual Tests 1–4 + automated harness (Test 5) |
-| [`step6_failover_report.md`](../solutions/failover-test-report.md) | What actually happened: 5/5 PASS, timelines, durability, split-brain, limitations |
+| [`failover-test-report.md`](../solutions/failover-test-report.md) | What actually happened: 5/5 PASS, timelines, durability, split-brain, limitations |
 | [`charts/`](../charts/) | AntV G2 v5 visualizations of the Step 6 results |
 | [Resilience & Self-Healing](../concepts/resilience.md) | Architectural fixes derived from these tests |

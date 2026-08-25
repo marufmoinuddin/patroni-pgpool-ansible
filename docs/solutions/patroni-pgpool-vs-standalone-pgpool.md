@@ -167,8 +167,8 @@ This single question drives every other difference between the two options.
    more config, more to learn, more to monitor.
 
 2. **etcd is a write-availability SPOF.** If etcd loses quorum, the cluster goes
-   read-only even if all PostgreSQL nodes are healthy (documented finding §12.8 in the
-   README). Mitigation: dedicated etcd witness nodes or a 5-node etcd.
+   read-only even if all PostgreSQL nodes are healthy (documented finding in the
+   README abstract and [Resilience](../concepts/resilience.md)). Mitigation: dedicated etcd witness nodes or a 5-node etcd.
 
 3. **Higher operational complexity.** Concepts like TTL, `loop_wait`, `pg_rewind`,
    fencing, and DCS must be understood. The learning curve is real.

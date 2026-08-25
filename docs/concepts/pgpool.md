@@ -54,7 +54,7 @@ Why this matters: If pgpool-II tried to manage PostgreSQL failover, you would ha
 
 The pgpool-II **watchdog** runs on all 3 nodes. The members elect a **watchdog leader** (by priority). The watchdog leader:
 - Owns the **floating VIP** (`192.168.122.200`)
-- Monitors the other pgpool nodes' heartbeats (UDP 9000)
+- Monitors the other pgpool nodes' heartbeats (heartbeat lifecheck on UDP/TCP 9694 — must differ from `wd_port` 9000)
 - If the watchdog leader dies, another member **takes over the VIP** within seconds
 
 This means applications always have ONE address to connect to, and that address **never goes down** — as long as at least 2 of 3 pgpool nodes are alive.

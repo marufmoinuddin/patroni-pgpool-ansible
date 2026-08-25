@@ -17,7 +17,7 @@
 <h1>Failover performance — power-loss kills, 5 consecutive iterations</h1>
 <p class="sub">Failover T0→T4 (kill → first successful write) vs client-visible write interruption, per iteration</p>
 <div id="container"></div>
-<p class="note">Source: docs/step6_failover_report.md §3. Failover median 40s (38–43s); write interruption 34–38s. Each kill = virsh destroy via failover_test_harness.sh.</p>
+<p class="note">Source: docs/solutions/failover-test-report.md §3. Failover median 40s (38–43s); write interruption 34–38s. Each kill = virsh destroy via failover_test_harness.sh.</p>
 <script>
   const chart = new G2.Chart({ container: 'container', autoFit: true });
 

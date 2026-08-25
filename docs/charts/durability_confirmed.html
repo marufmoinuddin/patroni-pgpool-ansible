@@ -17,7 +17,7 @@
 <h1>Durability — confirmed writes with zero lost commits</h1>
 <p class="sub">Rows confirmed by the workload per iteration (seed-line comm -23 method against the actual table)</p>
 <div id="container"></div>
-<p class="note">Source: docs/step6_failover_report.md §5. LOST=0 in every iteration (verified via comm -23 seed-line: nothing in .ids missing from the table). EXTRA=1 in Iter 3/4 = in-flight commit of a killed duplicate writer — more durable, not less.</p>
+<p class="note">Source: docs/solutions/failover-test-report.md §5. LOST=0 in every iteration (verified via comm -23 seed-line: nothing in .ids missing from the table). EXTRA=1 in Iter 3/4 = in-flight commit of a killed duplicate writer — more durable, not less.</p>
 <script>
   const chart = new G2.Chart({ container: 'container', autoFit: true });
 
