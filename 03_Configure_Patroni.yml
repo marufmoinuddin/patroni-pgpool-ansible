@@ -111,8 +111,13 @@
 
     - name: Calculate max_connections (step 3b - needs _max100_cpu50 from step 3a)
       set_fact:
-        # min(200, max(100, cpu*50)) - explicit int casting
-        pg_max_connections: "{{ 200 if (_max100_cpu50 | int) > 200 else (_max100_cpu50 | int) }}"
+        # Auto-tuning algorithm (group_vars/all/sizing.yml): PostgreSQL must be
+        # able to serve pgpool's documented worst-case server-connection demand
+        # (num_init_children x max_pool) plus a 50-connection reserve, so
+        # max_connections = max(100, cpu x 50, num_init_children x max_pool + 50).
+        # The old hard cap of 200 silently violated that on the default lab
+        # sizing (64 x 4 = 256); the pg_sizing guard rails now bound it instead.
+        pg_max_connections: "{{ [(_max100_cpu50 | int), (sz_pgpool_num_init_children | int) * (sz_pgpool_max_pool | int) + 50, 100] | max }}"
 
     - name: Calculate derived parameters (step 4a - needs pg_max_connections, pg_shared_buffers_mb)
       set_fact:

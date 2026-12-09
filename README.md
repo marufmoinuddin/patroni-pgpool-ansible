@@ -98,7 +98,7 @@ The [Telco-Grade Patroni Cluster Improvement Plan](docs/Telco-Grade%20Patroni%20
 |------------|--------------|-------|
 | **1 — Dedicated, secured etcd** | Optional TLS (server/peer/client certs, client-cert auth) for etcd, etcdctl, Patroni and the health monitor; auto-compaction, backend quota, heartbeat/election tuning. Dedicated `[etcd_nodes]` group was already supported. | `02_Configure_Etcd.yml`, `03_Configure_Patroni.yml`, `06_Configure_Cluster_Health.yml` |
 | **2 — Patroni tuning, sync replication, failsafe** | `ttl 20 / loop_wait 5 / retry_timeout 5`; `synchronous_mode` with 1 sync standby; `failsafe_mode`; `max_slot_wal_keep_size`; watchdog device restricted to `postgres` mode `0600` (was world-writable `0666`); optional REST API auth/TLS/allowlist. | `03_Configure_Patroni.yml` |
-| **4 — PostgreSQL and OS tuning** | `pg_sizing` role computes every value from Ansible CPU/RAM/WAL-volume facts (smallest node wins for cluster-wide settings), refuses unsafe results, applies kernel settings (hugepages, dirty writeback) and pushes parameters to the Patroni DCS. | `roles/pg_sizing/`, `group_vars/all/sizing*.yml`, `08_Apply_Sizing.yml` |
+| **4 — PostgreSQL and OS tuning** | `pg_sizing` role computes every value from Ansible CPU/RAM/WAL-volume facts (smallest node wins for cluster-wide settings), refuses unsafe results, applies kernel settings (hugepages, dirty writeback) and pushes parameters to the Patroni DCS. **Auto-tuning algorithm also covers pgpool-II**: `num_init_children` / `max_pool` / `reserved_connections` / `listen_backlog_multiplier` are derived at setup, and PostgreSQL `max_connections` / `work_mem` reconcile with pgpool's worst-case demand (`num_init_children × max_pool`); etcd's backend quota scales with the etcd host's RAM. | `roles/pg_sizing/`, `group_vars/all/sizing*.yml`, `08_Apply_Sizing.yml`, `02/03/04` playbooks |
 | **5 — Security hardening (config side)** | Hardened `pg_hba`: the `trust` replication rule and `0.0.0.0/0` catch-alls are gone, replaced by subnet-scoped `scram-sha-256` rules (`pg_hba_subnets`); optional `ssl=on` with `hostssl` rules. | `03_Configure_Patroni.yml` |
 | **6 — Backup** | `repo1-retention-full=2` (was 1) + diff retention; async archiving with a bounded push queue; optional AES-256-CBC encryption; optional offsite S3 `repo2`; `pgbackrest check` after stanza creation. | `05_Configure_Pgbackrest.yml` |
 | **7 — Observability** | Canary writer (lost-commit + write-gap measurement), canary analyzer, and split-brain probe for every failover test. | `tests/canary_writer.sh`, `tests/canary_analyze.sh`, `tests/splitbrain_probe.sh` |
@@ -106,6 +106,23 @@ The [Telco-Grade Patroni Cluster Improvement Plan](docs/Telco-Grade%20Patroni%20
 **Deliberately not implemented (yet):** Phase 3 (replacing pgpool-II with HAProxy + PgBouncer) — the plan itself makes that a data-driven decision after the Phase 0 baseline; see [Patroni + pgpool-II vs Patroni + HAProxy + PgBouncer](docs/solutions/patroni-pgpool-vs-haproxy-pgbouncer.md). Phases 0, 8 and 12 (requirements sheet, baseline, chaos campaign, pilot) are lab work — use the canary/probe scripts above and the existing [tests/](tests) harness for them.
 
 **Sizing note:** `03_Configure_Patroni.yml` bootstraps with its own pgtune-style values; run `08_Apply_Sizing.yml` afterwards to replace them with the fact-derived sizing (it applies through the DCS, so it survives reboots). Restart-pending parameters must then be rolled one node at a time (`patronictl restart <scope> <member> --pending`, replicas first).
+
+**Auto-tuning algorithm** (single source of truth in [group_vars/all/sizing.yml](group_vars/all/sizing.yml)): at setup, Ansible facts (CPU cores, RAM, WAL volume, storage class) plus two workload inputs (`pgpool_max_clients`, `pg_pool_count`) drive every tunable in the stack:
+
+```
+pgpool    num_init_children = clamp(pgpool_max_clients, 16, 1024)
+          max_pool = pg_pool_count, reserved_connections = 2
+budget    B_eff = max(3 x cores, num_init_children x max_pool)
+postgres  max_connections = B_eff + 50 (min 100)      <- reconciled with pgpool
+          work_mem = clamp((RAM - shared_buffers) x 0.2 / (B_eff x 3), 4, 256) MB
+          shared_buffers / cache / parallelism / WAL sizes from cores + RAM + WAL volume
+kernel    hugepages from shared_buffers, dirty writeback from RAM
+etcd      backend quota = clamp(25% of host RAM, 2-8 GiB)
+guards    fail the run on: mixed hardware (>10%), access-layer demand
+          > max_connections - 30, memory > 80% RAM
+```
+
+Raise `pgpool_max_clients` and PostgreSQL `max_connections` follows; shrink the hardware and the guard rails fail the run with a message telling you which input to lower, instead of silently overrunning the database. Patroni timing (`ttl`/`loop_wait`/`retry_timeout`) is deliberately **not** hardware-scaled — it is network-bound (plan section 6); Patroni itself is tuned through the PostgreSQL parameters the algorithm pushes to the DCS. Verify any change with `tests/sizing_selftest.yml` (three hardware profiles + reconciliation, no cluster needed).
 
 ---
 

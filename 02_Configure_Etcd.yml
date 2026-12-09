@@ -29,6 +29,9 @@
     # existing plain-HTTP clusters keep working; enable via etcd_tls: true in
     # variables.yaml after provisioning the certificates (see variables.yaml.example).
     etcd_scheme: "{{ 'https' if (etcd_tls | default(false) | bool) else 'http' }}"
+    # Auto-tuning: etcd backend quota scales with this host's RAM (25%,
+    # clamped to 2-8 GiB). A variables.yaml definition overrides this.
+    etcd_quota_backend_bytes: "{{ [[(ansible_memtotal_mb | int) * 262144, 2147483648] | max, 8589934592] | min }}"
 
   tasks:
     - name: Verify etcd TLS certificate files exist (when etcd_tls is enabled)

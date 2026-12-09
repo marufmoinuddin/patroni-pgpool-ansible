@@ -28,6 +28,16 @@ pg_pool_count: 4
 # Max client connections per pooler instance (workload figure, not hardware).
 pg_max_client_conn: 5000
 
+# --- pgpool-II access layer (auto-tuning algorithm) -------------------------
+# Desired peak CONCURRENT client connections through the VIP. Drives
+# num_init_children; PostgreSQL max_connections is then reconciled so it can
+# serve num_init_children x max_pool plus a reserve (pgpool's documented
+# worst case). Lower it on small nodes if the sizing guard rails complain.
+pgpool_max_clients: 64
+
+# pg_pool_count (above) doubles as pgpool's max_pool: server connections
+# cached per child, one per database/user pair.
+
 # shared_buffers: percentage of RAM, capped in MB.
 pg_shared_buffers_pct: 25
 pg_shared_buffers_cap_mb: 65536

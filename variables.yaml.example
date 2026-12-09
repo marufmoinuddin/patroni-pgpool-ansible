@@ -220,10 +220,12 @@ etcd_peer_key: "{{ etcd_cert_dir }}/peer.key"
 etcd_client_cert: "{{ etcd_cert_dir }}/client.crt"
 etcd_client_key: "{{ etcd_cert_dir }}/client.key"
 
-# etcd operational flags (safe defaults from the plan; tune per network):
+# etcd operational flags (safe defaults from the plan; tune per network).
+# etcd_quota_backend_bytes is AUTO-TUNED from the etcd host's RAM (25%,
+# clamped to 2-8 GiB) by 02_Configure_Etcd.yml. Uncomment to override:
+# etcd_quota_backend_bytes: 8589934592
 etcd_auto_compaction_mode: "periodic"
 etcd_auto_compaction_retention: "1h"
-etcd_quota_backend_bytes: 8589934592
 etcd_heartbeat_interval: 100
 etcd_election_timeout: 1000
 
@@ -257,3 +259,12 @@ pmm_server_port: 443
 # mount, per-host overrides for cgroup-limited VMs) live in
 # group_vars/all/sizing_inputs.yml - the computed values are derived there
 # from Ansible hardware facts and applied by 08_Apply_Sizing.yml.
+#
+# AUTO-TUNING ALGORITHM: PostgreSQL (max_connections, work_mem, ...), the
+# Patroni DCS parameters, pgpool-II (num_init_children, max_pool, ...) and
+# the OS kernel (hugepages, dirty writeback) are all derived from CPU/RAM
+# facts at setup. The key workload input for the pgpool access layer:
+#   pgpool_max_clients: 64   # peak concurrent clients through the VIP;
+#                            # PostgreSQL max_connections reconciles with
+#                            # num_init_children x max_pool + reserve.
+# See group_vars/all/sizing.yml for the full algorithm and guard rails.

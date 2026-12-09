@@ -47,6 +47,17 @@
       or raise the reserve.
   run_once: true
 
+- name: Refuse pgpool sizing that could exceed max_connections
+  ansible.builtin.assert:
+    that:
+      - (sz_pgpool_num_init_children | int) * (sz_pgpool_max_pool | int) <= (sz_pg_max_connections | int) - 30
+    fail_msg: >-
+      pgpool's worst-case server-connection demand (num_init_children x
+      max_pool = {{ sz_pgpool_num_init_children }} x {{ sz_pgpool_max_pool }})
+      exceeds PostgreSQL max_connections ({{ sz_pg_max_connections }}) minus a
+      30-connection reserve. Lower pgpool_max_clients or pg_pool_count.
+  run_once: true
+
 - name: Refuse memory settings that could exhaust RAM
   ansible.builtin.assert:
     that:
@@ -115,6 +126,8 @@
       - "max_worker_processes: {{ sz_pg_max_worker_processes }}  parallel workers: {{ sz_pg_max_parallel_workers }}/{{ sz_pg_max_parallel_per_gather }} (gather) /{{ sz_pg_max_parallel_maintenance }} (maint)"
       - "autovacuum_max_workers: {{ sz_pg_autovacuum_workers }}  random_page_cost: {{ sz_pg_random_page_cost }}  effective_io_concurrency: {{ sz_pg_effective_io_concurrency }}"
       - "per host: hugepages={{ sz_os_hugepages }}  dirty_background={{ sz_os_dirty_background_mb }}MB  pgb_instances={{ sz_pgb_instances }}  pgb_pool={{ sz_pgb_default_pool_size }}+{{ sz_pgb_reserve_pool_size }}  pgbackrest process-max={{ sz_pgbr_process_max }}"
+      - "pgpool: num_init_children={{ sz_pgpool_num_init_children }}  max_pool={{ sz_pgpool_max_pool }}  reserved={{ sz_pgpool_reserved_connections }}  listen_backlog_multiplier={{ sz_pgpool_listen_backlog_multiplier }}"
+      - "connection budget: cpu={{ sz_conn_budget_cpu }}  effective={{ sz_conn_budget }} (pgpool worst case reconciled)"
       - "Restart-pending parameters (apply one node at a time, replicas first):"
       - "  patronictl -c /etc/patroni/patroni.yml restart {{ patroni_scope }} <member> --pending"
   run_once: true

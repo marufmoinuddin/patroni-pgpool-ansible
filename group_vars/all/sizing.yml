@@ -3,6 +3,36 @@
 #
 # DO NOT EDIT - override a value in group_vars/pg_nodes/ or host_vars/ instead.
 #
+# AUTO-TUNING ALGORITHM (single source of truth for PostgreSQL, Patroni
+# DCS parameters, pgpool-II and the OS kernel):
+#
+#   INPUTS (workload, set in sizing_inputs.yml):
+#     pgpool_max_clients  peak concurrent clients through the VIP
+#     pg_pool_count       database/user pairs (= pgpool max_pool)
+#     pg_pool_per_core    active server connections per CPU core
+#   FACTS (hardware, gathered by Ansible):
+#     cores / RAM of the smallest DB node (cluster-wide values),
+#     cores / RAM of each host (kernel + per-host values),
+#     WAL volume size (WAL retention parameters).
+#
+#   1. pgpool   num_init_children = clamp(pgpool_max_clients, 16, 1024)
+#               max_pool = pg_pool_count
+#   2. budget   B_eff = max(3 x cores, num_init_children x max_pool)
+#               (pgpool's documented worst-case server-connection demand,
+#                reconciled with the CPU-derived budget)
+#   3. postgres max_connections = B_eff + 50 (min 100)
+#               work_mem = clamp((RAM - shared_buffers) x 0.2 / (B_eff x 3),
+#                                4, 256) MB
+#               shared_buffers / cache / parallelism / WAL from cores+RAM
+#   4. kernel   hugepages from shared_buffers, dirty writeback from RAM
+#   5. GUARDS   fail the run if: nodes differ >10%, pgpool or pooler demand
+#               exceeds max_connections - 30, or memory > 80% RAM.
+#
+#   Patroni timing (ttl / loop_wait / retry_timeout) is deliberately NOT
+#   scaled by hardware: it depends on the network and the failover target
+#   (plan section 6). Patroni itself is tuned through the PostgreSQL
+#   parameters this algorithm pushes to the DCS (08_Apply_Sizing.yml).
+#
 # Naming note: computed values carry the sz_ prefix (not the plan's bare pg_
 # names) because 03_Configure_Patroni.yml defines same-named pgtune variables
 # via set_fact, and set_fact has the highest Ansible precedence - it would
@@ -28,9 +58,28 @@ sz_wal_gb: >-
 sz_host_cores: "{{ ansible_processor_vcpus }}"
 sz_host_ram_mb: "{{ ansible_memtotal_mb }}"
 
+# --- pgpool-II access layer (auto-tuning algorithm) -------------------------
+# num_init_children: peak concurrent client connections through the VIP
+# (workload input, hardware-bounded by the reconciliation below).
+sz_pgpool_num_init_children: "{{ [[(pgpool_max_clients | default(64)) | int, 16] | max, 1024] | min }}"
+# max_pool: server connections cached per child - one per database/user pair.
+sz_pgpool_max_pool: "{{ pg_pool_count | int }}"
+# Reserve a couple of child slots for PCP/admin when all slots are busy.
+sz_pgpool_reserved_connections: 2
+# Deeper accept backlog once the child count gets large.
+sz_pgpool_listen_backlog_multiplier: "{{ 4 if (sz_pgpool_num_init_children | int) >= 128 else 2 }}"
+
 # --- connection budget -------------------------------------------------------
-# B = 3 x cores: the active-connection budget everything below is derived from.
-sz_conn_budget: "{{ [(sz_cores | int) * (pg_pool_per_core | int), 8] | max }}"
+# CPU budget: 3 x cores active server connections (used by the alternative
+# PgBouncer access layer, whose pools size against CPU, not pgpool demand).
+sz_conn_budget_cpu: "{{ [(sz_cores | int) * (pg_pool_per_core | int), 8] | max }}"
+# EFFECTIVE budget: the larger of the CPU budget and pgpool's documented
+# worst-case server-connection demand (num_init_children x max_pool).
+# PostgreSQL max_connections and work_mem derive from this, so the access
+# layer and the database always agree - raise pgpool_max_clients and
+# max_connections follows; shrink the cores and pgpool gets clamped by the
+# guard-rail asserts instead of overrunning PostgreSQL.
+sz_conn_budget: "{{ [(sz_conn_budget_cpu | int), (sz_pgpool_num_init_children | int) * (sz_pgpool_max_pool | int), 8] | max }}"
 
 # --- PostgreSQL parameters (cluster-wide, applied through the Patroni DCS) ---
 sz_pg_max_connections: "{{ [(sz_conn_budget | int) + 50, 100] | max }}"
@@ -51,8 +100,10 @@ sz_pg_min_wal_size_gb: "{{ [((sz_pg_max_wal_size_gb | int) / 4) | int, 1] | max 
 sz_pg_slot_keep_gb: "{{ ((sz_wal_gb | int) * 0.4) | int }}"
 
 # --- pooler / LB / pgBackRest (per host, from that host's own facts) ---------
+# PgBouncer pools size against the CPU budget (sz_conn_budget_cpu): PgBouncer
+# is the alternative access layer, so pgpool's demand must not inflate it.
 sz_pgb_instances: "{{ [[((sz_host_cores | int) / 8) | int, 1] | max, 4] | min }}"
-sz_pgb_default_pool_size: "{{ [((sz_conn_budget | int) / ((pg_pool_count | int) * (sz_pgb_instances | int) * 1.25)) | int, 4] | max }}"
+sz_pgb_default_pool_size: "{{ [((sz_conn_budget_cpu | int) / ((pg_pool_count | int) * (sz_pgb_instances | int) * 1.25)) | int, 4] | max }}"
 sz_pgb_reserve_pool_size: "{{ [((sz_pgb_default_pool_size | int) / 4) | int, 2] | max }}"
 sz_pgb_nofile: "{{ (pg_max_client_conn | int) + ((sz_pgb_default_pool_size | int) * (pg_pool_count | int)) + 1024 }}"
 sz_haproxy_maxconn: "{{ [(((sz_host_ram_mb | int) * 0.4 * 1024) / 64) | int, 200000] | min }}"

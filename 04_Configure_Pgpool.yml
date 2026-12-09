@@ -477,13 +477,20 @@
           arping_cmd = '{{ arping_path }}/arping -U {{ vip }} -w 1 -I {{ vip_interface }}'
 
           # ----------------------------------------------------------------------
-          # POOLING SETTINGS (Production tuned)
+          # POOLING SETTINGS (auto-tuned by the sizing algorithm - see
+          # group_vars/all/sizing.yml; override via pgpool_max_clients /
+          # pg_pool_count in variables.yaml or host_vars)
           # ----------------------------------------------------------------------
-          # num_init_children: max concurrent child processes
-          # For web workload: 32-64, for OLTP: 64-128
-          num_init_children = 64
-          # max_pool: max connections per child (per database/user)
-          max_pool = 4
+          # num_init_children: max concurrent child processes = peak
+          # concurrent clients through the VIP (pgpool_max_clients).
+          num_init_children = {{ sz_pgpool_num_init_children }}
+          # max_pool: max connections per child (per database/user pair).
+          max_pool = {{ sz_pgpool_max_pool }}
+          # Reserved child slots for PCP/admin when all slots are busy.
+          reserved_connections = {{ sz_pgpool_reserved_connections }}
+          # listen_backlog = num_init_children x multiplier (deeper accept
+          # backlog once the child count gets large).
+          listen_backlog_multiplier = {{ sz_pgpool_listen_backlog_multiplier }}
           # Connection lifecycle
           child_life_time = 3600
           child_max_connections = 1000
