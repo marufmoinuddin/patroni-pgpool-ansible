@@ -283,6 +283,14 @@ gates, never "better than pgpool".
 
 ### R1 — Build the default track beside pgpool, harden it, measure it (1–2 weeks)
 
+> **Implementation:** the build itself is automated —
+> `playbooks/10_Deploy_HAProxy_PgBouncer.yml` (feature branch
+> `feature/haproxy-pgbouncer-access-layer`) deploys the peered fleet, HAProxy
+> and keepalived with every §3.2 hardening control, sized by the auto-tuning
+> algorithm, on a second VIP beside the running pgpool. R1 therefore starts
+> from a working side-by-side stack and spends its time on the measurements
+> and gates below.
+
 Deploy HAProxy + PgBouncer (peered fleet, §3.2 hardening: pinned patched
 version, `max_packet_size` below default, `MemoryMax`, non-root, firewall) on
 new ports beside the running pgpool. **TLS and the firewall allow-list are

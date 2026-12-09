@@ -277,6 +277,36 @@ pmm_server_version: "3"
 pmm_server_image: "perconalab/pmm-server:{{ pmm_server_version }}"
 pmm_server_port: 443
 
+# --- HAProxy + PgBouncer access layer (roadmap R1 build, playbook 10) ---
+# The new access layer runs BESIDE pgpool: pgpool keeps vip_address (.200),
+# this stack serves haproxy_vip_address (.201) until the app-by-app cutover.
+haproxy_vip_address: "192.168.122.201"
+keepalived_virtual_router_id: 51
+# VRRP auth pass - empty (default) AUTO-GENERATES on first deploy and is
+# reused on re-runs. Set a value only to pin it yourself (max 8 chars).
+keepalived_auth_pass: ""
+
+# PgBouncer auth_query: no plaintext pool_passwd - PgBouncer asks PostgreSQL.
+pgbouncer_auth_user: "pgbouncer_auth"
+pgbouncer_auth_password: "CHANGE_ME_PGBOUNCER_AUTH_PASSWORD"
+pgbouncer_admin_users: "postgres"
+# AUDIT/roadmap §3.2 - early input limits are the real DoS defence.
+# max_packet_size default is 2147483647 (2 GB, effectively unlimited);
+# one packet is one query or one result-set row - size for your largest
+# legitimate batch (COPY / multi-row INSERT). 256 MB default.
+pgbouncer_max_packet_size: 268435456
+pgbouncer_client_login_timeout: 15
+pgbouncer_query_wait_timeout: 10
+# Blast-radius controls: an OOM-killed pooler drops only its own connections
+# and restarts; the database host survives (roadmap §3.2 layer 3).
+pgbouncer_memory_high: "384M"
+pgbouncer_memory_max: "512M"
+haproxy_memory_high: "512M"
+haproxy_memory_max: "768M"
+# NOTE: ignore_startup_parameters is deliberately NOT set anywhere - it is a
+# precondition of PgBouncer CVE-2026-107348 (1.21.0-1.26.0). Keep the pinned
+# package release at or above the fix.
+
 # --- Hardware-derived sizing (Telco-Grade plan, Phase 4) ---
 # Sizing inputs (storage type, connections-per-core, pool count, WAL volume
 # mount, per-host overrides for cgroup-limited VMs) live in
