@@ -45,6 +45,23 @@ leader() {
   return 1
 }
 
+state_of() {
+  local member="$1" host out
+  for host in ${PG_NODES:-192.168.122.160 192.168.122.161 192.168.122.162}; do
+    out=$(ssh "$SSH_USER@$host" "patronictl -c $PATRONI_CFG list -f json 2>/dev/null | jq -r '.[] | select(.Member==\"$member\") | .State'" 2>/dev/null)
+    [ -n "$out" ] && [ "$out" != "null" ] && { echo "$out"; return 0; }
+  done
+  echo "unknown"
+}
+
+patronictl_any() {
+  local host
+  for host in ${PG_NODES:-192.168.122.160 192.168.122.161 192.168.122.162}; do
+    ssh "$SSH_USER@$host" "patronictl -c $PATRONI_CFG $*" 2>/dev/null && return 0
+  done
+  return 1
+}
+
 echo "=== R1 gate campaign: $RUNS hard-crash failovers (RTO budget ${RTO}s) ==="
 LOST_TOTAL=0
 RTO_FAILS=0
@@ -52,6 +69,20 @@ for run in $(seq 1 "$RUNS"); do
   TARGET=$(leader) || { echo "FAIL run $run: no leader discovered"; exit 5; }
   echo "--- run $run/$RUNS: killing leader $TARGET"
   ./failover_test_harness.sh --targets "$TARGET" --action kill --allow-leader --execute >/dev/null 2>&1 || true
+
+  # Recover the killed node before the next run: restart ONLY patroni (it
+  # manages PostgreSQL itself), then reinit if the node came back with a
+  # diverged timeline (the "crashed" state found in the lab).
+  ssh "$SSH_USER@$TARGET" 'systemctl start patroni' >/dev/null 2>&1 || true
+  sleep 8
+  STATE=$(state_of "$TARGET")
+  if [ "$STATE" = "crashed" ] || [ "$STATE" = "stopped" ]; then
+    patronictl_any reinit "$TARGET" --force >/dev/null 2>&1 || true
+  fi
+  for _ in $(seq 1 40); do
+    [ "$(state_of "$TARGET")" = "streaming" ] && break
+    sleep 3
+  done
 
   # Wait for the canary to resume: a new ack must appear within the RTO budget.
   BEFORE=$(wc -l < "$ACKED")
