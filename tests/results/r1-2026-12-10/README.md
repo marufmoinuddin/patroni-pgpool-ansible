@@ -73,6 +73,20 @@ new access layer on :5000), same chaos harness:
 `variables.yaml.example` — faster, equally durable, and strictly more
 available under single-standby failure on this topology.
 
+## R3 rehearsal — pgpool removed, target state validated
+
+pgpool2 was stopped and disabled on all three nodes (the roadmap's R3 end
+state: Patroni + PgBouncer + HAProxy + keepalived only). The .200 VIP is
+gone; all three ports answer on .201. A 5-run campaign then passed in the
+pgpool-free stack:
+
+```
+=== PASS: 5/5 failovers, 0 lost acknowledged commits, 0 split-brain samples ===
+```
+
+Canary: 518 acknowledged writes, 0 lost, max client-visible gap 0.333 s.
+The target architecture is proven end-to-end without pgpool present.
+
 ## Known limitations (lab, not product)
 
 - 2 vCPU / 2 GB VMs: 08_Apply_Sizing correctly refuses (guard rails working).
