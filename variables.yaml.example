@@ -58,6 +58,10 @@ patroni_maximum_lag_on_failover: 1048576
 # asynchronous when no sync standby exists - alert on 'no sync standby'.
 # Set patroni_synchronous_mode_strict: true to block writes instead
 # (ledger-grade RPO 0, at the cost of write availability).
+# Roadmap §4: set patroni_synchronous_mode: "quorum" to evaluate ANY-N
+# commit - on a 3-node cluster either standby acknowledging suffices, so
+# one standby failing neither blocks writes nor opens an RPO window.
+# Accepted values: true (default) | false | "quorum".
 patroni_synchronous_mode: true
 patroni_synchronous_node_count: 1
 patroni_synchronous_mode_strict: false

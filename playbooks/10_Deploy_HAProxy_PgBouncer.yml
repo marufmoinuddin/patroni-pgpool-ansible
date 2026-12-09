@@ -445,6 +445,19 @@
       retries: 6
       delay: 5
 
+    - name: Verify the early input limits are active on every instance
+      ansible.builtin.shell: |
+        for fleet in txn sess; do
+          for i in $(seq 1 {{ sz_pgb_instances }}); do
+            OUT=$(su - postgres -c "psql -h 127.0.0.1 -p $([ $fleet = txn ] && echo 6432 || echo 6433) -U {{ pgbouncer_admin_users | default('postgres') }} pgbouncer -qAt -c 'SHOW CONFIG' 2>/dev/null" | grep -E "^max_packet_size\|" | awk -F'|' '{print $3}')
+            [ "$OUT" = "{{ pgbouncer_max_packet_size | default(268435456) }}" ] || { echo "max_packet_size on $fleet-$i is '$OUT', expected {{ pgbouncer_max_packet_size | default(268435456) }}"; exit 1; }
+          done
+        done
+        echo "max_packet_size verified on all instances"
+      register: pgb_limits_check
+      changed_when: false
+      failed_when: pgb_limits_check.rc != 0
+
     - name: Display the access-layer endpoints
       ansible.builtin.debug:
         msg:

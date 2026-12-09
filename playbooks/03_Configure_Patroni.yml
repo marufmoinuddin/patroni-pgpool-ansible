@@ -511,7 +511,11 @@
                 # asynchronous when no sync standby exists - alert on
                 # 'no sync standby'. Set patroni_synchronous_mode_strict: true
                 # to block writes instead (ledger-grade RPO 0).
-                synchronous_mode: {{ 'true' if (patroni_synchronous_mode | default(true) | bool) else 'false' }}
+                # Roadmap §4: patroni_synchronous_mode also accepts 'quorum' -
+                # ANY-N commit (either standby acknowledging suffices on a
+                # 3-node cluster: one standby failing neither blocks writes
+                # nor opens an RPO window). Evaluate against FIRST-1 in R1.
+                synchronous_mode: {{ 'quorum' if (patroni_synchronous_mode | default(true) == 'quorum') else ('true' if (patroni_synchronous_mode | default(true) | bool) else 'false') }}
                 synchronous_node_count: {{ patroni_synchronous_node_count | default(1) }}
                 {% if patroni_synchronous_mode_strict | default(false) | bool %}
                 synchronous_mode_strict: true
@@ -557,8 +561,9 @@
                         # replica's slot so it cannot fill the primary's disk
                         # (a replica that exceeds it needs patronictl reinit).
                         max_slot_wal_keep_size: "{{ pg_max_slot_wal_keep_size | default('100GB') }}"
-                        {% if patroni_synchronous_mode | default(true) | bool %}
-                        # Each commit waits for the sync standby's flush.
+                        {% if (patroni_synchronous_mode | default(true) | bool) or (patroni_synchronous_mode | default(true) == 'quorum') %}
+                        # Each commit waits for the sync standby's flush
+                        # (or, in quorum mode, for a quorum of standbys).
                         # Keep replicas within 1-2 ms round-trip.
                         synchronous_commit: 'on'
                         {% endif %}
