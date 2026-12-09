@@ -59,6 +59,7 @@ narrative guide is [postgresql-ha-patroni-pgpool-complete-guide.md](postgresql-h
 
 | Document | Contents |
 |----------|----------|
+| [Architecture Roadmap](architecture-roadmap.md) | The next-generation plan: access-layer decision (PgDog vs HAProxy+PgBouncer vs pgpool), target architecture, migration gates |
 | [Telco-Grade Improvement Plan](telco-grade-improvement-plan.md) | The phased roadmap this repo implements |
 | [Production Audit (2026-12-09)](audits/patroni-pgpool-ansible-audit-2026-12-09.md) | Read-only audit: findings, scorecard, remediation plan |
 

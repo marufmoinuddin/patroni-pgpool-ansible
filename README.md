@@ -35,6 +35,7 @@ The docs live in `docs/`, organized by topic and indexed in [docs/README.md](doc
 | **Troubleshooting** | [Common Issues](docs/troubleshooting/troubleshooting.md) · [Failure Testing](docs/troubleshooting/failover-testing.md) · [Step 6 Report](docs/solutions/failover-test-report.md) |
 | **Decision guides** | See below |
 | **Improvement plan** | [Telco-Grade Patroni Cluster Improvement Plan](docs/telco-grade-improvement-plan.md) |
+| **Next-gen roadmap** | [Architecture Roadmap](docs/architecture-roadmap.md) — the access-layer decision (PgDog / HAProxy+PgBouncer / pgpool) and the migration plan |
 | **References** | [External References](docs/reference/external-references.md) |
 
 ### Decision Guides
