@@ -37,6 +37,7 @@ narrative guide is [postgresql-ha-patroni-pgpool-complete-guide.md](postgresql-h
 | [Validation](operations/validation.md) | How the design was verified |
 | [Security](operations/security.md) | Secrets, TLS, pg_hba |
 | [Production Recommendations](operations/production-recommendations.md) | Hardening checklist for real deployments |
+| [R1 Access-Layer Validation](operations/r1-access-layer-validation.md) | Execution runbook for the roadmap R1 gates (campaign, read distribution, chaos tests) |
 
 ## Solutions & decision guides
 

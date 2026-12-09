@@ -62,6 +62,18 @@ jobs:
       - name: Run the sizing self-test
         run: ansible-playbook -i tests/sizing_test_inventory/hosts.yml tests/sizing_selftest.yml
 
+  access-layer-selftest:
+    # Roadmap R1 contract test: renders the REAL config blocks from
+    # playbooks/10_Deploy_HAProxy_PgBouncer.yml and asserts the port
+    # contract, peering, and roadmap §3.2 hardening - no cluster needed.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ansible-core
+        run: pip install ansible-core
+      - name: Run the access-layer self-test
+        run: ansible-playbook -i tests/access_layer_test_inventory/hosts.yml tests/access_layer_selftest.yml
+
   ansible-lint:
     # ADVISORY for now: fails on the existing lint debt instead of hiding
     # it. Flip continue-on-error to false once the backlog is cleared.

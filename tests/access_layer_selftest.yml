@@ -1,0 +1,191 @@
+# =============================================================================
+# Access-layer self-test (Architecture Roadmap R1 contract test, CI-blocking)
+#
+# Renders the REAL configuration blocks from playbooks/10_Deploy_HAProxy_PgBouncer.yml
+# (extracted at runtime - no duplicated templates) against fake 3-node
+# inventory facts, and asserts the roadmap contract:
+#   * port contract: :5000 /primary, :5001 /read-only (all 3 nodes), :5002 session
+#   * inter 1s fall 2 + on-marked-down shutdown-sessions on every listener
+#   * peered so_reuseport fleet with per-instance budgets and siblings
+#   * §3.2 hardening: max_packet_size capped, NO ignore_startup_parameters,
+#     MemoryMax/MemoryHigh, non-root, NoNewPrivileges
+#   * keepalived: HAProxy health tracking, second VIP, per-node priorities
+#
+# Run: ansible-playbook -i tests/access_layer_test_inventory/hosts.yml tests/access_layer_selftest.yml
+# =============================================================================
+- name: Access-layer contract test
+  hosts: db1
+  gather_facts: false
+  vars_files:
+    - ../group_vars/all/sizing_inputs.yml
+    - ../group_vars/all/sizing.yml
+  vars:
+    pgbouncer_conf_dir: /etc/pgbouncer
+    pgbouncer_run_dir: /run/pgbouncer
+    pgbouncer_fleets:
+      - { name: txn, port: 6432, pool_mode: transaction }
+      - { name: sess, port: 6433, pool_mode: session }
+    pgbouncer_auth_user: pgbouncer_auth
+    pgbouncer_admin_users: postgres
+    pgbouncer_max_packet_size: 268435456
+    pgbouncer_client_login_timeout: 15
+    pgbouncer_query_wait_timeout: 10
+    pgbouncer_memory_high: "384M"
+    pgbouncer_memory_max: "512M"
+    haproxy_memory_high: "512M"
+    haproxy_memory_max: "768M"
+    sz_haproxy_maxconn: 52428
+    haproxy_check_tls: ""
+    vip_address: 192.168.122.200
+    haproxy_vip_address: 192.168.122.201
+    vip_cidr: "24"
+    keepalived_virtual_router_id: 51
+    keepalived_auth_pass_resolved: aabb1122
+    pgbouncer_bin: /usr/sbin/pgbouncer
+    sz_pgb_nofile: 6040
+
+  tasks:
+    - name: Extract the real config blocks from playbook 10 (no duplication)
+      ansible.builtin.shell: |
+        python3 - <<'PYEOF'
+        import yaml
+        plays = yaml.safe_load(open('../playbooks/10_Deploy_HAProxy_PgBouncer.yml'))
+        wanted = {
+            'Render the per-instance PgBouncer configs': '/tmp/al_pgbouncer.j2',
+            'Render haproxy.cfg (roadmap §3.1 port contract)': '/tmp/al_haproxy.j2',
+            'Render keepalived.conf (tracks HAProxy, not the DB leader)': '/tmp/al_keepalived.j2',
+            'Deploy the PgBouncer systemd template unit (hardened)': '/tmp/al_pgb_unit.txt',
+            'Deploy the HAProxy systemd override (hardened)': '/tmp/al_haproxy_unit.txt',
+        }
+        found = set()
+        for t in plays[0]['tasks']:
+            n = t.get('name', '')
+            if n in wanted:
+                c = t.get('ansible.builtin.copy', {}).get('content')
+                if c is None:
+                    raise SystemExit('no content block in task: ' + n)
+                open(wanted[n], 'w').write(c)
+                found.add(n)
+        missing = set(wanted) - found
+        if missing:
+            raise SystemExit('tasks not found (playbook changed?): ' + ', '.join(missing))
+        PYEOF
+      changed_when: false
+      delegate_to: localhost
+      become: false
+
+    - name: Compute the fleet instance list (mirrors playbook 10 - keep in lockstep)
+      ansible.builtin.set_fact:
+        pgbouncer_instances: >-
+          {%- set instances = [] -%}
+          {%- for fleet in pgbouncer_fleets -%}
+          {%- for id in range(1, (sz_pgb_instances | int) + 1) -%}
+          {%- set sibs = [] -%}
+          {%- for sid in range(1, (sz_pgb_instances | int) + 1) -%}
+          {%- if sid != id -%}{%- set _ = sibs.append({'id': sid}) -%}{%- endif -%}
+          {%- endfor -%}
+          {%- set _ = instances.append({
+                'fleet': fleet.name,
+                'port': fleet.port,
+                'pool_mode': fleet.pool_mode,
+                'id': id,
+                'siblings': sibs}) -%}
+          {%- endfor -%}
+          {%- endfor -%}
+          {{ instances }}
+
+    - name: Assert the fleet shape (16-core profile, 2 instances x 2 fleets)
+      ansible.builtin.assert:
+        that:
+          - pgbouncer_instances | length == 4
+          - pgbouncer_instances[0].siblings | length == 1
+          - pgbouncer_instances[0].siblings[0].id | int == 2
+        success_msg: "fleet shape OK ({{ pgbouncer_instances | length }} instances)"
+
+    - name: Render the txn-1 instance config from the real playbook block
+      vars:
+        item: "{{ pgbouncer_instances[0] }}"
+      ansible.builtin.copy:
+        dest: /tmp/al_pgbouncer_txn1.ini
+        mode: '0644'
+        content: "{{ lookup('template', '/tmp/al_pgbouncer.j2') }}"
+      become: false
+
+    - name: Assert the PgBouncer instance contract
+      vars:
+        ini: "{{ lookup('file', '/tmp/al_pgbouncer_txn1.ini') }}"
+      ansible.builtin.assert:
+        that:
+          - "'listen_port = 6432' in ini"
+          - "'pool_mode = transaction' in ini"
+          - "'so_reuseport = 1' in ini"
+          - "'peer_id = 1' in ini"
+          - "'max_packet_size = 268435456' in ini"
+          - "'client_login_timeout = 15' in ini"
+          - "'query_wait_timeout = 10' in ini"
+          - "'auth_query = SELECT usename, passwd FROM pgbouncer.get_auth($1)' in ini"
+          - "'default_pool_size = 4' in ini"
+          - "'reserve_pool_size = 2' in ini"
+          - "'2 = host=/run/pgbouncer/txn-2' in ini"
+          - "ini is not search('ignore_startup_parameters\\s*=')"   # the comment mentions it; the SETTING must be absent
+        success_msg: "PgBouncer instance contract OK (peered, capped, auth_query, no ignore_startup_parameters)"
+
+    - name: Render haproxy.cfg from the real playbook block
+      ansible.builtin.copy:
+        dest: /tmp/al_haproxy.cfg
+        mode: '0644'
+        content: "{{ lookup('template', '/tmp/al_haproxy.j2') }}"
+      become: false
+
+    - name: Assert the HAProxy port contract
+      vars:
+        cfg: "{{ lookup('file', '/tmp/al_haproxy.cfg') }}"
+      ansible.builtin.assert:
+        that:
+          - "'listen pg_primary' in cfg and 'bind *:5000' in cfg"
+          - "'option httpchk GET /primary' in cfg"
+          - "'listen pg_readonly' in cfg and 'bind *:5001' in cfg"
+          - "'option httpchk GET /read-only' in cfg"
+          - "'listen pg_session' in cfg and 'bind *:5002' in cfg"
+          - "cfg.split('shutdown-sessions') | length == 4"   # all three listeners
+          - "cfg.split('inter 1s fall 2 rise 2') | length == 4"
+          - "cfg.split(':6432 check') | length == 7"         # 2 listeners x 3 txn servers
+          - "cfg.split(':6433 check') | length == 4"         # 1 listener x 3 sess servers
+          - "'server db1 192.168.122.150:6432 check' in cfg"
+          - "'server db3 192.168.122.152:6433 check' in cfg"
+        success_msg: "HAProxy port contract OK (5000/5001/5002, all 3 nodes, fast checks, shutdown-sessions)"
+
+    - name: Render keepalived.conf from the real playbook block
+      ansible.builtin.copy:
+        dest: /tmp/al_keepalived.conf
+        mode: '0644'
+        content: "{{ lookup('template', '/tmp/al_keepalived.j2') }}"
+      become: false
+
+    - name: Assert the keepalived contract
+      vars:
+        conf: "{{ lookup('file', '/tmp/al_keepalived.conf') }}"
+      ansible.builtin.assert:
+        that:
+          - "'script \"pidof haproxy\"' in conf"
+          - "'priority 100' in conf"          # db1 (first node)
+          - "'auth_pass aabb1122' in conf"
+          - "'192.168.122.201/24' in conf"    # the SECOND VIP, not pgpool's .200
+          - "'track_script' in conf"
+          - conf is not search('192\.168\.122\.200/\d+ \}')
+        success_msg: "keepalived contract OK (tracks HAProxy, second VIP, per-node priority)"
+
+    - name: Assert the systemd hardening blocks (rendered)
+      vars:
+        pgb_unit: "{{ lookup('template', '/tmp/al_pgb_unit.txt') }}"
+        hap_unit: "{{ lookup('template', '/tmp/al_haproxy_unit.txt') }}"
+      ansible.builtin.assert:
+        that:
+          - "'User=postgres' in pgb_unit"
+          - "'MemoryMax=512M' in pgb_unit"
+          - "'MemoryHigh=384M' in pgb_unit"
+          - "'NoNewPrivileges=true' in pgb_unit"
+          - "'Restart=always' in pgb_unit"
+          - "'MemoryMax=768M' in hap_unit"
+          - "'NoNewPrivileges=true' in hap_unit"
+        success_msg: "systemd hardening OK (non-root, memory limits, NoNewPrivileges, Restart=always)"
