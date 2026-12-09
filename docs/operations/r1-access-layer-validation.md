@@ -114,6 +114,44 @@ Record what the VIP does when etcd quorum is lost (chaos scenario 5) and when
 the access layer on the VIP node dies. These are the roadmap §5.3 decision
 inputs — the observed behaviour goes in the evidence table, not an assumption.
 
+### 4.6 Container integration test (deploy-level check, runs in CI)
+
+`tests/integration/` runs the access layer end to end in containers before any
+host is touched:
+
+```bash
+ansible-playbook -i tests/integration/hosts.yml tests/integration/render-configs.yml
+./tests/integration/run.sh up      # asserts, or: ./run.sh assert / ./run.sh down
+```
+
+`render-configs.yml` extracts the *actual* config templates and auth SQL from
+`playbooks/10_Deploy_HAProxy_PgBouncer.yml`, and reads the fleet definitions and
+hardening knobs from the playbook and `variables.yaml.example`. Only sandbox
+concerns are substituted, each one by name in the file header.
+
+What it proves (each assertion passes only against a live stack):
+
+- Writes land on PostgreSQL through `:5000`, reads through `:5001`, session
+  access through `:5002`, and the backend is PostgreSQL 16.
+- The transaction pool really runs `pool_mode=transaction`; the session pool
+  really runs `pool_mode=session` (from `SHOW CONFIG`, not from the template).
+- The port contract holds: 6432 transaction, 6433 session.
+- `auth_query` + `userlist.txt` + `auth_dbname` wiring works, and a wrong
+  password or unknown role is rejected rather than silently accepted.
+- `max_packet_size` is applied and stays at or below the 256 MB ceiling.
+- `peer_id` parses, so the `[peers]` block is valid for a peered fleet.
+
+What it deliberately cannot prove — keep these on the lab gates:
+
+- HAProxy health checks against Patroni (`httpchk` lines are removed: no REST
+  API in the sandbox), so failover timing stays a §4.1 gate.
+- Cancel-request forwarding between real peers (one container per fleet).
+- keepalived/VIP behaviour, systemd `MemoryMax`, non-root and `NoNewPrivileges`
+  (container runs its own user), and all sizing arithmetic.
+
+The test is mutation-checked: changing the transaction fleet to
+`pool_mode: session` in playbook 10 fails it.
+
 ## 5. Evidence table (fill in during the run)
 
 | Gate | Target (from Phase 0 sheet) | Measured | Pass? |

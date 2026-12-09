@@ -1,0 +1,28 @@
+# Minimal pgbouncer image that runs the REAL config rendered from playbook 10.
+# (The edoburu image regenerates its own config from env vars, which would test
+# that image rather than our playbook.)
+#
+# Debian bookworm ships PgBouncer 1.18, which predates [peers] (1.19+), so the
+# test installs from PGDG like the playbook does. A version skew here would make
+# the test pass against software we do not deploy.
+FROM debian:12-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && install -d /usr/share/postgresql-common/pgdg \
+ && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+      -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+ && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
+      > /etc/apt/sources.list.d/pgdg.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends pgbouncer postgresql-client-16 \
+ && rm -rf /var/lib/apt/lists/*
+
+# Fail the build, not the test, if PgBouncer is older than the peer_id encoding
+# we generate (peering v1, 1.21+).
+RUN set -eu; v="$(/usr/sbin/pgbouncer --version | awk 'NR==1{print $2}')"; \
+    echo "pgbouncer $v"; \
+    test "$(printf '%s\n' 1.21 "$v" | sort -V | head -1)" = 1.21
+
+USER postgres
+CMD ["/usr/sbin/pgbouncer", "/etc/pgbouncer/pgbouncer.ini"]

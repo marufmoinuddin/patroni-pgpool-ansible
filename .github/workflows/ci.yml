@@ -50,7 +50,7 @@ jobs:
       - name: Install shellcheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
       - name: Lint shell scripts
-        run: shellcheck -S error files/*.sh tests/scripts/*.sh
+        run: shellcheck -S error files/*.sh tests/scripts/*.sh tests/integration/*.sh
 
   sizing-selftest:
     # The plan's section 11.7 sizing test: three hardware profiles through
@@ -75,6 +75,29 @@ jobs:
         run: pip install ansible-core
       - name: Run the access-layer self-test
         run: ansible-playbook -i tests/access_layer_test_inventory/hosts.yml tests/access_layer_selftest.yml
+
+  integration:
+    # Deploy-level test (roadmap R4): runs the REAL configs from
+    # playbooks/10_Deploy_HAProxy_PgBouncer.yml - extracted by
+    # tests/integration/render-configs.yml, values taken from the playbook and
+    # variables.yaml.example - through HAProxy -> PgBouncer -> PostgreSQL in
+    # containers. Catches auth_query/userlist wiring, pool modes, the port
+    # contract and max_packet_size, none of which a render test can prove.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ansible-core
+        run: pip install ansible-core
+      - name: Render the access-layer configs from the playbook
+        run: ansible-playbook -i tests/integration/hosts.yml tests/integration/render-configs.yml
+      - name: Run the access-layer integration assertions
+        run: ./tests/integration/run.sh up
+      - name: Dump container logs on failure
+        if: failure()
+        run: docker compose -f tests/integration/docker-compose.yml logs --tail 50
+      - name: Tear down
+        if: always()
+        run: docker compose -f tests/integration/docker-compose.yml down -v
 
   ansible-lint:
     # ADVISORY for now: fails on the existing lint debt instead of hiding

@@ -1,0 +1,191 @@
+---
+# =============================================================================
+# Integration-test render (roadmap R4): extracts the REAL config blocks and
+# auth SQL from playbooks/10_Deploy_HAProxy_PgBouncer.yml and renders them for
+# the docker-compose sandbox in tests/integration/.
+#
+# Test-only substitutions (each one is deliberate, not silent):
+#   * databases: host=/var/run/postgresql -> host=postgres   (container network)
+#   * unix_socket_dir/pidfile -> /tmp/...                     (container paths)
+#   * HAProxy httpchk lines removed                            (no Patroni REST
+#     API in the sandbox; the real checks are proven on the lab and by the
+#     render contract test)
+#   * HAProxy backends -> pgbouncer service                    (hosts.yml)
+# =============================================================================
+- name: Render the access-layer configs for the container sandbox
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars:
+    out_dir: "{{ playbook_dir }}/rendered"
+    pgbouncer_conf_dir: /etc/pgbouncer
+    pgbouncer_run_dir: /run/pgbouncer
+    # Fleet definitions (ports, pool modes) and the hardening knobs are read
+    # from the playbook and variables.yaml.example by the extraction task, so
+    # a regression in those shipped values fails this test. Only sandbox
+    # sizing and the throwaway password are restated here.
+    pgbouncer_auth_password: authpass
+    sz_pgb_instances: 1
+    sz_pgb_default_pool_size: 5
+    sz_pgb_reserve_pool_size: 2
+    pg_max_client_conn: 200
+    sz_haproxy_maxconn: 1000
+    haproxy_check_tls: ""
+    postgres_password: postgres
+
+  tasks:
+    - name: Create the rendered directory
+      ansible.builtin.file:
+        path: "{{ out_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Extract the config blocks and auth SQL from playbook 10
+      ansible.builtin.shell: |
+        python3 - <<'PYEOF'
+        import yaml
+        plays = yaml.safe_load(open('{{ playbook_dir }}/../../playbooks/10_Deploy_HAProxy_PgBouncer.yml'))
+        wanted = {
+            'Render the per-instance PgBouncer configs': 'pgbouncer.j2',
+            'Render haproxy.cfg (roadmap §3.1 port contract)': 'haproxy.j2',
+            'Deploy the PgBouncer userlist (auth-query bootstrap credentials)': 'userlist.j2',
+        }
+        found = set()
+        for t in plays[0]['tasks']:
+            n = t.get('name', '')
+            if n in wanted:
+                c = t.get('ansible.builtin.copy', {}).get('content')
+                if c is None:
+                    raise SystemExit('no content in task: ' + n)
+                open('{{ out_dir }}' + '/' + wanted[n], 'w').write(c)
+                found.add(n)
+        missing = set(wanted) - found
+        if missing:
+            raise SystemExit('tasks not found: ' + ', '.join(missing))
+
+        # --- values owned by the repo, not by this sandbox -------------------
+        import json, os
+        repo = os.path.abspath('{{ playbook_dir }}/../..')
+        pvars = plays[0].get('vars') or {}
+        fleets = pvars.get('pgbouncer_fleets')
+        if not fleets:
+            raise SystemExit('pgbouncer_fleets not found in playbook vars')
+        ex = yaml.safe_load(open(os.path.join(repo, 'variables.yaml.example')))
+        knob_keys = [
+            'pgbouncer_auth_user', 'pgbouncer_admin_users',
+            'pgbouncer_max_packet_size', 'pgbouncer_client_login_timeout',
+            'pgbouncer_query_wait_timeout',
+        ]
+        absent = [k for k in knob_keys if k not in ex]
+        if absent:
+            raise SystemExit('missing in variables.yaml.example: ' + ', '.join(absent))
+
+        render_fleets = [
+            {'fleet': f['name'], 'port': f['port'], 'pool_mode': f['pool_mode'],
+             'id': 1, 'siblings': []}
+            for f in fleets
+        ]
+        out = os.path.join('{{ out_dir }}', 'render-vars.json')
+        with open(out, 'w') as fh:
+            json.dump({'render_fleets': render_fleets,
+                       **{k: ex[k] for k in knob_keys}}, fh, indent=2)
+
+        # Expectations for run.sh, so its assertions derive from the same
+        # single source instead of hardcoding numbers a second time.
+        modes = {f['name']: f for f in fleets}
+        if not {'txn', 'sess'} <= set(modes):
+            raise SystemExit('fleets must include txn and sess')
+        with open(os.path.join('{{ out_dir }}', 'expectations.env'), 'w') as fh:
+            for line in [
+                'TXN_PORT=%s' % modes['txn']['port'],
+                'SESS_PORT=%s' % modes['sess']['port'],
+                'TXN_POOL_MODE=%s' % modes['txn']['pool_mode'],
+                'SESS_POOL_MODE=%s' % modes['sess']['pool_mode'],
+                'MAX_PACKET_SIZE=%s' % ex['pgbouncer_max_packet_size'],
+                'ADMIN_USERS=%s' % ex['pgbouncer_admin_users'],
+                'AUTH_USER=%s' % ex['pgbouncer_auth_user'],
+            ]:
+                fh.write(line + '\n')
+        PYEOF
+      changed_when: false
+
+    - name: Load the values extracted from the playbook and the example config
+      ansible.builtin.include_vars:
+        file: "{{ out_dir }}/render-vars.json"
+
+    - name: Render one PgBouncer instance per fleet defined by the playbook
+      ansible.builtin.copy:
+        dest: "{{ out_dir }}/pgbouncer-{{ item.fleet }}-{{ item.id }}.ini"
+        mode: '0644'
+        content: "{{ lookup('template', out_dir ~ '/pgbouncer.j2') }}"
+      loop: "{{ render_fleets }}"
+
+    - name: Render the userlist (playbook content, plaintext auth bootstrap)
+      vars:
+        item: {}
+      ansible.builtin.copy:
+        dest: "{{ out_dir }}/userlist.txt"
+        mode: '0600'
+        content: "{{ lookup('template', out_dir ~ '/userlist.j2') }}"
+
+    - name: Render haproxy.cfg (backends resolve the pgbouncer service)
+      ansible.builtin.copy:
+        dest: "{{ out_dir }}/haproxy.cfg"
+        mode: '0644'
+        content: "{{ lookup('template', out_dir ~ '/haproxy.j2') }}"
+
+    # --- Container-only substitutions (explicit, logged) -------------------
+    - name: Apply container substitutions
+      ansible.builtin.shell: |
+        set -e
+        cd "{{ out_dir }}"
+        # pgbouncer: reach the postgres service, writable runtime paths
+        sed -i 's#host=/var/run/postgresql port=5432#host=postgres port=5432#' \
+               pgbouncer-txn-1.ini pgbouncer-sess-1.ini
+        # The Debian haproxy package ships /run/haproxy via tmpfiles.d; the
+        # container image does not, so point the admin socket at /tmp.
+        sed -i 's#^[[:space:]]*stats socket /run/haproxy/admin.sock#  stats socket /tmp/haproxy-admin.sock#' haproxy.cfg
+        # Production co-locates both pool modes on every host (6432 txn, 6433
+        # sess, same address). The sandbox uses one container per mode, so the
+        # session backend needs its own service name.
+        sed -i 's#pgbouncer:6433#pgbouncer-sess:6433#g' haproxy.cfg
+        # Containers are not the deployment target: the playbook sets
+        # pgbouncer:pgbouncer 0600 on real hosts, but here the mounted file must
+        # be readable from inside two different images with unknown uids.
+        chmod 0644 userlist.txt
+        sed -i 's#^unix_socket_dir = .*#unix_socket_dir = /tmp#' pgbouncer-txn-1.ini pgbouncer-sess-1.ini
+        sed -i 's#^pidfile = .*#pidfile = /tmp/pgbouncer.pid#' pgbouncer-txn-1.ini pgbouncer-sess-1.ini
+        # haproxy: no Patroni REST API in the sandbox -> TCP checks only
+        sed -i '/option httpchk/d; /http-check expect/d; s/ port 8008//' haproxy.cfg
+      changed_when: true
+
+    - name: Render the PostgreSQL init SQL (app user + auth-query function)
+      vars:
+        item: {}
+      ansible.builtin.copy:
+        dest: "{{ out_dir }}/postgres-init.sql"
+        mode: '0644'
+        content: |
+          CREATE ROLE app LOGIN PASSWORD 'apppass';
+          CREATE DATABASE appdb OWNER app;
+          GRANT pg_monitor TO app;
+          DO $body$
+          BEGIN
+            IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{{ pgbouncer_auth_user }}') THEN
+              CREATE ROLE {{ pgbouncer_auth_user }} LOGIN PASSWORD '{{ pgbouncer_auth_password }}';
+            END IF;
+          END
+          $body$;
+          CREATE SCHEMA IF NOT EXISTS pgbouncer;
+          CREATE OR REPLACE FUNCTION pgbouncer.get_auth(p_user text)
+          RETURNS TABLE(usename name, passwd text)
+          LANGUAGE sql SECURITY DEFINER AS
+          $$ SELECT usename, passwd FROM pg_catalog.pg_shadow WHERE usename = p_user $$;
+          REVOKE ALL ON FUNCTION pgbouncer.get_auth(text) FROM PUBLIC;
+          GRANT USAGE ON SCHEMA pgbouncer TO {{ pgbouncer_auth_user }};
+          GRANT EXECUTE ON FUNCTION pgbouncer.get_auth(text) TO {{ pgbouncer_auth_user }};
+
+    - name: Show the rendered files
+      ansible.builtin.debug:
+        msg: "{{ lookup('fileglob', out_dir ~ '/*') | split(',') | map('basename') | list }}"
