@@ -1,3 +1,4 @@
+---
 # =============================================================================
 # pg_sizing COMPUTED VALUES (Telco-Grade plan, Phase 4 / section 6)
 #
@@ -52,7 +53,17 @@ sz_ram_mb: "{{ sz_ram_mb_override | default(groups[sizing_db_group] | map('extra
 # Smallest WAL volume across the DB group (bytes -> GB); hosts without the
 # pg_wal_volume_mount fall back to pg_wal_default_gb.
 sz_wal_gb: >-
-  {% set sizes = [] %}{% for h in groups[sizing_db_group] %}{% set m = hostvars[h]['ansible_mounts'] | default([]) | selectattr('mount', 'equalto', pg_wal_volume_mount) | list %}{% if m %}{% set _ = sizes.append(m[0]['size_total'] | int) %}{% else %}{% set _ = sizes.append(pg_wal_default_gb | int * 1073741824) %}{% endif %}{% endfor %}{{ (sizes | min) // 1073741824 }}
+  {% set sizes = [] %}
+  {% for h in groups[sizing_db_group] %}
+  {% set m = hostvars[h]['ansible_mounts'] | default([])
+             | selectattr('mount', 'equalto', pg_wal_volume_mount) | list %}
+  {% if m %}
+  {% set _ = sizes.append(m[0]['size_total'] | int) %}
+  {% else %}
+  {% set _ = sizes.append(pg_wal_default_gb | int * 1073741824) %}
+  {% endif %}
+  {% endfor %}
+  {{ (sizes | min) // 1073741824 }}
 
 # --- per-host inputs (this host's own facts) ---------------------------------
 sz_host_cores: "{{ ansible_processor_vcpus }}"
