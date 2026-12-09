@@ -93,9 +93,23 @@ for run in $(seq 1 "$RUNS"); do
     patronictl_any reinit "$TARGET" --force >/dev/null 2>&1 || true
   fi
   for _ in $(seq 1 40); do
-    [ "$(state_of "$TARGET")" = "streaming" ] && break
+    ST_NOW=$(state_of "$TARGET")
+    [ "$ST_NOW" = "streaming" ] && break
+    [ "$ST_NOW" = "running" ] && break   # re-elected leader: settled too
     sleep 3
   done
+
+  # If the recovered node re-won the leader race (it often does - it has
+  # the newest LSN), rotate the leader so the next run kills a DIFFERENT
+  # node and the VIP/HAProxy path is exercised from another host.
+  if [ "$(state_of "$TARGET")" = "running" ]; then
+    NEXT=""
+    for cand in db1 db2 db3; do
+      [ "$cand" != "$SHORT" ] && { NEXT="$cand"; break; }
+    done
+    [ -n "$NEXT" ] && patronictl_any switchover --force --candidate "$NEXT" >/dev/null 2>&1
+    sleep 5
+  fi
 
   # Wait for the canary to resume: a new ack must appear within the RTO budget.
   BEFORE=$(wc -l < "$ACKED")
