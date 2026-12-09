@@ -524,6 +524,10 @@
                 postgresql:
                     use_pg_rewind: true
                     use_slots: true
+                    # AUDIT M5: how long Patroni waits for a former primary to
+                    # start before failing over (default 300s is far too long
+                    # for a telco RTO). 30-60s recommended, validated by testing.
+                    primary_start_timeout: {{ patroni_primary_start_timeout | default(60) }}
                     parameters:
                         # --- PG TUNE CALCULATED PARAMETERS ---
                         shared_buffers: "{{ pg_shared_buffers_mb }}MB"

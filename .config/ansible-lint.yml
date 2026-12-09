@@ -1,0 +1,18 @@
+---
+# Honest ansible-lint configuration (audit P2 #22).
+#
+# Deliberately NO skip_list: the reference repository was criticized for
+# skipping exactly the rules this repo fails most (ignore-errors,
+# no-changed-when, risky-file-permissions, command-instead-of-shell).
+# The lint debt is visible in CI (advisory job) until it is paid down.
+#
+# Only exclude paths that cannot be linted:
+exclude_paths:
+  - tests/artifacts/
+  - docs/
+  - tls/
+
+# Kinds block: the two large narrative guides are markdown-in-yml-name only.
+kinds:
+  - yaml: "*.yml"
+  - playbook: "*.yml"

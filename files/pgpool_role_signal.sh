@@ -100,7 +100,8 @@ for idx in $(seq 0 9); do
     fi
 done
 if [ -z "$NODE_ID" ]; then
-    log "ERROR: cannot map $MY_IP/$MY_HOST to a pgpool backend node id in $CONF"
+    # shellcheck disable=SC2086  # MY_IPS is intentionally word-split
+    log "ERROR: cannot map $MY_HOST (IPs: $(echo $MY_IPS | tr '\n' ' ')) to a pgpool backend node id in $CONF"
     exit 1
 fi
 log "own pgpool backend node id: $NODE_ID"

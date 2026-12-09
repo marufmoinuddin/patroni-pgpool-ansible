@@ -1,0 +1,80 @@
+---
+# CI baseline (audit P2 #22): blocking checks are syntax, yamllint,
+# shellcheck and the sizing self-test (all run without a cluster).
+# ansible-lint runs as ADVISORY (continue-on-error) with an honest ruleset
+# - the existing lint debt (~300 findings) is being paid down, and hiding
+# it with a skip_list would repeat the exact anti-pattern the audit
+# called out in the reference repository.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ansible-core
+        run: pip install ansible-core
+      - name: Synthesize runtime files from the committed examples
+        run: |
+          cp variables.yaml.example variables.yaml
+          cp hosts.ini.example hosts
+      - name: Syntax-check every playbook
+        run: |
+          for p in *.yml; do
+            [ "$p" = "site.yml" ] && continue
+            echo "== $p"
+            ansible-playbook --syntax-check -i hosts "$p"
+          done
+          echo "== site.yml"
+          ansible-playbook --syntax-check -i hosts site.yml
+
+  yamllint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install yamllint
+        run: pip install yamllint
+      - name: Lint YAML
+        run: yamllint -c .config/.yamllint .
+
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Lint shell scripts
+        run: shellcheck -S error files/*.sh tests/*.sh
+
+  sizing-selftest:
+    # The plan's section 11.7 sizing test: three hardware profiles through
+    # the sizing formulas, plus the access-layer reconciliation - all on
+    # fake local "hosts", no cluster needed.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ansible-core
+        run: pip install ansible-core
+      - name: Run the sizing self-test
+        run: ansible-playbook -i tests/sizing_test_inventory/hosts.yml tests/sizing_selftest.yml
+
+  ansible-lint:
+    # ADVISORY for now: fails on the existing lint debt instead of hiding
+    # it. Flip continue-on-error to false once the backlog is cleared.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ansible-lint
+        run: pip install ansible-lint
+      - name: Synthesize runtime files from the committed examples
+        run: |
+          cp variables.yaml.example variables.yaml
+          cp hosts.ini.example hosts
+      - name: Lint playbooks (honest ruleset - no skip_list gaming)
+        run: ansible-lint --offline --config-file .config/ansible-lint.yml

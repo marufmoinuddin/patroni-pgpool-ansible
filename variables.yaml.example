@@ -63,6 +63,9 @@ patroni_synchronous_mode_strict: false
 # If etcd becomes unreachable, the primary keeps running as long as it can
 # still reach all other members via the REST API (instead of demoting).
 patroni_failsafe_mode: true
+# AUDIT M5: how long Patroni waits for a former primary to start before
+# failing over (upstream default 300s is far too long for a telco RTO).
+patroni_primary_start_timeout: 60
 
 # Cap WAL retained for a dead replica's slot so it cannot fill the primary's
 # disk (a replica exceeding it needs `patronictl reinit`). The pg_sizing role
@@ -218,12 +221,11 @@ etcd_data_dir: "/var/lib/etcd"
 etcd_endpoints: "http://192.168.122.150:2379,http://192.168.122.151:2379,http://192.168.122.152:2379"
 
 # --- etcd TLS & hardening (Telco-Grade plan, Phase 1) ---
-# Off by default (plain HTTP, as before). Enable only after provisioning an
-# internal CA plus server/peer/client certificates to /etc/etcd/tls/ (or the
-# paths below) on every etcd member, and the CA + a client cert/key on every
-# Patroni node (readable by postgres). With etcd_tls: true the playbooks
-# switch etcd, etcdctl, Patroni and the health monitor to https + client
-# certificate auth automatically.
+# Off by default (plain HTTP, as before). The fastest path to enable it:
+#   1. ansible-playbook -i hosts 09_Generate_TLS.yml   (local CA + certs)
+#   2. set etcd_tls: true below and re-run 02/03 (or site.yml)
+# For production, issue certificates from your real PKI (step-ca, Vault,
+# cfssl) instead and point the *_cert paths at them.
 etcd_tls: false
 etcd_cert_dir: "/etc/etcd/tls"
 etcd_ca_cert: "{{ etcd_cert_dir }}/ca.crt"
@@ -233,6 +235,12 @@ etcd_peer_cert: "{{ etcd_cert_dir }}/peer.crt"
 etcd_peer_key: "{{ etcd_cert_dir }}/peer.key"
 etcd_client_cert: "{{ etcd_cert_dir }}/client.crt"
 etcd_client_key: "{{ etcd_cert_dir }}/client.key"
+
+# 09_Generate_TLS.yml: where the local CA and issued certificates are kept
+# (gitignored - contains the CA key; keep it offline after generating).
+# tls_ca_dir: "/secure/offline/path"
+# Certificate lifetime for locally issued certs (days).
+tls_cert_days: 825
 
 # etcd operational flags (safe defaults from the plan; tune per network).
 # etcd_quota_backend_bytes is AUTO-TUNED from the etcd host's RAM (25%,

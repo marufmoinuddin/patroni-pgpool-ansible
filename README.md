@@ -144,8 +144,12 @@ The [production-focused audit](docs/patroni-pgpool-ansible-audit-2026-12-09.md) 
 | **H10** — no scheduled backups | systemd timers: weekly full, daily differential, weekly archive-chain check (all `Persistent=true`). |
 | **E.53** — logs append forever | logrotate (weekly, 8 rotations) for `/var/log/patroni` and pgpool callback logs. |
 | **E.56** — no lag/WAL/disk alerting | The health monitor now checks replication lag, `pg_wal` growth and data-filesystem usage, with thresholds (`health_max_lag_sec`, `health_max_wal_mb`, `health_disk_critical_pct`) and Prometheus metrics. |
+| **H6** — pgpool ran as root on RHEL | pgpool runs as `postgres` on **all** distros (systemd override + `RuntimeDirectory`), VIP commands go through the sudoers grant, `CAP_DAC_OVERRIDE` dropped. |
+| **H1/H2** — TLS machinery existed but was hard to use | `09_Generate_TLS.yml` creates a local CA and issues etcd server/peer/client + Patroni REST certificates, then distributes them — enabling `etcd_tls`/`patroni_restapi_tls` is one command plus two variables. The health monitor's REST probe follows the auth/TLS settings. |
+| **M4/M5** — failover window padding | `failover.sh` polls at 2s granularity (same 50s ceiling); `primary_start_timeout: 60` (was the 300s upstream default). |
+| **P2 #22** — no CI | GitHub Actions workflow: blocking syntax-check, yamllint, shellcheck and the sizing self-test; ansible-lint runs advisory with an **honest** ruleset (no skip_list gaming — the lint debt stays visible until paid down). |
 
-Still open (tracked for the next pass): pgpool running as root on RHEL (H6, partially mitigated by the 0600 watchdog device), end-to-end TLS defaults (H1/H2 machinery exists but is opt-in), the access-layer capacity redesign (H7's architectural half — the plan's Phase 3 decision), and the CI/lint baseline (P2).
+Still open (tracked for the next pass): the access-layer capacity redesign (H7's architectural half — the plan's Phase 3 decision, to be made on Phase 0 baseline numbers), the ansible-lint backlog itself (~300 findings, visible in the advisory CI job), and runtime validation of the non-root pgpool and TLS paths on a staging cluster (the audit's §12 items).
 
 ---
 

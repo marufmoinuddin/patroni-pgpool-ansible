@@ -1,0 +1,16 @@
+---
+# Relaxed-but-real yamllint config (audit P2 #22):
+#  - line-length 200 (long Jinja expressions are common here)
+#  - truthy off (Ansible's bare-true idiom is pervasive and harmless)
+#  - comments off (inline # comments after values)
+# Everything else is enforced.
+extends: default
+rules:
+  line-length:
+    max: 200
+  truthy: disable
+  comments: disable
+  comments-indentation: disable
+ignore: |
+  tests/artifacts/
+  tls/

@@ -37,3 +37,6 @@ env/
 *.pem
 *.key
 *.pub
+
+# TLS artifacts (09_Generate_TLS.yml - contains the internal CA key)
+tls/

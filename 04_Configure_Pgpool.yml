@@ -520,20 +520,22 @@
           {% for node in groups['pg_nodes'] %}
           heartbeat_hostname{{ loop.index0 }} = '{{ hostvars[node]['ansible_host'] }}'
           heartbeat_port{{ loop.index0 }} = {{ heartbeat_port | default(9694) }}
-          heartbeat_device{{ loop.index0 }} = '{{ vip_interface }}'
+          # AUDIT H4/H6: SO_BINDTODEVICE needs euid=0 and pgpool checks
+          # geteuid() (capabilities are not sufficient); pgpool runs as
+          # postgres everywhere, so leave the device empty (default routing).
+          heartbeat_device{{ loop.index0 }} = ''
           {% endfor %}
           delegate_ip = '{{ vip }}'
           {% endif %}
-          # AUDIT H4: on Debian/Ubuntu the packaged pgpool2.service runs as
-          # postgres (not root), and `ip addr add` / `arping` require root.
-          # Without the sudo prefix the watchdog can win the election but never
-          # bring the VIP up. The sudoers grant (deployed below) allows exactly
-          # these commands; RHEL keeps running pgpool as root, no sudo needed.
+          # AUDIT H4/H6: pgpool runs as postgres on ALL distros, and
+          # `ip addr add` / `arping` require root. Without the sudo prefix the
+          # watchdog can win the election but never bring the VIP up. The
+          # sudoers grant (deployed below) allows exactly these commands.
           if_cmd_path = '{{ if_cmd_path }}'
-          if_up_cmd = '{{ 'sudo ' if ansible_os_family == 'Debian' }}{{ if_cmd_path }}/ip addr add {{ vip }}/{{ vip_cidr }} dev {{ vip_interface }} label {{ vip_interface }}:pgpool'
-          if_down_cmd = '{{ 'sudo ' if ansible_os_family == 'Debian' }}{{ if_cmd_path }}/ip addr del {{ vip }}/{{ vip_cidr }} dev {{ vip_interface }}'
+          if_up_cmd = 'sudo {{ if_cmd_path }}/ip addr add {{ vip }}/{{ vip_cidr }} dev {{ vip_interface }} label {{ vip_interface }}:pgpool'
+          if_down_cmd = 'sudo {{ if_cmd_path }}/ip addr del {{ vip }}/{{ vip_cidr }} dev {{ vip_interface }}'
           arping_path = '{{ arping_path }}'
-          arping_cmd = '{{ 'sudo ' if ansible_os_family == 'Debian' }}{{ arping_path }}/arping -U {{ vip }} -w 1 -I {{ vip_interface }}'
+          arping_cmd = 'sudo {{ arping_path }}/arping -U {{ vip }} -w 1 -I {{ vip_interface }}'
 
           # ----------------------------------------------------------------------
           # POOLING SETTINGS (auto-tuned by the sizing algorithm - see
@@ -651,10 +653,14 @@
           # Poll until the leader is stable and has a non-empty host IP.
           # Patroni can report the OLD leader briefly after a hard kill, so
           # skip any result whose Host is empty or equals the failed node.
+          # AUDIT M4: 2s granularity (25 attempts, same 50s ceiling) so the
+          # script reacts as soon as Patroni elects with the tuned timing
+          # (ttl 20 / loop_wait 5 -> election in ~15-25s) instead of always
+          # waiting in 5s steps.
           NEW_LEADER=""
           NEW_LEADER_IP=""
-          for attempt in 1 2 3 4 5 6 7 8 9 10; do
-              sleep 5
+          for attempt in $(seq 1 25); do
+              sleep 2
               NEW_LEADER=$(patronictl -c $PATRONI_CONFIG list -f json 2>/dev/null | jq -r '.[] | select(.Role=="Leader") | .Member')
               NEW_LEADER_IP=$(patronictl -c $PATRONI_CONFIG list -f json 2>/dev/null | jq -r '.[] | select(.Role=="Leader") | .Host')
               # Accept only a non-empty, non-failed, non-null leader
@@ -891,7 +897,7 @@
         state: directory
         mode: '0755'
 
-    - name: Create systemd override (VIP capabilities + fast stop + root for heartbeat + self-heal)
+    - name: Create systemd override (non-root pgpool + fast stop + self-heal)
       copy:
         dest: /etc/systemd/system/{{ pgpool_service_name }}.service.d/override.conf
         content: |
@@ -904,15 +910,19 @@
           # Self-heal: pgpool must come back after a crash/reboot.
           Restart=always
           RestartSec=5
-          # Pgpool watchdog heartbeat requires euid=0 for SO_BINDTODEVICE
-          # (pgpool checks geteuid(), capabilities are NOT sufficient)
-          {% if ansible_os_family == "RedHat" %}
-          User=root
-          Group=root
-          {% endif %}
-          # Allow pgpool to manage VIP via ip/arping
-          CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE
-          AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE
+          # AUDIT H6: pgpool is a network-facing SQL-protocol parser - a pgpool
+          # bug must not be a root RCE. Run as postgres on ALL distros (Debian's
+          # packaged unit already did; RHEL ran as root). VIP management goes
+          # through the sudoers grant (ip/arping) instead of root.
+          User=postgres
+          Group=postgres
+          # /run/pgpool for the pid file, owned by the service user
+          RuntimeDirectory=pgpool
+          # CAP_NET_ADMIN/RAW let the watchdog's raw-socket paths work without
+          # root; CAP_DAC_OVERRIDE deliberately dropped (non-root needs it for
+          # nothing, and it would defeat file permissions).
+          CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+          AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
           # Watchdog ignores SIGTERM during shutdown - force fast stop
           TimeoutStopSec=3
           SendSIGKILL=yes
