@@ -353,6 +353,13 @@ The diff is the evidence.
 
 - **Scheduled full-deploy CI** (autobase's pattern): boots a 3-node lab,
   runs `site.yml`, scripted failover with the canary writer.
+  - Landed first step: `tests/integration/` runs the access layer end to end
+    in containers on every PR (real configs extracted from playbook 10,
+    `psql -> haproxy -> pgbouncer -> postgres`, 17 behavioural assertions).
+    It is mutation-checked, and it deliberately does **not** replace the lab
+    gates for failover timing, cancel forwarding, VIP or systemd hardening —
+    see the runbook §4.6 for the split.
+  - Still to come: a scheduled 3-node lab run with the canary writer.
 - Quarterly landscape review — the watch list:
   - **PgDog**: production-ready release? prebuilt platform floor shed? licence
     unchanged? team grown beyond single digits?
