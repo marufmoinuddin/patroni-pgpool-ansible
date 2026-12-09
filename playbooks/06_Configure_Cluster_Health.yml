@@ -63,6 +63,14 @@
               copytruncate
           }
 
+    # The pgpool-era rotation file is superseded by patroni-access. Leaving it
+    # behind means a host keeps rotating a /var/log/pgpool directory that no
+    # longer exists (roadmap R3 removed pgpool).
+    - name: Remove the legacy pgpool logrotate config
+      ansible.builtin.file:
+        path: /etc/logrotate.d/patroni-pgpool
+        state: absent
+
     # ================================================================
     # 1. PATRONI SELF-HEAL
     # ================================================================
