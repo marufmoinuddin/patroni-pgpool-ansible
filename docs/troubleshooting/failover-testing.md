@@ -135,10 +135,12 @@ bash tests/scripts/failover_test_harness.sh --targets db1 --action vm-destroy --
 bash tests/scripts/failover_test_harness.sh --targets db1 --action vm-destroy --allow-leader --execute   # power-loss kill
 
 # Meanwhile, on the hypervisor/VPS:
-bash tests/scripts/step4_observer.sh ~/deploy/artifacts/run1_iter1 720 2 192.168.122.152   # split-brain observer
+bash tests/scripts/splitbrain_probe.sh 192.168.122.160 192.168.122.161 192.168.122.162   # per-node writability observer
 
-# On a surviving node, keep a write workload running THROUGH outage + recovery:
-bash tests/scripts/txn_workload.sh run1_iter1 2400 /var/lib/pgpool-artifacts/run1_iter1
+# On a surviving node, keep a write workload running THROUGH outage + recovery
+# (writes go through the HAProxy VIP; export PGPASSWORD first):
+export PGPASSWORD=...   # role with write access through the access layer
+bash tests/scripts/txn_workload.sh run1_iter1 2400 /var/lib/patroni-artifacts/run1_iter1
 
 # After the kill: recover the node, wait for rejoin, then verify durability
 bash tests/scripts/failover_test_harness.sh --targets db1 --action vm-start --execute
@@ -156,8 +158,9 @@ bash tests/scripts/failover_test_harness.sh --targets db1 --action vm-start --ex
    duplicate-key error it retries the colliding ID at most 3 times, then
    auto-resyncs. The old stale-seed path wedged in hundreds of failed retries.
 3. **The observer samples `pg_is_in_recovery()` directly on all 3 nodes**
-   (not just pool state) every ~2s for 720 samples, which is what proves
-   "≤1 primary at all times" — the definitive split-brain check.
+   (not pool state) every ~2s, which is what proves "≤1 primary at all times"
+   — the definitive split-brain check. `splitbrain_probe.sh` replaced the
+   pgpool-era `step4_observer.sh` in roadmap R3.
 4. `vm-destroy` (virsh power loss) is the correct kill primitive; graceful
    stops are not a valid substitute for failover testing.
 
@@ -169,4 +172,4 @@ bash tests/scripts/failover_test_harness.sh --targets db1 --action vm-start --ex
 |----------|---------|
 | [`failover-test-report.md`](../solutions/failover-test-report.md) | Actual validation results: 5/5 iterations PASS, per-iteration timelines, durability + split-brain evidence, architectural limitations |
 | [`assets/charts/`](../assets/charts/) | AntV G2 v5 visualizations of the Step 6 results (failover performance, rejoin vs budget, durability) |
-| [`../../tests/`](../../tests/) | The automated harness: `failover_test_harness.sh`, `step4_observer.sh`, `txn_workload.sh`, `step3_setup.sh` |
+| [`../../tests/`](../../tests/) | The automated harness: `failover_test_harness.sh`, `splitbrain_probe.sh`, `txn_workload.sh`, `r1_gate_campaign.sh` |

@@ -50,7 +50,12 @@ jobs:
       - name: Install shellcheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
       - name: Lint shell scripts
-        run: shellcheck -S error files/*.sh tests/scripts/*.sh tests/integration/*.sh
+        # find instead of globs: files/ emptied out when roadmap R3 deleted
+        # the pgpool callback script, and an unmatched glob would fail the job.
+        run: |
+          mapfile -t scripts < <(find . -path ./.git -prune -o -name '*.sh' -print | sort)
+          printf 'linting %d scripts\n' "${#scripts[@]}"
+          shellcheck -S error "${scripts[@]}"
 
   sizing-selftest:
     # The plan's section 11.7 sizing test: three hardware profiles through

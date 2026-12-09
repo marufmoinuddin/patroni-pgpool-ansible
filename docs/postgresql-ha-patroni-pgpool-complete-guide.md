@@ -1,5 +1,21 @@
 # PostgreSQL High Availability with Patroni + pgpool-II — A Complete Guide
 
+> ## ⚠️ SUPERSEDED — read this first
+>
+> **This guide documents the pgpool-II architecture, which roadmap R3 removed
+> from the repository.** Playbook 04, the watchdog/PCP configuration, the
+> `on_role_change` callback and the pgpool superuser are gone; `site.yml` now
+> deploys **HAProxy + PgBouncer** (`playbooks/10_Deploy_HAProxy_PgBouncer.yml`).
+>
+> Do not follow §9/§10 of this guide to build a new cluster — it would build a
+> stack the repo no longer deploys or supports. Use it for two things only:
+> understanding the earlier design, and understanding the failure modes that
+> motivated the migration ([Architecture Roadmap](architecture-roadmap.md) §2).
+>
+> Current material: [Access-layer validation runbook](operations/r1-access-layer-validation.md),
+> [Architecture Roadmap](architecture-roadmap.md),
+> [repository contents](deployment/repository-contents.md).
+
 > **One file. No prior DBA knowledge required.**
 > This guide explains a production PostgreSQL 16 high-availability cluster — what it is, why it exists, how it works, how it was deployed, how it behaves under failure, and what its honest limitations are — for a supervisor who needs to make an informed decision.
 

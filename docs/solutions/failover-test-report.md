@@ -22,6 +22,11 @@ Prove the HA stack self-heals correctly through **5 consecutive kill/recovery it
 |---|---|
 | Kill | `failover_test_harness.sh --targets <leader> --action vm-destroy --allow-leader --execute` (dry-run first, typed confirmation, virsh destroy = power loss) |
 | Recovery | `failover_test_harness.sh --targets <node> --action vm-start --execute` (cold boot, Patroni pg_rewind + WAL catch-up) |
+> **Historical note (roadmap R3):** this report documents a pre-R3 run.
+> `step4_observer.sh` and `step3_setup.sh` have since been retired along with
+> pgpool-II; the current equivalents are `splitbrain_probe.sh` and
+> `read_distribution.sh` (see `tests/README.md`).
+
 | Workload | `txn_workload.sh <id> 2400 <dir>` — INSERT into `txn_track`, 2400s continuous window (outage + recovery), **always seeds from fresh atomic `max(id)` query**; ≤3 retries on duplicate key then auto-RESYNC |
 | Observer | `step4_observer.sh <dir> 720 2 <pool-host>` — 720 × ~2s samples; per-node `pg_is_in_recovery()` + pool `SHOW pool_nodes` |
 | DB | `postgres` (workload default); `maruf` is the data-dir/schema dir name only |

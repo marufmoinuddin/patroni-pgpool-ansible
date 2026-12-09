@@ -29,15 +29,13 @@ pg_pool_count: 4
 # Max client connections per pooler instance (workload figure, not hardware).
 pg_max_client_conn: 5000
 
-# --- pgpool-II access layer (auto-tuning algorithm) -------------------------
-# Desired peak CONCURRENT client connections through the VIP. Drives
-# num_init_children; PostgreSQL max_connections is then reconciled so it can
-# serve num_init_children x max_pool plus a reserve (pgpool's documented
-# worst case). Lower it on small nodes if the sizing guard rails complain.
-pgpool_max_clients: 64
-
-# pg_pool_count (above) doubles as pgpool's max_pool: server connections
-# cached per child, one per database/user pair.
+# --- access layer sizing (auto-tuning algorithm) ---------------------------
+# pg_pool_count (above) is the number of database/user pairs, which drives
+# PgBouncer's per-pool server connections. Client count does NOT drive
+# PostgreSQL's max_connections any more: PgBouncer multiplexes clients onto a
+# bounded server pool, so the budget is CPU-derived (pg_pool_per_core x cores).
+# HAProxy's connection limit comes from RAM (sz_haproxy_maxconn), not from
+# this file.
 
 # shared_buffers: percentage of RAM, capped in MB.
 pg_shared_buffers_pct: 25

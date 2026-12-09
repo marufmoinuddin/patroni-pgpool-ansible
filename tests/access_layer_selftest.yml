@@ -170,7 +170,7 @@
           - "'script \"/usr/bin/pgrep -x haproxy\"' in conf"
           - "'priority 100' in conf"          # db1 (first node)
           - "'auth_pass aabb1122' in conf"
-          - "'192.168.122.201/24' in conf"    # the SECOND VIP, not pgpool's .200
+          - "'192.168.122.201/24' in conf"    # the access-layer VIP
           - "'track_script' in conf"
           - conf is not search('192\.168\.122\.200/\d+ \}')
         success_msg: "keepalived contract OK (tracks HAProxy, second VIP, per-node priority)"

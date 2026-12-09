@@ -8,14 +8,12 @@
 #
 #   ansible-playbook -i tests/sizing_test_inventory/hosts.yml tests/sizing_selftest.yml
 #
-# NOTE on expected values: the plan's section 6 tables assume the
-# HAProxy + PgBouncer access layer. This repo keeps pgpool-II, so the
-# algorithm reconciles PostgreSQL max_connections / work_mem with pgpool's
-# worst-case demand (num_init_children x max_pool = 64 x 4 = 256 with the
-# default inputs) - hence max_connections 306 on every profile instead of
-# the plan's 100/242, and smaller work_mem. Everything else follows the
-# plan's tables; the 4-core profile values are derived from the same
-# formulas (documented inline below).
+# NOTE on expected values: the access layer is HAProxy + PgBouncer, which
+# multiplexes clients onto a bounded server pool, so the connection budget is
+# CPU-derived (pg_pool_per_core x cores) and matches the plan's section 6
+# tables: max_connections 100 / 100 / 242 for 4 / 16 / 64 cores. PgBouncer
+# pool sizes then derive from that same budget, so pooler demand can never
+# overrun the database (asserted below).
 # =============================================================================
 - name: Sizing self-test - 4 cores / 8 GB profile
   hosts: profile4
@@ -37,18 +35,11 @@
           - sz_cores | int == 4
           - sz_ram_mb | int == 8192
           - sz_conn_budget_cpu | int == 12
-          # effective budget: pgpool worst case (64 x 4) dominates the CPU
-          # budget (12) on small nodes - max_connections follows the access layer
-          - sz_conn_budget | int == 256
-          - sz_pg_max_connections | int == 306        # max(256+50, 100)
-          - sz_pgpool_num_init_children | int == 64
-          - sz_pgpool_max_pool | int == 4
-          - sz_pgpool_reserved_connections | int == 2
-          - sz_pgpool_listen_backlog_multiplier | int == 2
-          - sz_pgpool_num_init_children | int * sz_pgpool_max_pool | int <= sz_pg_max_connections | int - 30
+          - sz_conn_budget | int == 12                # CPU-derived: pooler demand no longer inflates it
+          - sz_pg_max_connections | int == 100        # max(12+50, 100) - the floor
           - sz_pg_shared_buffers_mb | int == 2048      # 25% of 8 GB
           - sz_pg_effective_cache_size_mb | int == 5324
-          - sz_pg_work_mem_mb | int == 4               # clamped to the floor
+          - sz_pg_work_mem_mb | int == 34              # (8-2)GB x 0.2 / (12 x 3)
           - sz_pg_maintenance_work_mem_mb | int == 409
           - sz_pg_wal_buffers_mb | int == 40
           - sz_pg_max_worker_processes | int == 8
@@ -64,7 +55,7 @@
           - sz_pgb_reserve_pool_size | int == 2
           - sz_os_hugepages | int == 1242             # 2048*1.15/2 ceil + 64
           - sz_os_dirty_background_mb | int == 64     # 8 GB / 256 clamped to min
-        success_msg: "4-core profile OK: max_connections={{ sz_pg_max_connections }} (pgpool-reconciled) work_mem={{ sz_pg_work_mem_mb }}MB num_init_children={{ sz_pgpool_num_init_children }}"
+        success_msg: "4-core profile OK: max_connections={{ sz_pg_max_connections }} work_mem={{ sz_pg_work_mem_mb }}MB budget={{ sz_conn_budget }}"
 
 - name: Sizing self-test - 16 cores / 64 GB profile
   hosts: profile16
@@ -82,14 +73,11 @@
           - sz_cores | int == 16
           - sz_ram_mb | int == 65536
           - sz_conn_budget_cpu | int == 48
-          - sz_conn_budget | int == 256              # pgpool worst case wins
-          - sz_pg_max_connections | int == 306        # was 100 before pgpool reconciliation
-          - sz_pgpool_num_init_children | int == 64
-          - sz_pgpool_max_pool | int == 4
-          - sz_pgpool_num_init_children | int * sz_pgpool_max_pool | int <= sz_pg_max_connections | int - 30
+          - sz_conn_budget | int == 48               # CPU-derived
+          - sz_pg_max_connections | int == 100        # max(48+50, 100)
           - sz_pg_shared_buffers_mb | int == 16384    # 25% of 64 GB
           - sz_pg_effective_cache_size_mb | int == 42598
-          - sz_pg_work_mem_mb | int == 12            # (64-16)GB x 0.2 / (256 x 3)
+          - sz_pg_work_mem_mb | int == 68            # (64-16)GB x 0.2 / (48 x 3)
           - sz_pg_maintenance_work_mem_mb | int == 2048
           - sz_pg_wal_buffers_mb | int == 64
           - sz_pg_max_worker_processes | int == 20
@@ -107,7 +95,7 @@
           - sz_pgb_reserve_pool_size | int == 2
           - sz_os_hugepages | int == 9485
           - sz_os_dirty_background_mb | int == 256
-        success_msg: "16-core profile OK: max_connections={{ sz_pg_max_connections }} (pgpool-reconciled) work_mem={{ sz_pg_work_mem_mb }}MB num_init_children={{ sz_pgpool_num_init_children }}"
+        success_msg: "16-core profile OK: max_connections={{ sz_pg_max_connections }} work_mem={{ sz_pg_work_mem_mb }}MB budget={{ sz_conn_budget }}"
 
 - name: Sizing self-test - 64 cores / 512 GB profile
   hosts: profile64
@@ -125,14 +113,11 @@
           - sz_cores | int == 64
           - sz_ram_mb | int == 524288
           - sz_conn_budget_cpu | int == 192
-          - sz_conn_budget | int == 256              # pgpool worst case wins
-          - sz_pg_max_connections | int == 306        # was 242 before pgpool reconciliation
-          - sz_pgpool_num_init_children | int == 64
-          - sz_pgpool_max_pool | int == 4
-          - sz_pgpool_num_init_children | int * sz_pgpool_max_pool | int <= sz_pg_max_connections | int - 30
+          - sz_conn_budget | int == 192              # CPU-derived
+          - sz_pg_max_connections | int == 242        # 192 + 50
           - sz_pg_shared_buffers_mb | int == 65536    # 25% of 512 GB, capped
           - sz_pg_effective_cache_size_mb | int == 340787
-          - sz_pg_work_mem_mb | int == 119            # (512-64)GB x 0.2 / (256 x 3)
+          - sz_pg_work_mem_mb | int == 159            # (512-64)GB x 0.2 / (192 x 3)
           - sz_pg_maintenance_work_mem_mb | int == 2048
           - sz_pg_wal_buffers_mb | int == 64
           - sz_pg_max_worker_processes | int == 68
@@ -148,7 +133,7 @@
           - sz_pgb_reserve_pool_size | int == 2
           - sz_os_hugepages | int == 37748
           - sz_os_dirty_background_mb | int == 256
-        success_msg: "64-core profile OK: max_connections={{ sz_pg_max_connections }} (pgpool-reconciled) work_mem={{ sz_pg_work_mem_mb }}MB num_init_children={{ sz_pgpool_num_init_children }}"
+        success_msg: "64-core profile OK: max_connections={{ sz_pg_max_connections }} work_mem={{ sz_pg_work_mem_mb }}MB budget={{ sz_conn_budget }}"
 
 - name: Sizing self-test - guard rails
   hosts: profile16
@@ -165,10 +150,7 @@
         that:
           # pooler pools fit within max_connections minus a 30-connection reserve
           - (sz_pgb_instances | int) * (pg_pool_count | int) * ((sz_pgb_default_pool_size | int) + (sz_pgb_reserve_pool_size | int)) <= (sz_pg_max_connections | int) - 30
-          # pgpool's worst-case demand fits within max_connections minus the reserve
-          - (sz_pgpool_num_init_children | int) * (sz_pgpool_max_pool | int) <= (sz_pg_max_connections | int) - 30
-          # memory settings stay within 80% of RAM (using the EFFECTIVE budget,
-          # i.e. pgpool's worst case, not just the CPU budget)
+          # memory settings stay within 80% of RAM (using the effective budget)
           - (sz_pg_shared_buffers_mb | int) + (sz_conn_budget | int) * (sz_pg_work_mem_mb | int) * 3 + (sz_pg_autovacuum_workers | int) * (sz_pg_maintenance_work_mem_mb | int) <= (sz_ram_mb | int) * 0.8
         success_msg: "guard rails OK on the 16-core reference profile"
 
@@ -186,37 +168,33 @@
         that:
           - (sz_render.dest is defined)
           - lookup('file', sz_render.dest) | from_yaml | dict2items | length > 0
-          - (lookup('file', sz_render.dest) | from_yaml).postgresql.parameters.max_connections | int == 306
+          - (lookup('file', sz_render.dest) | from_yaml).postgresql.parameters.max_connections | int == 100
           - (lookup('file', sz_render.dest) | from_yaml).postgresql.parameters.shared_buffers == '16384MB'
           - (lookup('file', sz_render.dest) | from_yaml).postgresql.parameters.huge_pages == 'try'
         success_msg: "patroni_dynamic.yml.j2 renders to valid YAML with the expected values"
       become: false
       run_once: true
 
-- name: Sizing self-test - access-layer reconciliation
+- name: Sizing self-test - heavier CPU workload reconciliation
   hosts: profile16
   gather_facts: false
   vars_files:
     - ../group_vars/all/sizing_inputs.yml
     - ../group_vars/all/sizing.yml
-  vars:
-    # Simulate a heavier access layer: 200 concurrent clients through the VIP.
-    # (Applied via set_fact below - vars_files outranks play vars.)
   tasks:
-    - name: Point the sizing formulas at the profile16 group and raise the client demand
+    - name: Point the sizing formulas at profile16 and triple the per-core load
       ansible.builtin.set_fact:
         sizing_db_group: profile16
-        pgpool_max_clients: 200
+        pg_pool_per_core: 12
 
-    - name: Assert PostgreSQL follows the pgpool demand (and work_mem clamps)
+    - name: Assert the budget, max_connections and work_mem follow the CPU knob
       ansible.builtin.assert:
         that:
-          - sz_pgpool_num_init_children | int == 200
-          - sz_pgpool_listen_backlog_multiplier | int == 4      # >= 128 children
-          - sz_conn_budget | int == 800                         # 200 x 4 dominates the CPU budget (48)
-          - sz_pg_max_connections | int == 850                  # 800 + 50
-          - sz_pg_work_mem_mb | int == 4                        # clamped to the floor
-          - sz_pgpool_num_init_children | int * sz_pgpool_max_pool | int <= sz_pg_max_connections | int - 30
-          # memory guard still holds on 64 GB with the inflated budget
+          - sz_conn_budget | int == 192                # 12 x 16 warm server connections
+          - sz_pg_max_connections | int == 242          # 192 + 50
+          - sz_pg_work_mem_mb | int == 17               # (64-16)GB x 0.2 / (192 x 3)
+          # pooler pools still fit inside the database budget
+          - (sz_pgb_instances | int) * (pg_pool_count | int) * ((sz_pgb_default_pool_size | int) + (sz_pgb_reserve_pool_size | int)) <= (sz_pg_max_connections | int) - 30
+          # memory guard holds on 64 GB with the larger budget
           - (sz_pg_shared_buffers_mb | int) + (sz_conn_budget | int) * (sz_pg_work_mem_mb | int) * 3 + (sz_pg_autovacuum_workers | int) * (sz_pg_maintenance_work_mem_mb | int) <= (sz_ram_mb | int) * 0.8
-        success_msg: "reconciliation OK: num_init_children=200 -> max_connections=850, work_mem clamped to {{ sz_pg_work_mem_mb }}MB"
+        success_msg: "reconciliation OK: pg_pool_per_core=12 -> budget={{ sz_conn_budget }}, max_connections={{ sz_pg_max_connections }}, work_mem={{ sz_pg_work_mem_mb }}MB"

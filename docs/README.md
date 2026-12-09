@@ -1,6 +1,6 @@
 # Documentation Index
 
-Reference documentation for the Patroni + PostgreSQL + pgpool-II HA cluster.
+Reference documentation for the Patroni + PostgreSQL + HAProxy + PgBouncer HA cluster (pgpool-II was removed in roadmap R3; the pgpool pages below remain as reference for the earlier design).
 Start with the [Quick Start](getting-started/quick-start.md); the complete
 narrative guide is [postgresql-ha-patroni-pgpool-complete-guide.md](postgresql-ha-patroni-pgpool-complete-guide.md).
 

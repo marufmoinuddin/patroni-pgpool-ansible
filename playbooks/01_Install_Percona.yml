@@ -56,6 +56,8 @@
     - name: Purge existing installations (only on explicit fresh_install)
       when: fresh_install | default(false) | bool
       block:
+        # pgpool entries stay on purpose: they disable a legacy pgpool on a
+        # host being converted to the HAProxy + PgBouncer access layer.
         - name: Stop and disable Patroni, PostgreSQL, Pgpool services
           ansible.builtin.systemd:
             name: "{{ item }}"
@@ -186,6 +188,7 @@
             path: "{{ item }}"
             state: absent
           loop:
+            # legacy pgpool paths on converted hosts
             - /etc/pgpool2
             - /etc/pgpool-II
             - /var/log/pgpool2
@@ -361,16 +364,8 @@
         disable_gpg_check: true
       when: ansible_os_family == "RedHat"
 
-    # pgpool2 install is now in playbooks/04_Configure_Pgpool.yml with PGDG 4.7 repo
-    # (no longer installing pgpool2 from default Debian repo here)
-
-    - name: Install Pgpool-II (RHEL/CentOS)
-      ansible.builtin.dnf:
-        name:
-          - percona-pgpool-II-pg{{ pg_version }}
-        state: present
-        disable_gpg_check: true
-      when: ansible_os_family == "RedHat"
+    # No pgpool here: the access layer is HAProxy + PgBouncer, deployed by
+    # playbooks/10_Deploy_HAProxy_PgBouncer.yml.
 
     - name: Install Percona pg_stat_monitor (RHEL/CentOS)
       ansible.builtin.dnf:

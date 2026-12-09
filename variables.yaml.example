@@ -108,24 +108,6 @@ pg_ssl_min_protocol_version: "TLSv1.2"
 percona_username: "percona"
 percona_password: "CHANGE_ME_PERCONA_PASSWORD"
 
-# pgpool monitoring user - used by pgpool for health checks
-pgpool_username: "pgpool"
-pgpool_password: "CHANGE_ME_PGPOOL_PASSWORD"
-
-# --- Pgpool-II Users ---
-# PCP admin user - for pcp_* control commands
-pcp_user: "pgpool_pcp"
-pcp_password: "CHANGE_ME_PCP_PASSWORD"
-
-# Pgpool health check user (same as pgpool_username/pgpool_password above)
-health_check_user: "pgpool"
-health_check_password: "{{ pgpool_password }}"
-
-# Pgpool admin user - for direct psql connections via the VIP
-# Used by playbooks/04_Configure_Pgpool.yml (admin user created on PostgreSQL)
-pgpool_admin_user: "pgpool_admin"
-pgpool_admin_password: "CHANGE_ME_PGPOOL_ADMIN_PASSWORD"
-
 # --- pgBackRest ---
 pgbackrest_stanza: "maruf"
 pgbackrest_repo_path: "/postgres/pgbackup"
@@ -163,7 +145,7 @@ pg_pmm_user_password: "CHANGE_ME_PG_PMM_PASSWORD"
 
 # --- Cluster Health Monitoring (playbooks/06_Configure_Cluster_Health.yml) ---
 # Command executed when the cluster is CRITICAL (etcd quorum lost / no Patroni
-# leader / pgpool watchdog quorum lost / replication lag / WAL or disk). Example:
+# leader / access-layer units or ports down / replication lag / WAL or disk). Example:
 #   health_alert_command: "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"text\":\"$1\"}' https://hooks.example.com/webhook"
 # The message text is passed as the first argument ($1). Empty disables alerting.
 health_alert_command: ""
@@ -177,33 +159,12 @@ health_disk_critical_pct: 90  # data filesystem usage before CRITICAL (%)
 pmm_textfile_dir: ""
 
 # --- Network / VIP ---
-vip_address: "192.168.122.200"
+# The client-facing VIP is haproxy_vip_address (access-layer section below),
+# floated by keepalived and independent of database leadership.
 # Optional: force a specific NIC for the VIP. Omit to auto-detect the default
 # interface (eth0 on CentOS Stream 9, enp3s0/enp1s0 on Debian 12).
 # vip_interface_override: "eth0"
 vip_cidr: "24"
-pgpool_port: 9999
-pcp_port: 9898
-wd_port: 9000
-
-# Watchdog priority base - used to compute per-node watchdog priorities
-# (higher = more likely to become watchdog leader). Set to 1 on a 3-node cluster.
-wd_priority_base: 1
-
-# Watchdog heartbeat lifecheck port. MUST differ from wd_port (9000).
-# 9694 is the pgpool-II default and is used by the playbooks when unset.
-heartbeat_port: 9694
-
-# Shared watchdog auth key - MUST be identical on all pgpool nodes. Empty
-# (default) AUTO-GENERATES a strong key on first deploy and reuses it on
-# re-runs (playbooks/04_Configure_Pgpool.yml). Set a value only to pin it yourself.
-watchdog_authkey: ""
-
-# --- pgpool-II (Debian/Ubuntu, PGDG) ---
-# Optional exact-version pin for reproducible deploys, e.g.
-# "4.7.3-2.pgdg12+1". Empty = newest 4.7.x from PGDG (recommended unless
-# you mirror the repo; PGDG drops older point releases).
-pgpool2_pgdg_pin: ""
 
 # --- PostgreSQL Version ---
 pg_version: "16"
@@ -214,9 +175,6 @@ data_dir_redhat: "/var/lib/pgsql/{{ pg_version }}/data/{{ patroni_scope }}"
 pg_bin_dir_redhat: "/usr/pgsql-{{ pg_version }}/bin"
 pg_service_redhat: "postgresql-{{ pg_version }}"
 patroni_bin_redhat: "/usr/bin/patroni"
-pgpool_conf_dir_redhat: "/etc/pgpool-II"
-pgpool_service_redhat: "pgpool"
-pgpool_log_dir_redhat: "/var/log/pgpool"
 postgres_home_redhat: "/var/lib/pgsql"
 
 # Debian/Ubuntu defaults:
@@ -224,9 +182,6 @@ data_dir_debian: "/postgres/data/{{ pg_version }}/{{ patroni_scope }}"
 pg_bin_dir_debian: "/usr/lib/postgresql/{{ pg_version }}/bin"
 pg_service_debian: "postgresql"
 patroni_bin_debian: "/bin/patroni"
-pgpool_conf_dir_debian: "/etc/pgpool2"
-pgpool_service_debian: "pgpool2"
-pgpool_log_dir_debian: "/var/log/pgpool2"
 postgres_home_debian: "/var/lib/postgresql"
 
 # --- etcd ---
@@ -291,8 +246,8 @@ pmm_server_image: "perconalab/pmm-server:{{ pmm_server_version }}"
 pmm_server_port: 443
 
 # --- HAProxy + PgBouncer access layer (roadmap R1 build, playbook 10) ---
-# The new access layer runs BESIDE pgpool: pgpool keeps vip_address (.200),
-# this stack serves haproxy_vip_address (.201) until the app-by-app cutover.
+# HAProxy is the client-facing entry point: :5000 writes, :5001 reads across
+# all nodes, :5002 session-pool traffic. keepalived floats this VIP.
 haproxy_vip_address: "192.168.122.201"
 keepalived_virtual_router_id: 51
 # VRRP auth pass - empty (default) AUTO-GENERATES on first deploy and is
@@ -327,10 +282,9 @@ haproxy_memory_max: "768M"
 # from Ansible hardware facts and applied by playbooks/08_Apply_Sizing.yml.
 #
 # AUTO-TUNING ALGORITHM: PostgreSQL (max_connections, work_mem, ...), the
-# Patroni DCS parameters, pgpool-II (num_init_children, max_pool, ...) and
-# the OS kernel (hugepages, dirty writeback) are all derived from CPU/RAM
-# facts at setup. The key workload input for the pgpool access layer:
-#   pgpool_max_clients: 64   # peak concurrent clients through the VIP;
-#                            # PostgreSQL max_connections reconciles with
-#                            # num_init_children x max_pool + reserve.
+# Patroni DCS parameters, the HAProxy + PgBouncer access layer (instance
+# count, pool sizes) and the OS kernel (hugepages, dirty writeback) are all
+# derived from CPU/RAM facts at setup. PgBouncer multiplexes clients, so the
+# server-connection budget is CPU-derived (pg_pool_per_core x cores) instead
+# of scaling with client count.
 # See group_vars/all/sizing.yml for the full algorithm and guard rails.

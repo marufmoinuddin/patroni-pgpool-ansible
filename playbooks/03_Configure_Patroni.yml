@@ -114,13 +114,10 @@
 
     - name: Calculate max_connections (step 3b - needs _max100_cpu50 from step 3a)
       set_fact:
-        # Auto-tuning algorithm (group_vars/all/sizing.yml): PostgreSQL must be
-        # able to serve pgpool's documented worst-case server-connection demand
-        # (num_init_children x max_pool) plus a 50-connection reserve, so
-        # max_connections = max(100, cpu x 50, num_init_children x max_pool + 50).
-        # The old hard cap of 200 silently violated that on the default lab
-        # sizing (64 x 4 = 256); the pg_sizing guard rails now bound it instead.
-        pg_max_connections: "{{ [(_max100_cpu50 | int), (sz_pgpool_num_init_children | int) * (sz_pgpool_max_pool | int) + 50, 100] | max }}"
+        # Fallback only: 08_Apply_Sizing pushes sz_pg_* through the DCS, which
+        # is the real auto-tuning path (group_vars/all/sizing.yml). This value
+        # keeps a standalone 03 run sane: max(100, cpu x 50).
+        pg_max_connections: "{{ [(_max100_cpu50 | int), 100] | max }}"
 
     - name: Calculate derived parameters (step 4a - needs pg_max_connections, pg_shared_buffers_mb)
       set_fact:
@@ -414,10 +411,10 @@
     # ============================================================
     # TELCO-GRADE PHASE 5: hardened pg_hba. Replaces the guide's
     # `trust` entry for replication on 127.0.0.1 and the 0.0.0.0/0
-    # catch-alls with subnet-scoped scram-sha-256 rules. pgpool
-    # backend/sr_check connections originate from the DB-node subnet,
-    # and pgBackRest connects over the local unix socket, so the
-    # defaults below keep the lab fully functional.
+    # catch-alls with subnet-scoped scram-sha-256 rules. Patroni
+    # replication connections originate from the DB-node subnet, and
+    # pgBackRest connects over the local unix socket, so the defaults
+    # below keep the lab fully functional.
     # ============================================================
     - name: Build hardened pg_hba bootstrap rules
       set_fact:
@@ -634,11 +631,6 @@
                     options:
                         - createrole
                         - createdb
-                pgpool:
-                    password: "{{ pgpool_password }}"
-                    options:
-                        - createrole
-                        - createdb
 
           postgresql:
               cluster_name: "{{ cluster_name }}"
@@ -660,16 +652,6 @@
                   - basebackup
               basebackup:
                   checkpoint: 'fast'
-              # Active switchover signal: on promotion, immediately tell
-              # pgpool (pcp_promote_node on every pgpool node) instead of
-              # waiting for sr_check polling to notice the role change
-              # (~4 min gap observed 2026-08-11). See files/pgpool_role_signal.sh.
-              # NOTE: Patroni (this build) reads callbacks from the
-              # postgresql: subsection (Postgresql.callback -> ConfigHandler
-              # over config['postgresql']), NOT from the top level.
-              callbacks:
-                  on_role_change: /usr/local/sbin/pgpool_role_signal.sh
-
           tags:
               nofailover: false
               noloadbalance: false
@@ -722,20 +704,6 @@
 
           echo "ERROR: etcd not reachable after ${TIMEOUT}s (endpoints: $ENDPOINTS)" >&2
           exit 1
-
-    # ============================================================
-    # SWITCHOVER SIGNAL: Patroni on_role_change callback.
-    # On promotion, immediately tell every pgpool node via
-    # pcp_promote_node - closing the ~4 min clean-switchover
-    # detection gap (see files/pgpool_role_signal.sh).
-    # ============================================================
-    - name: Deploy pgpool role-signal callback script
-      ansible.builtin.copy:
-        src: ../files/pgpool_role_signal.sh
-        dest: /usr/local/sbin/pgpool_role_signal.sh
-        owner: postgres
-        group: postgres
-        mode: '0755'
 
     # Systemd Setup
     - name: Create Patroni systemd service

@@ -58,7 +58,12 @@ Patroni's `on_role_change` callback (`files/pgpool_role_signal.sh`) eliminates t
 4. **Notification:** Runs `pcp_promote_node` on ALL pgpool nodes (including the VIP-holding watchdog leader, since `pcp_listen_addresses='*'`)
 5. **Pre-flight:** If pgpool marks this node down but backend is up, runs `pcp_attach_node` first (idempotent)
 
-Also reduced `sr_check_period` from 10s → 3s in `playbooks/04_Configure_Pgpool.yml` as a safety net (bounds the residual window; overhead: 1 trivial query/backend/3s — negligible).
+> **Historical (pre-R3):** this section describes the pgpool-II era. The
+> `sr_check_period` tuning and the callback it references were removed with
+> pgpool (roadmap R3). The equivalent today is HAProxy's
+> `inter 1s fall 2` + `on-marked-down shutdown-sessions` on the write port,
+> measured in R1 at a 0.409 s worst-case client-visible write gap (50/50
+> hard-crash failovers, zero lost commits).
 
 ## What About "All Hosts Down"?
 

@@ -42,9 +42,9 @@ CREATE TABLE canary (id bigint PRIMARY KEY, ts timestamptz DEFAULT now());
 | Script | Purpose |
 |--------|---------|
 | `scripts/failover_test_harness.sh` | Controlled failover driver (stop/kill/restart/VM actions, dry-run by default) |
-| `scripts/txn_workload.sh` | Client-confirmed write workload for failover validation |
-| `scripts/step3_setup.sh` | Transaction-tracking setup + pre-failure baseline |
-| `scripts/step4_observer.sh` | Split-brain + routing observer for failover iterations |
+| `scripts/txn_workload.sh` | Client-confirmed write workload for failover validation (writes via the HAProxy VIP, credentials from `PGPASSWORD`/`PGPASSFILE`) |
+| `scripts/splitbrain_probe.sh` | Per-node writability observer for failover iterations (replaces the retired pgpool-era `step4_observer.sh`) |
+| `scripts/read_distribution.sh` | Routing observer: proves the `:5001` reads listener reaches all 3 backends |
 | `scripts/app_simulator.py` | Realistic customer-facing purchase application |
 | `scripts/bulk_failover_test.py` | Repeated failover iterations with result capture |
 

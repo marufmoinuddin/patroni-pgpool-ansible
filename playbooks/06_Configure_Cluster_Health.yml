@@ -8,12 +8,12 @@
 #     leader - a leader restart would cause failover; a stale primary would
 #     risk split-brain). Remote crashed members are logged + alerted, and the
 #     manual `patronictl reinit` recovery path is documented in the README.
-#  2. VISIBILITY: a health monitor checks etcd quorum, Patroni leader,
-#     pgpool watchdog quorum and VIP presence every 60s. It writes a log,
+#  2. VISIBILITY: a health monitor checks etcd quorum, Patroni leader, the
+#     HAProxy + PgBouncer access layer and VIP presence every 60s. It writes a log,
 #     optional Prometheus textfile metrics (scraped by PMM's node_exporter),
 #     and fires an optional alert command when the cluster is CRITICAL.
 # =============================================================================
-- name: Deploy cluster self-heal and health monitoring (Patroni, etcd, pgpool watchdog, VIP)
+- name: Deploy cluster self-heal and health monitoring (Patroni, etcd, access layer, VIP)
   hosts: pg_nodes
   become: true
   gather_facts: true
@@ -26,8 +26,15 @@
     etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', ('https' if (etcd_tls | default(false) | bool) else 'http') ~ '://\\1:2379') | join(',') }}"
     # etcdctl client-cert flags for the health monitor when etcd_tls is on
     etcdctl_tls_args: "{{ '--cacert=' ~ (etcd_ca_cert | default('/etc/etcd/tls/ca.crt')) ~ ' --cert=' ~ (etcd_client_cert | default('/etc/etcd/tls/client.crt')) ~ ' --key=' ~ (etcd_client_key | default('/etc/etcd/tls/client.key')) if (etcd_tls | default(false) | bool) else '' }}"
-    pgpool_conf_dir: "{{ '/etc/pgpool2' if ansible_os_family == 'Debian' else '/etc/pgpool-II' }}"
-    pgpool_log_dir: "{{ '/var/log/pgpool2' if ansible_os_family == 'Debian' else '/var/log/pgpool' }}"
+    # Access layer (HAProxy + PgBouncer): the health monitor verifies the
+    # local services and the published port contract on every node.
+    access_layer_ports: [5000, 5001, 5002, 6432, 6433]
+    access_layer_services:
+      - haproxy
+      - keepalived
+      - pgbouncer@txn-1
+      - pgbouncer@sess-1
+    access_layer_vip: "{{ haproxy_vip_address | default('') }}"
     data_dir: "{{ '/postgres/data/' ~ pg_version ~ '/' ~ patroni_scope if ansible_os_family == 'Debian' else '/var/lib/pgsql/' ~ pg_version ~ '/data/' ~ patroni_scope }}"
 
   tasks:
@@ -38,24 +45,15 @@
         mode: '0755'
 
     # ================================================================
-    # AUDIT E.53: the self-heal / health-monitor / pgpool callback logs
-    # append forever with no rotation. Rotate them weekly, keep 8 weeks.
+    # AUDIT E.53: the self-heal / health-monitor logs append forever with no
+    # rotation. Rotate them weekly, keep 8 weeks.
     # ================================================================
-    - name: Deploy log rotation for Patroni and pgpool callback logs
+    - name: Deploy log rotation for Patroni and access-layer logs
       ansible.builtin.copy:
-        dest: /etc/logrotate.d/patroni-pgpool
+        dest: /etc/logrotate.d/patroni-access
         mode: '0644'
         content: |
           /var/log/patroni/*.log {
-              weekly
-              rotate 8
-              missingok
-              notifempty
-              compress
-              delaycompress
-              copytruncate
-          }
-          {{ pgpool_log_dir | default('/var/log/pgpool') }}/*.log {
               weekly
               rotate 8
               missingok
@@ -172,8 +170,8 @@
         content: |
           #!/bin/bash
           # =============================================================================
-          # Cluster health monitor: etcd quorum, Patroni leader, pgpool watchdog
-          # quorum, backend status and VIP presence.
+          # Cluster health monitor: etcd quorum, Patroni leader, the HAProxy +
+          # PgBouncer access layer and VIP presence.
           #   - Writes /var/log/patroni/cluster_health.log
           #   - Writes Prometheus textfile metrics for PMM (if a textfile dir exists)
           #   - Fires the optional alert command when the cluster is CRITICAL
@@ -191,11 +189,10 @@
           PATRONI_CURL_ARGS="{{ ('-u ' ~ patroni_admin_username ~ ':' ~ patroni_admin_password ~ ' ') if (patroni_restapi_auth | default(false) | bool) else '' }}{{ ('--cacert ' ~ (patroni_restapi_cafile | default('/etc/patroni/tls/ca.crt'))) if (patroni_restapi_tls | default(false) | bool) else '' }}"
           ETCD_ENDPOINTS="{{ etcd_client_endpoints }}"
           ETCDCTL_TLS_ARGS="{{ etcdctl_tls_args }}"
-          VIP="{{ vip_address }}"
+          VIP="{{ access_layer_vip }}"
           VIP_IF="{{ vip_interface_override | default(ansible_default_ipv4.interface) }}"
-          PCP_PORT={{ pcp_port }}
-          PCP_USER={{ pcp_user }}
-          PCPPASS={{ pgpool_conf_dir }}/.pcppass
+          ACCESS_SERVICES="{{ access_layer_services | join(' ') }}"
+          ACCESS_PORTS="{{ access_layer_ports | join(' ') }}"
           LOG="/var/log/patroni/cluster_health.log"
           ALERT_CMD="{{ health_alert_command | default('') }}"
           TEXTFILE_DIRS="{{ pmm_textfile_dir | default('') }} /var/lib/pmm-node-exporter/textfile_collector /var/lib/node_exporter/textfile_collector /usr/local/percona/pmm2/collectors/textfile-collector"
@@ -250,8 +247,8 @@
           # --- leader writability (DCS leader must actually accept writes) ---
           # A DCS "Leader" whose postgres is still in recovery is strictly worse
           # than no leader: Patroni keeps reporting "no action / leader with the
-          # lock" (upstream issue #3603) and pgpool has nothing better to route
-          # to. Probe the leader's Patroni REST API and flag role != primary.
+          # lock" (upstream issue #3603) and HAProxy has no writable backend to
+          # route to. Probe the leader's Patroni REST API and flag role != primary.
           # Detection + alert only -- no automatic restart.
           LEADER_WRITABLE=1; LEADER_HOST=""
           if [ "$LEADER_PRESENT" -eq 1 ]; then
@@ -319,30 +316,24 @@
           ETCD_QUORUM_LOSS_TOTAL=$ETCD_QUORUM_LOSS_TOTAL
           EOF
 
-          # --- pgpool watchdog + backends ----------------------------------------
-          WD_QUORUM=0
-          export PCPPASSFILE="$PCPPASS"
-          WD_INFO=$(pcp_watchdog_info -v -h localhost -p "$PCP_PORT" -U "$PCP_USER" -w 2>/dev/null)
-          # pgpool 4.x reports "Quorum state: QUORUM EXIST" (not "quorum yes")
-          if echo "$WD_INFO" | grep -qi "quorum.*exist"; then
-            WD_QUORUM=1
-          fi
-          [ "$WD_QUORUM" -ne 1 ] && { CRITICAL=1; log "CRITICAL pgpool watchdog quorum lost"; }
+          # --- access layer: local services + published port contract ------------
+          # Each node runs HAProxy and the PgBouncer fleets; a dead instance is
+          # only visible in client errors otherwise. No credentials needed: we
+          # assert the units are active and the contract ports are listening.
+          ACCESS_SVC_DOWN=""; ACCESS_PORTS_UP=0
+          for svc in $ACCESS_SERVICES; do
+            systemctl is-active --quiet "$svc" || ACCESS_SVC_DOWN="$ACCESS_SVC_DOWN $svc"
+          done
+          for port in $ACCESS_PORTS; do
+            ss -lntH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}$" && ACCESS_PORTS_UP=$((ACCESS_PORTS_UP + 1))
+          done
+          ACCESS_PORTS_TOTAL=$(echo $ACCESS_PORTS | wc -w)
+          [ -n "$ACCESS_SVC_DOWN" ] && { CRITICAL=1; log "CRITICAL access-layer units down:$ACCESS_SVC_DOWN"; }
+          [ "$ACCESS_PORTS_UP" -lt "$ACCESS_PORTS_TOTAL" ] && { CRITICAL=1; log "CRITICAL access-layer ports listening $ACCESS_PORTS_UP/$ACCESS_PORTS_TOTAL"; }
 
-          BACKENDS_TOTAL=0; BACKENDS_UP=0
-          BACKENDS_TOTAL=$(pcp_node_count -h localhost -p "$PCP_PORT" -U "$PCP_USER" -w 2>/dev/null || echo 0)
-          if [ "$BACKENDS_TOTAL" -gt 0 ]; then
-            for idx in $(seq 0 $((BACKENDS_TOTAL - 1))); do
-              LINE=$(pcp_node_info -h localhost -p "$PCP_PORT" -U "$PCP_USER" -w "$idx" 2>/dev/null)
-              STATUS=$(echo "$LINE" | awk '{print $5}')
-              [ "$STATUS" = "up" ] && BACKENDS_UP=$((BACKENDS_UP + 1))
-            done
-          fi
-
-          # --- VIP (informational - only the watchdog leader holds it) ---
-          # Detect the interface that actually holds the delegate IP (VIP)
-          # pcp_watchdog_info -v does not reliably expose the monitoring interface,
-          # so we find the interface with the VIP address directly.
+          # --- VIP (informational - only the keepalived MASTER holds it) ---
+          # Find the interface holding the VIP directly; keepalived moves it
+          # independently of database leadership, by design.
           VIP_IFACE="$(ip -4 addr show | awk -v vip="$VIP" '/^[0-9]+:/ {iface=$2; gsub(/:/, "", iface)} index($0, vip) {print iface; exit}' || echo "$VIP_IF")"
           VIP_PRESENT=0
           if [ -n "$VIP_IFACE" ] && ip -4 addr show dev "$VIP_IFACE" 2>/dev/null | grep -Fq "$VIP"; then
@@ -380,7 +371,7 @@
             CRITICAL=1; log "CRITICAL data filesystem at ${DISK_PCT}% (threshold ${DISK_CRITICAL_PCT}%)"
           fi
 
-          log "status: leader=$LEADER_MEMBER leader_writable=$LEADER_WRITABLE etcd=$ETCD_UP/$ETCD_TOTAL wd_quorum=$WD_QUORUM backends=$BACKENDS_UP/$BACKENDS_TOTAL vip=$VIP_PRESENT members=$MEMBERS_TOTAL nonrunning=$MEMBERS_NONRUN lag_sec=$REPLICATION_LAG_SEC wal_mb=$WAL_MB disk_pct=$DISK_PCT"
+          log "status: leader=$LEADER_MEMBER leader_writable=$LEADER_WRITABLE etcd=$ETCD_UP/$ETCD_TOTAL access_ports=$ACCESS_PORTS_UP/$ACCESS_PORTS_TOTAL access_svc_down=${ACCESS_SVC_DOWN:-none} vip=$VIP_PRESENT members=$MEMBERS_TOTAL nonrunning=$MEMBERS_NONRUN lag_sec=$REPLICATION_LAG_SEC wal_mb=$WAL_MB disk_pct=$DISK_PCT"
           if [ "$CRITICAL" -eq 1 ]; then
             log "RESULT CRITICAL"
           else
@@ -395,9 +386,9 @@
           patroni_members_nonrunning $MEMBERS_NONRUN
           etcd_healthy $ETCD_HEALTHY
           etcd_quorum $ETCD_QUORUM
-          pgpool_wd_quorum $WD_QUORUM
-          pgpool_backends_total $BACKENDS_TOTAL
-          pgpool_backends_up $BACKENDS_UP
+          access_layer_ports_listening $ACCESS_PORTS_UP
+          access_layer_ports_expected $ACCESS_PORTS_TOTAL
+          access_layer_services_down $(echo ${ACCESS_SVC_DOWN:-} | wc -w)
           vip_present $VIP_PRESENT
           patroni_leader_changes_total $LEADER_CHANGES_TOTAL
           patroni_leader_read_only_events_total $READ_ONLY_EVENTS_TOTAL
@@ -416,7 +407,7 @@
 
           # --- alert hook -----------------------------------------------------------
           if [ "$CRITICAL" -eq 1 ] && [ -n "$ALERT_CMD" ]; then
-            $ALERT_CMD "CLUSTER CRITICAL: etcd_quorum=$ETCD_QUORUM leader=$LEADER_MEMBER leader_writable=$LEADER_WRITABLE wd_quorum=$WD_QUORUM backends=$BACKENDS_UP/$BACKENDS_TOTAL lag_sec=$REPLICATION_LAG_SEC wal_mb=$WAL_MB disk_pct=$DISK_PCT"
+            $ALERT_CMD "CLUSTER CRITICAL: etcd_quorum=$ETCD_QUORUM leader=$LEADER_MEMBER leader_writable=$LEADER_WRITABLE access_ports=$ACCESS_PORTS_UP/$ACCESS_PORTS_TOTAL access_svc_down=${ACCESS_SVC_DOWN:-none} lag_sec=$REPLICATION_LAG_SEC wal_mb=$WAL_MB disk_pct=$DISK_PCT"
           fi
 
           exit "$CRITICAL"
@@ -426,7 +417,7 @@
         dest: /etc/systemd/system/cluster-health.service
         content: |
           [Unit]
-          Description=Cluster health monitor (etcd, Patroni, pgpool watchdog, VIP)
+          Description=Cluster health monitor (etcd, Patroni, access layer, VIP)
           After=network-online.target
           Wants=network-online.target
 

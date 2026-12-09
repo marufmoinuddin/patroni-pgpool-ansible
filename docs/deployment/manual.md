@@ -1,5 +1,20 @@
 # Deployment Method B — Manual (No Ansible)
 
+> ## ⚠️ Partially superseded — the pgpool steps no longer apply
+>
+> Roadmap **R3** removed pgpool-II from the repository. Steps below that
+> install or configure pgpool (`pgpool.conf`, `pool_hba.conf`, `pool_passwd`,
+> `pcp.conf`, the watchdog, `failover.sh`/`reattach_nodes.sh`) describe the
+> **earlier** architecture and will not match playbook 10.
+>
+> For the current access layer, follow
+> [`playbooks/10_Deploy_HAProxy_PgBouncer.yml`](../../playbooks/10_Deploy_HAProxy_PgBouncer.yml)
+> (or the Runbook in
+> [r1-access-layer-validation.md](../operations/r1-access-layer-validation.md)):
+> HAProxy `:5000`/`:5001`/`:5002` + a peered PgBouncer fleet
+> `:6432`/`:6433` + keepalived VIP. Everything else here (etcd, Patroni,
+> pgBackRest, TLS, OS tuning) is still accurate.
+
 > **Scope:** The hand-by-hand path, for learning exactly what the playbooks automate. Run these on **all nodes** unless stated otherwise.
 
 **Pick your distro family** — commands differ only in package management and a few paths. The logic (etcd → Patroni → pgpool → pgBackRest → PMM) is identical.

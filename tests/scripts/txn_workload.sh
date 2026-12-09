@@ -3,7 +3,7 @@
 # txn_workload.sh — client-confirmed write workload for failover validation
 # ============================================================================
 # Writes monotonically increasing, client-assigned transaction IDs through
-# the VIP/pgpool as separate transactions. Every COMMIT-confirmed ID is
+# the HAProxy VIP (write port) as separate transactions. Every COMMIT-confirmed ID is
 # appended to the client log. After a failover, the client-confirmed set
 # vs. what exists on the new primary reveals ANY lost committed transaction.
 #
@@ -12,8 +12,8 @@
 #   duration_sec : run for N seconds, then exit 0
 #   artifact_dir : where confirmed-ids log and summary are written
 #
-# Env: PGPASSFILE or PGPASSWORD must provide pgpool_admin credentials.
-#      Connect string is hardcoded to the cluster VIP.
+# Env: PGPASSFILE or PGPASSWORD must provide the write credentials
+#      (PGADMIN_USER, default app). VIP/PORT default to the access layer.
 #
 # SEEDING (fixed in Iteration 3+): the starting ID is ALWAYS derived from a
 # fresh atomic query SELECT COALESCE(max(id),0) FROM txn_track executed
@@ -28,10 +28,11 @@ set -euo pipefail
 CLIENT="${1:?client name required}"
 DURATION="${2:?duration seconds required}"
 ARTIFACT_DIR="${3:?artifact dir required}"
-VIP="${VIP:-192.168.122.200}"
-PORT="${PORT:-9999}"
+# Access layer (playbook 10): writes go through HAProxy :5000.
+VIP="${VIP:-192.168.122.201}"
+PORT="${PORT:-5000}"
 DB="${DB:-postgres}"
-USER="${PGADMIN_USER:-pgpool_admin}"
+USER="${PGADMIN_USER:-app}"
 # psql path differs by distro: RHEL ships /usr/pgsql-16/bin/psql, Debian/Ubuntu
 # ships /usr/bin/psql (pg_wrapper). Allow explicit override via PSQL env.
 if [ -n "${PSQL:-}" ]; then
@@ -44,17 +45,12 @@ else
     PSQL="psql"
 fi
 
-# Credential fallback: if PGPASSWORD/PGPASSFILE are not set, source the
-# working pgpool_admin password from a DB node's pool_passwd (never printed).
-# Path differs by distro: /etc/pgpool-II (RHEL) vs /etc/pgpool2 (Debian).
+# Credential fallback: pgpool's pool_passwd is gone with pgpool (roadmap R3),
+# so PGPASSWORD/PGPASSFILE must be supplied by the caller. Fail loudly rather
+# than guessing.
 if [ -z "${PGPASSWORD:-}" ] && [ -z "${PGPASSFILE:-}" ]; then
-    # Try to fetch from db2 (watchdog leader, known to have pool_passwd)
-    for PF in /etc/pgpool-II/pool_passwd /etc/pgpool2/pool_passwd; do
-        if ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.122.151 "[ -f $PF ]" 2>/dev/null; then
-            export PGPASSWORD=$(ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.122.151 "grep '^pgpool_admin:' $PF | cut -d: -f2" 2>/dev/null)
-            break
-        fi
-    done
+    echo "ERROR: set PGPASSWORD or PGPASSFILE (user '$USER' via $VIP:$PORT)" >&2
+    exit 2
 fi
 # Hard connection timeout: if the primary/VIP is down or the node is destroyed,
 # fail FAST (5s) instead of hanging for minutes on an in-flight connect.
@@ -85,7 +81,7 @@ for attempt in 1 2 3 4 5; do
     sleep 2
 done
 if [ -z "$LAST_ID" ]; then
-    echo "$(date -u +%FT%TZ) FATAL could not query table max(id) — is the VIP/pgpool up?" | tee -a "$LOG_FILE"
+    echo "$(date -u +%FT%TZ) FATAL could not query table max(id) — is the HAProxy VIP up?" | tee -a "$LOG_FILE"
     exit 2
 fi
 

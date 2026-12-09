@@ -112,10 +112,10 @@ non-empty; a related oversized-packet-header hang is reachable pre-auth since
    attacker can repeat that. MemoryMax guarantees the *database host* survives;
    the availability defence is layer 2 plus the fleet (other nodes' poolers
    keep serving) plus HAProxy pulling the dead instance.
-4. **Non-root execution** with a minimal capability set — the pattern already
-   applied to pgpool in this repo (`User=postgres`, `RuntimeDirectory=pgpool`,
-   no `CAP_DAC_OVERRIDE` — see the systemd override in
-   `playbooks/04_Configure_Pgpool.yml`).
+4. **Non-root execution** with a minimal capability set — the pattern this
+   repo already used for pgpool (`User=postgres`, no `CAP_DAC_OVERRIDE`), now
+   applied to the PgBouncer and HAProxy units in
+   `playbooks/10_Deploy_HAProxy_PgBouncer.yml`.
 5. **Network placement:** only LB/app subnets and monitoring reach the pooler
    port; everything else dropped by the firewall allow-list (R1).
 
@@ -344,10 +344,28 @@ only if it beats the default track on the same gates.**
 Mirror traffic, compare latency/errors, move one non-critical app, then the
 rest. Rollback = repoint.
 
-### R3 — Decommission pgpool (1 day)
+### R3 — Decommission pgpool (1 day) — **DONE**
 
-Delete the watchdog/scripts/reattach surface, drop the pgpool superusers.
-The diff is the evidence.
+Deleted the watchdog/scripts/reattach surface and dropped the pgpool
+superuser. What the diff removed:
+
+- `playbooks/04_Configure_Pgpool.yml` (pgpool.conf, pool_hba, pool_passwd,
+  pcp.conf, watchdog, reattach timer) and the pgpool package install.
+- `files/pgpool_role_signal.sh`, its `on_role_change` callback in patroni.yml,
+  and `Optional_Configure_Switchover_Signal.yml` — the ~4 min switchover gap
+  it existed to close no longer applies: HAProxy's `inter 1s fall 2` health
+  checks handle role changes.
+- The `pgpool` postgres superuser from the Patroni `users:` block.
+- Watchdog/PCP checks in the health monitor → access-layer unit + port
+  contract checks, with `access_layer_*` Prometheus metrics.
+- `sz_pgpool_*`, `pgpool_max_clients`, `pcp_*`, `wd_*`, `vip_address` and the
+  per-OS pgpool paths from the sizing algorithm and `variables.yaml.example`.
+- `step3_setup.sh` / `step4_observer.sh` (hardcoded the pgpool VIP/ports).
+
+`site.yml` deploys playbook 10 in its place. The sizing consequence is the
+point: without pgpool's `num_init_children x max_pool` worst case,
+`max_connections` drops to the plan's 100/100/242 for 4/16/64 cores and
+`work_mem` rises (34/68/159 MB), re-verified in `tests/sizing_selftest.yml`.
 
 ### R4 — Keep-up cadence (ongoing)
 
@@ -416,7 +434,7 @@ if R0 says it should.
 | PgDog: AGPL-3.0; beta per autobase README; prebuilts glibc 2.39+; `exclude_primary`; manual transactions → primary; $5.5M seed (Basis Set/YC/Pioneer Fund, June 2026); **PitchBook lists 1 employee** | GitHub API; autobase README; docs.pgdog.dev; pgdog.dev funding post; PitchBook | ✓ verified |
 | Datadog PG Proxy: **4 trillion queries/month** (blog wording); **Apache-2.0** (LICENSE file, verified); internal load-shedding/autoscaling **not in the OSS release**; libpq 17 direct TLS with ALPN **not handled today** (Datadog developers, via InfoQ) | datadoghq.com blog (primary); DataDog/pg-proxy LICENSE (primary); InfoQ | ✓ verified with caveats — watch list |
 | HAProxy detection = `inter × fall` before `shutdown-sessions` acts | HAProxy Configuration Manual, health-check semantics | ✓ principle verified; exact window measured in R1 |
-| Non-root pgpool already applied in this repo | `playbooks/04_Configure_Pgpool.yml` systemd override (`User=postgres`, `RuntimeDirectory=pgpool`, no `CAP_DAC_OVERRIDE`) | ✓ in-repo, checkable |
+| Non-root pooler units applied in this repo | `playbooks/10_Deploy_HAProxy_PgBouncer.yml` (`User=postgres`, `MemoryMax`, `NoNewPrivileges`); the pgpool equivalent was removed with playbook 04 in R3 | ✓ in-repo, checkable |
 | Whether `/read-only` honours `lag=` | — | **unverified — R1 test item** |
 | vip-manager behaviour when etcd is unreachable | — | **unverified — chaos-scenario-5 test item** |
 | PgDog replica-ban timing | — | **unverified — R1b test item against the pinned version** |

@@ -1,13 +1,11 @@
 ---
 # =============================================================================
 # Deploy the HAProxy + PgBouncer access layer (Architecture Roadmap rev. 5,
-# default track - the R1 side-by-side build).
+# default track). This IS the access layer - roadmap R3 removed pgpool-II
+# from the stack, so nothing else serves client traffic.
 #
-# Runs BESIDE the existing pgpool-II stack: pgpool keeps serving its VIP
-# (vip_address, .200 by default); this playbook brings up the new access
-# layer on its own ports and its own VIP (haproxy_vip_address, .201 by
-# default) so traffic can be mirrored and cut over app-by-app (roadmap R2).
-# Nothing here touches pgpool - rollback is repointing the app.
+# It runs last in site.yml, on top of etcd + Patroni + sizing, and brings up
+# the access layer on its own VIP (haproxy_vip_address, .201 by default).
 #
 # What it deploys on every pg_node:
 #   * a peered PgBouncer so_reuseport fleet (transaction pool :6432,
@@ -435,9 +433,8 @@
         content: |
           # Roadmap §6.3: the VIP follows HAProxy health, NOT database
           # leadership - a DB failover does not move the VIP, and a hung
-          # HAProxy IS detected. Side-by-side note: pgpool still holds
-          # {{ vip_address | default('192.168.122.200') }}; this stack serves
-          # {{ haproxy_vip_address | default('192.168.122.201') }} until cutover.
+          # HAProxy IS detected. The VIP clients use is
+          # {{ haproxy_vip_address | default('192.168.122.201') }}.
           vrrp_script chk_haproxy {
               script "/usr/bin/pgrep -x haproxy"
               interval 2
@@ -508,7 +505,7 @@
           - "PgBouncer fleet: {{ sz_pgb_instances }} x (txn :6432, sess :6433) on {{ inventory_hostname }}"
           - "HAProxy: :5000 writes (/primary)  :5001 reads-all-3 (/read-only)  :5002 session (/primary)"
           - "VIP: {{ haproxy_vip_address | default('192.168.122.201') }} (keepalived, tracks HAProxy)"
-          - "pgpool still serves {{ vip_address | default('192.168.122.200') }} - mirror traffic, then cut over app-by-app (roadmap R2)."
+          - "Point applications at the VIP: writes {{ haproxy_vip_address | default('192.168.122.201') }}:5000, reads :5001, session :5002."
       run_once: true
 
   handlers:
