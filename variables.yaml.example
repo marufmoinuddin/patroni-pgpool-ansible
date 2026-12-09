@@ -53,16 +53,19 @@ patroni_loop_wait: 5
 patroni_retry_timeout: 5
 patroni_maximum_lag_on_failover: 1048576
 
-# Synchronous replication: only the synchronous standby is promotable, so
-# acknowledged commits survive failover. Non-strict (default) falls back to
-# asynchronous when no sync standby exists - alert on 'no sync standby'.
-# Set patroni_synchronous_mode_strict: true to block writes instead
-# (ledger-grade RPO 0, at the cost of write availability).
-# Roadmap §4: set patroni_synchronous_mode: "quorum" to evaluate ANY-N
-# commit - on a 3-node cluster either standby acknowledging suffices, so
-# one standby failing neither blocks writes nor opens an RPO window.
-# Accepted values: true (default) | false | "quorum".
-patroni_synchronous_mode: true
+# Synchronous replication: only a synchronous standby is promotable, so
+# acknowledged commits survive failover. Accepted values:
+#   true    - FIRST-1: one named sync standby; lacks the sync standby ->
+#             silently async (RPO window)
+#   "quorum"- ANY-N commit (MEASURED WINNER on the 3-node lab, roadmap §4):
+#             452 TPS / 8.8 ms vs 388 TPS / 10.3 ms for FIRST-1, zero lost
+#             commits across 10 hard-crash failovers, and a single standby
+#             failing neither blocks writes nor opens an RPO window
+#             (Patroni reconfigures to ANY 1 (remaining)).
+#   false   - asynchronous (loses the durability guarantee)
+# Set patroni_synchronous_mode_strict: true to block writes when no
+# quorum voter is available (ledger-grade RPO 0 at the cost of writes).
+patroni_synchronous_mode: "quorum"
 patroni_synchronous_node_count: 1
 patroni_synchronous_mode_strict: false
 # If etcd becomes unreachable, the primary keeps running as long as it can

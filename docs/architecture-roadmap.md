@@ -189,7 +189,16 @@ loss under any single failure, with strict or quorum commit configured."*
 |---|---|---|
 | `synchronous_mode: true` (today) | FIRST-1 sync standby; falls back to async if none | RPO window on sync-standby loss |
 | `+ synchronous_mode_strict` | blocks writes without a sync standby | write-availability loss; edge cases remain |
-| **`synchronous_mode: quorum`** (evaluate in R1) | `ANY N` of the standbys; verified property: *"any subset of voters that can achieve quorum includes at least one node with the latest successful commit"* | a slow standby is covered by the other; blocks only when no voters remain |
+| **`synchronous_mode: quorum`** (EVALUATED — now the default, see below) | `ANY N` of the standbys; verified property: *"any subset of voters that can achieve quorum includes at least one node with the latest successful commit"* | a slow standby is covered by the other; blocks only when no voters remain |
+
+> **R1 result (2026-12-10, live lab):** quorum commit wins on every axis —
+> 452 TPS / 8.8 ms vs 388 TPS / 10.3 ms for FIRST-1 (+17% throughput,
+> ~15% lower commit latency: the faster standby services each commit);
+> 0 lost acknowledged commits across 10 hard-crash failovers; and with
+> one standby killed, writes continued while Patroni forced
+> `synchronous_standby_names` to `ANY 1 (<remaining standby>)` — a
+> FIRST-1 cluster would have silently dropped to async. The example
+> variables now default to `"quorum"`.
 
 For 3 nodes, either standby acknowledging suffices — **one standby failing
 neither blocks writes nor opens an RPO window**. Strictly better than FIRST-1

@@ -55,6 +55,24 @@ Two harness behaviours were learned and fixed during the campaign
 and need `patronictl reinit`; and a recovered node usually re-wins the
 leader race, so leader rotation was added to exercise different hosts.
 
+## Quorum-commit A/B (roadmap §4) — COMPLETE
+
+Same cluster, same 30 s INSERT benchmark (`pgbench -c 4`, through the
+new access layer on :5000), same chaos harness:
+
+| | FIRST-1 sync (`true`) | **Quorum (`"quorum"`)** |
+|---|---|---|
+| Commit throughput | 388 TPS | **452 TPS (+17%)** |
+| Commit latency (avg) | 10.3 ms | **8.8 ms** |
+| Hard-crash campaign | 0 lost / 50 runs | **0 lost / 10 runs** |
+| Max client-visible gap (campaign) | 0.409 s | **0.328 s** |
+| Split-brain samples | 0 | 0 |
+| One standby killed | falls back to async (RPO window) | **writes continue**; Patroni reconfigures to `ANY 1 (<remaining>)` (verified live) |
+
+**Decision:** `patroni_synchronous_mode` now defaults to `"quorum"` in
+`variables.yaml.example` — faster, equally durable, and strictly more
+available under single-standby failure on this topology.
+
 ## Known limitations (lab, not product)
 
 - 2 vCPU / 2 GB VMs: 08_Apply_Sizing correctly refuses (guard rails working).
