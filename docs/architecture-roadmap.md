@@ -1,15 +1,17 @@
 # Architecture Roadmap — the next generation of this cluster
 
-**Date:** 2026-12-09 (rev. 3) · **Status: hypothesis, gated by evidence — not a decision yet**
+**Date:** 2026-12-09 (rev. 4) · **Status: hypothesis, gated by evidence — not a decision yet**
 **Supersedes:** the access-layer half of [telco-grade-improvement-plan.md](telco-grade-improvement-plan.md) §5 (Phase 3 decision)
-**Rev. 3 incorporates:** two external reviews (rev. 1 and rev. 2) plus re-verification of every
-load-bearing claim against primary sources (§9).
+**Rev. 4 incorporates:** three external reviews plus re-verification of every load-bearing
+claim against primary sources (§10). New in this revision: PgCat moved to the rejected
+list (verified abandonment signal + open CVE), poolers treated as untrusted-network
+components with explicit hardening, the ClickHouse peered-fleet benchmark cited for
+the default track, and precise sourcing for every fact-base row.
 
-> **Framing:** the **default track is HAProxy + PgBouncer** — the boring, proven,
-> fully-sized pattern the audit, the telco plan §5 and the independent pooler
-> review all converge on. **PgDog is a gated candidate** with entry conditions,
-> not vetoes. **Durability is stated as a conditional**, never as an unconditional
-> "RPO 0" (see §3 — Patroni's own docs forbid that claim).
+> **Framing:** the **default track is HAProxy + PgBouncer** — boring, proven, fully
+> sized, and now benchmark-backed at fleet scale. **PgDog is a gated candidate** with
+> priced entry conditions. **PgCat is rejected** (§2). **Durability is a conditional
+> claim**, never an unconditional "RPO 0" (§4).
 
 ---
 
@@ -18,38 +20,62 @@ load-bearing claim against primary sources (§9).
 1. **Strictly 3 nodes** — no extra machines today.
 2. **HA + failover** — Patroni remains the *only* promotion authority.
 3. **Reads served by all 3 nodes** (primary included) — *with the staleness
-   consequence stated honestly: see §4.*
+   consequence stated honestly (§5).*
 
 | Requirement | HAProxy + PgBouncer (default) | PgDog (candidate) | pgpool-II (today) |
 |---|---|---|---|
 | 3-node co-located | ✓ | ✓ | ✓ |
 | Single failover authority | ✓ REST checks follow Patroni | ✓ health checks follow Patroni | ✗ watchdog = second quorum system |
 | Reads from all 3 nodes | ✓ Patroni `GET /read-only` (verified: includes the primary) | ✓ primary in read pool by default | ✓ (its one genuine strength) |
-| Connection multiplexing | ✓ PgBouncer transaction mode | ✓ transaction mode | ✗ one forked child per client session |
+| Connection multiplexing | ✓ transaction mode; **fleet-benchmarked** (§3.3) | ✓ transaction mode | ✗ one forked child per client session |
 | Read/write split | by port — two endpoints | transparent, SQL-aware | transparent, misclassification risk |
-| Platform | any Linux | prebuilts need **glibc 2.39+** (Debian 13 / Ubuntu 24.04+ / RHEL 10); source builds, Docker and Helm exist — a **packaging constraint with a supply-chain cost**, not an absolute veto | any Linux |
-| Licence | MIT / BSD-style | **AGPL-3.0** — the licence itself permits internal use without sharing source; the gate is **corporate policy**, so the legal verdict comes first | permissive |
-| Maturity | ~decade of production use | **beta** (autobase's README: "currently in beta testing, default in Autobase 3.0"; maintainers await a first production-ready release) | very high |
+| Platform | any Linux | prebuilts need **glibc 2.39+**; source/Docker/Helm exist — a packaging constraint with supply-chain cost, not a veto | any Linux |
+| Licence | MIT / BSD-style | **AGPL-3.0** — the licence permits internal use; the gate is corporate policy | permissive |
+| Maturity | ~decade of production use | **pre-1.0, beta** (autobase's README); funded ($5.5M seed, June 2026) with weekly-release velocity — pin and rehearse upgrades | very high |
 
 **Standing correction:** pgpool's connection cap is raisable (`num_init_children`,
 at memory cost). The real gap is the absence of transaction-level multiplexing.
 
 ---
 
-## 2. Target architecture — default track (strictly 3 nodes)
+## 2. Rejected alternatives, and how to read pooler comparisons
+
+**PgCat — rejected.** Three verified reasons:
+
+1. **Open CVE with no fixed version in the record:** CVE-2026-147434 — PgCat
+   through 1.2.0, unbounded memory allocation in `read_message`; authenticated
+   clients send oversized message-length headers (~2 GiB allocations each) and
+   deny service to all clients. Published 2026-12; check for a fix before this
+   is ever revisited.
+2. **Abandonment signal:** an open GitHub issue titled *"This repo is abandoned
+   since ~May 2025"* (a user claim, not a maintainer statement — but the release
+   request trail on the same list goes back to June 2025).
+3. **Superseded by design:** PgDog is PgCat's successor by the same author; the
+   2026 pooler roundups don't shortlist PgCat. There is no reason to adopt the
+   predecessor of the tool we already track as a candidate.
+
+**How to read the comparisons:** the upsystems.net pooler review is consultancy
+content — a sales page, not neutral research (its own default, PgBouncer +
+Patroni + HAProxy, happens to match ours). PgDog's comparison page is
+vendor-written — a feature list, not evidence. Neither changes the decision;
+both are cited only where their claims were independently verified.
+
+---
+
+## 3. Target architecture — default track (strictly 3 nodes)
 
 ```
                         apps (one VIP, three ports)
                                   │
                      VIP 192.168.122.200 (keepalived, tracks the
-                     local HAProxy health; two-VIP/ECMP option in §5)
+                     local HAProxy health; two-VIP/ECMP option in §6)
                                   │
         ┌─────────────────────────┼─────────────────────────┐
         │ db1 (primary)           │ db2 (sync standby)      │ db3 (replica)
         │ HAProxy :5000 write     │  (identical stack on every node)
         │         :5001 read-all  │
         │         :5002 session    │
-        │ PgBouncer xN :6432      │  (peered so_reuseport fleet, §2.3)
+        │ PgBouncer xN :6432      │  (peered so_reuseport fleet, §3.3)
         │            :6433 sess   │
         │ PostgreSQL 16 + Patroni ◄┼── streaming + slots ──►
         │ etcd (own NVMe, CPU res)│
@@ -57,7 +83,7 @@ at memory cost). The real gap is the absence of transaction-level multiplexing.
               pgBackRest repo host + S3 repo2 · Prometheus on every layer
 ```
 
-### 2.1 Port contract
+### 3.1 Port contract
 
 | Port | Purpose | Health check |
 |------|---------|--------------|
@@ -66,12 +92,53 @@ at memory cost). The real gap is the absence of transaction-level multiplexing.
 | 5002 | session-mode pool + direct 5432 (replication, session-state apps, backups) | `GET /primary` |
 | 6432 / 6433 | PgBouncer transaction / session pools (local, peered fleet) | local check service |
 
-### 2.2 Failover budget — stated as arithmetic, not magic
+### 3.2 Every pooler is an untrusted-network component — hardening is not optional
 
-`on-marked-down shutdown-sessions` cuts a demoted node's sessions **after HAProxy
-detects the role change**, which takes `inter × fall` — with the telco plan §5
-defaults (`inter 1s fall 2`) about 2 s; with looser checks (e.g. `inter 3s
-fall 3`) up to ~9 s. The client-visible write gap is therefore:
+The PgCat CVE is the concrete reminder: a pooler parses attacker-reachable
+wire protocol, and a memory-exhaustion bug takes the whole access plane down.
+Whichever pooler wins — PgBouncer today, PgDog if it ever clears its gates —
+the systemd unit gets, without exception:
+
+- **a pinned, patched version** (checked against the CVE feeds each upgrade);
+- **`MemoryMax=`** (an explicit memory limit — the pooler must OOM-kill itself,
+  never the database host) plus `MemoryHigh=` as the soft ceiling;
+- **non-root execution** with a minimal capability set (the pattern already
+  applied to pgpool in this repo);
+- **network placement:** only the LB/app subnets and monitoring reach the
+  pooler port; everything else is dropped by the firewall allow-list (R1).
+
+These are R1 acceptance criteria, not hardening afterthoughts.
+
+### 3.3 The PgBouncer fleet — peered, budgeted per instance, benchmark-backed
+
+- PgBouncer is single-threaded; the sizing algorithm computes the instance
+  count (`sz_pgb_instances`, `so_reuseport`). With multiple processes, **a
+  cancel request can land on a process that doesn't own the query** — the fix
+  is PgBouncer **peering** (`[peers]` + unique `peer_id` per instance).
+  Non-negotiable for the fleet.
+- **Fleet scale is measured, not hoped for:** ClickHouse's published benchmark
+  (16-core box): a single PgBouncer process peaks ~87k transactions/s and
+  degrades under load; a **peered `so_reuseport` fleet reaches ~336k
+  transactions/s (~4×), with PostgreSQL and the load generator becoming the
+  limit** — the pooler stops being the bottleneck. "Rust-based is faster" is
+  not an argument against this: the fleet pattern already scales past the
+  database on commodity cores.
+- **Every budget is per instance:** `max_client_conn`, `default_pool_size`,
+  `reserve_pool_size` apply to each process — the sizing asserts multiply by
+  the instance count (the guard rails already do; keep it that way).
+- **Prepared statements:** PgBouncer ≥ 1.21 tracks protocol-level named
+  prepared statements in transaction mode (`max_prepared_statements`). Test
+  every driver/ORM against the pinned version in R1; SQL-level
+  `PREPARE`/`EXECUTE` text is still not rewritten.
+- Session-state apps (SET, advisory locks, LISTEN, temp tables) use the
+  session-mode pool on 5002/6433 — the two-pool pattern from the telco plan §5.
+
+### 3.4 Failover budget — stated as arithmetic, not magic
+
+`on-marked-down shutdown-sessions` cuts a demoted node's sessions **after
+HAProxy detects the role change**, which takes `inter × fall` — with the
+telco plan §5 defaults (`inter 1s fall 2`) about 2 s; with looser checks
+(e.g. `inter 3s fall 3`) up to ~9 s. The client-visible write gap:
 
 ```
 Patroni detection + promotion (ttl 20 / loop_wait 5 → ~15–25 s)
@@ -79,34 +146,15 @@ Patroni detection + promotion (ttl 20 / loop_wait 5 → ~15–25 s)
 + client reconnect + retry
 ```
 
-Tune `inter`/`fall` against REST-API load, and **measure the whole budget in
-R1** — never assume it. The real contract with clients is behaviour, not
-infrastructure: **retry with backoff, idempotent writes, driver connect/read
-timeouts** (libpq `target_session_attrs`, JDBC `targetServerType`) are a hard
-application requirement, documented in the runbook and tested by the canary
-writer.
-
-### 2.3 The PgBouncer fleet — peered, and budgeted per instance
-
-- PgBouncer is single-threaded; the sizing algorithm already computes the
-  instance count (`sz_pgb_instances`, `so_reuseport`). With multiple processes,
-  **a cancel request can land on a process that doesn't own the query** — the
-  fix is PgBouncer **peering** (`[peers]` section + unique `peer_id` per
-  instance), which forwards cancels to the right owner. Non-negotiable for the
-  fleet.
-- **Every budget is per instance:** `max_client_conn`, `default_pool_size` and
-  `reserve_pool_size` apply to each process, so the sizing asserts multiply by
-  the instance count (the existing guard rails already do; keep it that way).
-- **Prepared statements:** PgBouncer ≥ 1.21 tracks protocol-level named
-  prepared statements in transaction mode (`max_prepared_statements`). Test
-  every driver/ORM against the pinned version in R1; SQL-level `PREPARE`/`EXECUTE`
-  text is still not rewritten.
-- Session-state apps (SET, advisory locks, LISTEN, temp tables) use the
-  session-mode pool on 5002/6433 — the two-pool pattern from the telco plan §5.
+Tune `inter`/`fall` against REST-API load and **measure the whole budget in
+R1**. The real contract with clients is behaviour: **retry with backoff,
+idempotent writes, driver connect/read timeouts** (libpq `target_session_attrs`,
+JDBC `targetServerType`) — a hard application requirement, tested by the
+canary writer.
 
 ---
 
-## 3. Durability — the honest statement, and the quorum-commit option
+## 4. Durability — the honest statement, and the quorum-commit option
 
 **What we will NOT claim:** unconditional "RPO 0". Patroni's own docs: *"Turning
 on synchronous_mode does not guarantee multi node durability of commits under
@@ -116,48 +164,41 @@ still accept writes, but does not guarantee their replication."*
 **What we will claim, after configuration and testing:** *"zero acknowledged-commit
 loss under any single failure, with strict or quorum commit configured."*
 
-The configuration choice for a 3-node cluster, evaluated in R1:
-
 | Mode | Behaviour | Trade-off |
 |---|---|---|
-| `synchronous_mode: true` (today) | FIRST-1 sync standby; falls back to async if no sync standby | RPO window when the sync standby dies; writes never block |
-| `+ synchronous_mode_strict` | blocks writes when no sync standby | write availability loss; Patroni docs still warn edge cases exist |
-| **`synchronous_mode: quorum`** (evaluate) | `ANY N` of the sync standbys; verified property: *"any subset of voters that can achieve quorum includes at least one node with the latest successful commit"* | a slow standby is covered by the other (tail latency win); with strict, commits block only when no voters remain |
+| `synchronous_mode: true` (today) | FIRST-1 sync standby; falls back to async if none | RPO window on sync-standby loss |
+| `+ synchronous_mode_strict` | blocks writes without a sync standby | write-availability loss; edge cases remain |
+| **`synchronous_mode: quorum`** (evaluate in R1) | `ANY N` of the standbys; verified property: *"any subset of voters that can achieve quorum includes at least one node with the latest successful commit"* | a slow standby is covered by the other; blocks only when no voters remain |
 
-For 3 nodes, quorum commit means the primary + both standbys vote: either
-standby acknowledging suffices, so **one standby failing does not block writes
-and does not open an RPO window** — strictly better than FIRST-1 for this
-topology. R1 measures commit latency under both modes and the canary writer
-proves the durability claim under single-failure chaos.
-
-**Interaction with reads:** with quorum commit, Patroni exposes
-`GET /read-only-quorum` (verified) — primary + quorum nodes only. That bounds
-staleness but serves reads from **2 nodes**, in tension with constraint 3.
-Resolution: the per-class routing policy (§4), not a pooler feature.
+For 3 nodes, quorum commit means either standby acknowledging suffices —
+**one standby failing neither blocks writes nor opens an RPO window**.
+Strictly better than FIRST-1 for this topology. R1 measures commit latency
+under both modes; the canary writer proves the durability claim under
+single-failure chaos. Read interaction: `/read-only-quorum` (verified) serves
+primary + quorum nodes only — 2-node reads, in tension with constraint 3;
+resolved by the per-class policy (§5).
 
 ---
 
-## 4. Read routing — the staleness contract, per data class
+## 5. Read routing — the staleness contract, per data class
 
 - **5001 (`/read-only`) serves reads from all 3 nodes, including the async
-  third — whose staleness is unbounded by default.** Two bounded options,
-  both R1 test items: whether `/read-only` honours the `lag=` parameter the
-  way `/replica` and `/async` document it (verify against the pinned Patroni
-  version), or switch the listener to `/read-only-quorum` and accept 2-node
-  reads for latency-sensitive classes.
+  third — whose staleness is unbounded by default.** R1 test items: whether
+  `/read-only` honours the `lag=` parameter (documented for `/replica` and
+  `/async`, unverified for `/read-only`), or switch the listener to
+  `/read-only-quorum` and accept 2-node reads for latency-sensitive classes.
 - **Charging, balance and read-your-writes reads go to 5000** — per data
   class, from the Phase 0 requirements sheet. Same policy as under pgpool.
 - **Reads on the primary compete with the telco write path.** Measure the
   p99 write impact of read traffic on 5001 in R1. If it bites, the HAProxy
-  `backup` option (primary serves reads only when both replicas are down)
-  exists — but it conflicts with constraint 3, so it is a measured decision,
-  not a default.
+  `backup` option exists — but it conflicts with constraint 3, so it is a
+  measured decision, not a default.
 
 ---
 
-## 5. etcd co-location, the VIP, and N+1 reality
+## 6. etcd co-location, the VIP, and N+1 reality
 
-### 5.1 etcd — a condition, with failsafe_mode stated precisely
+### 6.1 etcd — a condition, with failsafe_mode stated precisely
 
 `failsafe_mode` (on) lets the primary keep running during a DCS outage **only
 if it can reach ALL known members via the REST API — if any member doesn't
@@ -172,31 +213,31 @@ node loss or a partition involving another member. Therefore:
 3. Escape hatch, priced correctly: **three small VMs (2–4 vCPU, 8 GB)**, not a
    fourth big server. The `[etcd_nodes]` witness group is already supported.
 
-### 5.2 N+1, not N+2 — the operational rule
+### 6.2 N+1, not N+2 — the operational rule
 
 With 3 nodes, **one node failing while another is in maintenance takes out
-quorum for both etcd and Patroni at once.** The runbook makes it a hard rule:
-never take a second node into maintenance while one is down; if the maintenance
-window cannot wait, spin up the etcd witness VMs first. HA is not DR — the
-cross-site standby cluster and the restore/promotion drills from the telco
-plan §8 remain hard gates, unchanged by anything in this roadmap.
+quorum for both etcd and Patroni at once.** Hard runbook rule: never take a
+second node into maintenance while one is down; if the window cannot wait,
+spin up the etcd witness VMs first. HA is not DR — the cross-site standby
+cluster and the restore/promotion drills from the telco plan §8 remain hard
+gates, unchanged by anything in this roadmap.
 
-### 5.3 The VIP — decided by chaos testing
+### 6.3 The VIP — decided by chaos testing
 
 - **keepalived tracking HAProxy health (default):** a hung access layer *is*
-  detected; VRRP floats an address only — it is not a failover authority.
+  detected; VRRP floats an address only — not a failover authority.
 - **vip-manager (alternative):** one consensus authority, but traffic funnels
   through the leader node's HAProxy (two idle), a hung HAProxy with healthy
   Postgres is invisible to it, and its behaviour when etcd is unreachable is
   **unverified — chaos scenario 5 records what happens to the VIP**.
-- **Capacity note:** one VIP funnels all client traffic through one HAProxy
-  node. HAProxy nodes are identical and stateless, so **two VIPs or ECMP are
-  safe** and are an R1 measurement item for heavy read traffic.
+- **Capacity:** one VIP funnels all client traffic through one HAProxy node.
+  HAProxy nodes are identical and stateless, so **two VIPs or ECMP are safe**
+  and are an R1 measurement item for heavy read traffic.
 - Multi-host connection strings remain the no-VIP option for modern apps.
 
 ---
 
-## 6. Migration plan — phased, gated, sequential
+## 7. Migration plan — phased, gated, sequential
 
 > **R0 stop rule:** if measured peak connections fit comfortably inside the
 > tuned pgpool ceiling and read scaling is adequate, the access layer is not
@@ -222,34 +263,37 @@ gates, never "better than pgpool".
 
 ### R1 — Build the default track beside pgpool, harden it, measure it (1–2 weeks)
 
-Deploy HAProxy + PgBouncer (peered fleet) on new ports beside the running
-pgpool. **TLS and the firewall allow-list are part of R1.** Chaos matrix
-against this track **alone**. Beyond the rev. 2 gates (50 consecutive
-failover runs within the RTO target, zero lost acknowledged commits, zero
-split-brain samples, 24-hour soak at 1.5× peak, etcd fsync p99 < 10 ms,
-reads observed on all 3 nodes, capacity = measured peak + headroom), R1 now
-also measures:
+Deploy HAProxy + PgBouncer (peered fleet, §3.2 hardening: pinned version,
+`MemoryMax`, non-root, firewall) on new ports beside the running pgpool.
+**TLS and the firewall allow-list are part of R1.** Chaos matrix against this
+track **alone**. Gates:
 
-1. **The full failover budget** (§2.2) — Patroni promotion + HAProxy
-   detection + client retry, end to end, under load.
-2. **Quorum commit vs FIRST-1** (§3): commit p99/p50 under both, canary
-   durability under single-standby failure, and the strict-mode write-block
-   behaviour.
-3. **Read-side reality:** whether `/read-only` honours `lag=`; stale-read
-   count on 5001 per class; **write-path p99 impact of primary reads**;
-   one-VIP HAProxy saturation (and the two-VIP/ECMP comparison if it bites).
-4. **Driver matrix:** prepared statements, cancel requests (peering), and
-   session-state behaviour against the pinned PgBouncer version.
+- hard-crash failover within the RTO target across **50 consecutive runs**;
+- zero lost acknowledged commits (canary analyzer); zero split-brain samples;
+- **24-hour soak** at 1.5× peak: stable checkpoints, no vacuum backlog,
+  PgBouncer waiting clients ≈ 0, etcd fsync p99 < 10 ms;
+- reads observed on all 3 nodes; stale-read count per class within tolerance;
+- capacity: measured peak + agreed headroom;
+- **pooler hardening verified:** pinned version, `MemoryMax` enforced and
+  OOM-kill behaviour tested, non-root confirmed.
+
+R1 measurements (beyond the gates): the full failover budget end-to-end ·
+**quorum commit vs FIRST-1** (commit p50/p99, canary durability under
+single-standby failure, strict-mode write-block) · read-side reality
+(`/read-only` lag support, stale-read counts, **write-path impact of primary
+reads**, one-VIP HAProxy saturation and the two-VIP/ECMP comparison) · driver
+matrix (prepared statements, cancels via peering, session state).
 
 ### R1b — PgDog candidate track (only if R0 relevance + entry conditions clear)
 
 Same harness, same gates, run after the default track's numbers — plus the
-PgDog-specific tests from rev. 2 (replica TCP-kill ban time, primary-crash
-write-reroute timing, 10k write-then-read stale-read count, **measured read
-distribution** — manual transactions route to the primary, so ORM-wrapped
-workloads may land most reads there anyway; access-layer kill on the VIP
-node; etcd quorum vs VIP; version pin + upgrade rehearsal). **Adopt only if
-it beats the default track on the same gates.**
+PgDog-specific tests: replica TCP-kill ban time (reported issue, verify against
+the pinned version) · primary-crash write-reroute timing · 10k write-then-read
+stale-read count · **measured read distribution** (manual transactions route
+to the primary — ORM-wrapped workloads may land most reads there anyway) ·
+access-layer kill on the VIP node · etcd quorum vs VIP · **version pin +
+upgrade rehearsal** (weekly-release velocity makes this mandatory). **Adopt
+only if it beats the default track on the same gates.**
 
 ### R2 — Shadow and cutover (1 week)
 
@@ -265,29 +309,33 @@ The diff is the evidence.
 
 - **Scheduled full-deploy CI** (autobase's pattern): boots a 3-node lab,
   runs `site.yml`, scripted failover with the canary writer.
-- Quarterly landscape review — the watch list now includes:
-  - **PgDog**: did it reach a production-ready release, shed the prebuilt
-    platform floor, or change licence terms?
-  - **Datadog PG Proxy** (verified: `DataDog/pg-proxy`, **Apache-2.0**, Go,
-    transaction pooling, dynamic read routing opt-in per connection, 4T
-    messages/month at Datadog): a serious new entrant; watch for API
-    stability and production stories outside Datadog before considering it.
-  - PgBouncer/Patroni/PostgreSQL minors.
+- Quarterly landscape review — the watch list:
+  - **PgDog**: production-ready release? prebuilt platform floor shed? licence
+    terms unchanged? (Funded — $5.5M seed from Basis Set/YC/Pioneer Fund,
+    June 2026 — weekly velocity; pre-1.0 as of 0.1.x.)
+  - **Datadog PG Proxy** (`DataDog/pg-proxy`, Apache-2.0, Go transaction
+    pooler with opt-in dynamic read routing; 4T messages/month at Datadog):
+    a serious new entrant — watch for API-stability commitments and
+    production stories outside Datadog.
+  - **PgCat**: only if a fixed release answers CVE-2026-147434 AND maintenance
+    resumes — otherwise it stays rejected.
+  - PgBouncer/Patroni/PostgreSQL minors; the ClickHouse fleet pattern for
+    capacity headroom.
 - Quarterly restore + DR promotion drills (telco plan §8 gates).
 
 ---
 
-## 7. Audience deliverables
+## 8. Audience deliverables
 
 | Audience | What wins them | Where it comes from |
 |---|---|---|
-| **DevOps** | Explicit port contract, peered pooler fleet, Prometheus everywhere, CI that deploys, one-command TLS | §2, R1, R4, `09_Generate_TLS.yml` |
-| **Telco** | **Conditional, tested durability claim** (§3), quorum commit option, failover budget as arithmetic, N+1 rules, evidence gates | §2.2, §3, §5.2, R1 |
-| **Fintech** | TLS/mTLS in R1, PITR drills, single failover authority, **AGPL verdict before spend**, honest RPO language for the risk committee | R0/R1, §3 |
+| **DevOps** | Explicit port contract, peered fleet, Prometheus everywhere, CI that deploys, one-command TLS | §3, R1, R4, `09_Generate_TLS.yml` |
+| **Telco** | **Conditional, tested durability claim** (§4), quorum commit option, failover budget as arithmetic, N+1 rules, evidence gates | §3.4, §4, §6.2, R1 |
+| **Fintech** | TLS/mTLS in R1, PITR drills, single failover authority, **AGPL verdict before spend**, honest RPO language, **pooler memory limits as DoS defence** | R0/R1, §4, §3.2 |
 
 ---
 
-## 8. What stays unchanged
+## 9. What stays unchanged
 
 The Patroni + etcd foundation, pgBackRest with scheduled backups and repo2,
 the auto-tuning algorithm and its guard rails, the canary/split-brain tooling,
@@ -296,27 +344,28 @@ if R0 says it should.
 
 ---
 
-## 9. Verified fact base (re-checked 2026-12-09, primary sources)
+## 10. Verified fact base (re-checked 2026-12-09, primary sources)
 
 | Claim | Source | Status |
 |---|---|---|
-| Patroni `GET /read-only` includes the primary; `/read-only-quorum` and `/read-only-sync` exist; `/replica?lag=` documented | Patroni REST API docs | ✓ verified |
-| "synchronous_mode does not guarantee multi node durability… primary will still accept writes" | Patroni replication_modes.rst | ✓ verified — unconditional RPO 0 is withdrawn |
-| `synchronous_mode: quorum` exists; ANY-N semantics; "any subset of voters that can achieve quorum includes at least one node with the latest successful commit" | Patroni replication_modes.rst | ✓ verified |
-| failsafe_mode: primary continues only if **ALL** known members acknowledge via REST; one non-responder → demote; covers DCS-only faults, not node loss | Patroni dcs_failsafe_mode docs | ✓ verified — rev. 2's breadth corrected |
-| PgBouncer peering (`[peers]` + `peer_id`) fixes so_reuseport cancel-request misrouting; budgets are per instance | PgBouncer docs/community | ✓ verified |
-| PgBouncer ≥ 1.21 protocol-level prepared statements in transaction mode | PgBouncer release notes | ✓ verified |
-| PgDog AGPL-3.0; beta per autobase README; prebuilts need glibc 2.39+ (source/Docker/Helm exist) | GitHub API, autobase README, docs.pgdog.dev | ✓ verified |
-| `exclude_primary` isolates the primary; manual transactions route to the primary | docs.pgdog.dev | ✓ verified |
-| Datadog PG Proxy: `DataDog/pg-proxy`, Apache-2.0, Go transaction pooler with opt-in dynamic read routing | datadoghq.com blog, GitHub API, InfoQ | ✓ verified |
+| Patroni `GET /read-only` includes the primary; `/read-only-quorum`, `/read-only-sync` exist; `/replica?lag=` documented | Patroni REST API docs | ✓ verified |
+| "synchronous_mode does not guarantee multi node durability… primary will still accept writes" | Patroni replication_modes.rst | ✓ verified — unconditional RPO 0 withdrawn |
+| `synchronous_mode: quorum`; ANY-N; the quorum-voter property | Patroni replication_modes.rst | ✓ verified |
+| failsafe_mode: continues only if **ALL** members acknowledge via REST; DCS-only faults, not node loss | Patroni dcs_failsafe_mode docs | ✓ verified |
+| PgBouncer peering (`[peers]` + `peer_id`) fixes so_reuseport cancel misrouting; budgets per instance; ≥ 1.21 prepared statements | PgBouncer docs/community | ✓ verified |
+| Peered so_reuseport PgBouncer fleet: ~87k TPS single → ~336k TPS fleet (~4×) on 16 cores, PG becomes the limit | ClickHouse engineering blog | ✓ verified |
+| PgCat CVE-2026-147434: memory exhaustion via oversized message-length headers, through 1.2.0, no fixed version in the record | OSV/Vulncheck advisory | ✓ verified |
+| PgCat abandonment signal: open issue "This repo is abandoned since ~May 2025" (user claim); release requests back to June 2025 | postgresml/pgcat issue list | ✓ verified as an open signal, not a maintainer statement |
+| PgDog: AGPL-3.0 (GitHub API); beta per autobase README; prebuilts need glibc 2.39+; `exclude_primary`; manual transactions → primary; $5.5M seed (Basis Set/YC/Pioneer Fund, June 2026) | GitHub API, autobase README, docs.pgdog.dev, pgdog.dev funding post | ✓ verified |
+| Datadog PG Proxy exists, Apache-2.0, Go transaction pooler, opt-in dynamic read routing | **Datadog engineering blog (primary) + GitHub API licence check (primary)** | ✓ verified; API-stability caveat is reported, not yet verified — watch list |
 | HAProxy detection = `inter × fall` before `shutdown-sessions` acts | HAProxy documented behaviour | ✓ principle verified; exact window measured in R1 |
-| Whether `/read-only` honours `lag=` | **unverified** | R1 test item |
-| vip-manager behaviour when etcd is unreachable | **unverified** | chaos-scenario-5 test item |
-| PgDog replica-ban timing | reported, unconfirmed | R1b test item against the pinned version |
+| Whether `/read-only` honours `lag=` | — | **unverified — R1 test item** |
+| vip-manager behaviour when etcd is unreachable | — | **unverified — chaos-scenario-5 test item** |
+| PgDog replica-ban timing | — | **unverified — R1b test item against the pinned version** |
 
-**Rev. 2 errors withdrawn:** unconditional "RPO 0"; "sessions cut the moment
-its role changes" (detection takes `inter × fall`); failsafe_mode presented as
-covering more than DCS-only faults; PgDog platform/licence framed as absolute
-vetoes rather than priced entry conditions; the missing PgBouncer peering
-requirement; the missing prepared-statement driver caveat; unbounded staleness
-on 5001 left implicit.
+**Rev. 3 errors/omissions corrected in rev. 4:** PgCat absent from the
+alternatives analysis (now rejected with the CVE and abandonment signal);
+poolers not treated as untrusted-network components (now `MemoryMax`, pinned
+versions, firewall placement as R1 gates); the fleet-capacity argument left
+implicit (now benchmark-backed); PG Proxy sourcing imprecise (now primary
+sources named, stability caveat flagged as reported).
