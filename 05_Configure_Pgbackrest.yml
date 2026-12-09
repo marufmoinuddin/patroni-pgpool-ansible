@@ -113,7 +113,7 @@
         state: present
       when: ansible_os_family == "RedHat"
 
-    # Create repository directory
+    # Create pgBackRest repository directory
     - name: Create pgBackRest repository directory
       file:
         path: "{{ repo_path }}"
@@ -121,6 +121,79 @@
         mode: '0750'
         owner: postgres
         group: postgres
+
+    # Telco-grade Phase 6: async archiving keeps WAL pushes off the commit
+    # path. The spool is also where archive-get queues on the repo side.
+    - name: Create pgBackRest async-archiving spool directory
+      file:
+        path: "{{ pgbackrest_spool_path | default('/var/spool/pgbackrest') }}"
+        state: directory
+        mode: '0750'
+        owner: postgres
+        group: postgres
+
+    # Create pgBackRest configuration file
+    - name: Create pgBackRest configuration file
+      copy:
+        dest: /etc/pgbackrest.conf
+        content: |
+          [global]
+
+          # Repository configuration
+          repo1-path={{ repo_path }}
+          # Telco-grade Phase 6: 2+ fulls retained (was 1) so a bad full never
+          # leaves you without a restore point.
+          repo1-retention-full={{ pgbackrest_retention_full | default(2) }}
+          repo1-retention-diff={{ pgbackrest_retention_diff | default(7) }}
+          repo1-retention-archive-type=full
+          {% if pgbackrest_cipher_type | default('') | length > 0 %}
+          # Encryption at rest (key material comes from Vault - never commit it)
+          repo1-cipher-type={{ pgbackrest_cipher_type }}
+          repo1-cipher-pass={{ pgbackrest_cipher_pass }}
+          {% endif %}
+          {% if pgbackrest_repo2_enabled | default(false) | bool %}
+          # Offsite S3-compatible repository (Telco-grade Phase 6)
+          repo2-type=s3
+          repo2-s3-endpoint={{ pgbackrest_repo2_s3_endpoint }}
+          repo2-s3-bucket={{ pgbackrest_repo2_s3_bucket }}
+          repo2-s3-region={{ pgbackrest_repo2_s3_region | default('us-east-1') }}
+          repo2-retention-full={{ pgbackrest_repo2_retention_full | default(4) }}
+          {% if pgbackrest_cipher_type | default('') | length > 0 %}
+          repo2-cipher-type={{ pgbackrest_cipher_type }}
+          repo2-cipher-pass={{ pgbackrest_cipher_pass }}
+          {% endif %}
+          {% endif %}
+
+          # Server options
+          process-max={{ sz_pgbr_process_max | default(8) }}
+          log-level-console=info
+          log-level-file=info
+          start-fast=y
+          delta=y
+          backup-standby=y
+          # Bound protocol reads so a hung client session fails fast.
+          protocol-timeout=30
+          {% if pgbackrest_archive_async | default(true) | bool %}
+          # Async archiving: WAL pushes stay off the database commit path.
+          # WARNING: once archive-push-queue-max is hit pgBackRest DROPS WAL,
+          # which opens a PITR gap - alert on the queue size well before.
+          archive-async=y
+          spool-path={{ pgbackrest_spool_path | default('/var/spool/pgbackrest') }}
+          archive-push-queue-max={{ pgbackrest_archive_push_queue_max | default('200GB') }}
+          {% endif %}
+
+          [{{ stanza_name }}]
+          {% for node in pg_nodes %}
+          pg{{ loop.index }}-host={{ node.fqdn }}
+          pg{{ loop.index }}-host-user=postgres
+          pg{{ loop.index }}-port=5432
+          pg{{ loop.index }}-path={{ data_dir }}
+          pg{{ loop.index }}-socket-path=/var/run/postgresql
+          {% endfor %}
+        owner: postgres
+        group: postgres
+        mode: '0640'
+      no_log: "{{ (pgbackrest_cipher_pass | default('')) | length > 0 }}"
 
     # Set up SSH key-based authentication
     - name: Create SSH directory for postgres user
@@ -154,39 +227,9 @@
       register: pgbackrest_pubkey
       changed_when: false
 
-    # Create pgBackRest configuration file
-    - name: Create pgBackRest configuration file
-      copy:
-        dest: /etc/pgbackrest.conf
-        content: |
-          [global]
-          
-          # Repository configuration
-          repo1-path={{ repo_path }}
-          repo1-retention-archive-type=full
-          repo1-retention-full=1
-          
-          # Server options
-          process-max=12
-          log-level-console=info
-          log-level-file=info
-          start-fast=y
-          delta=y
-          backup-standby=y
-          # Bound protocol reads so a hung client session fails fast.
-          protocol-timeout=30
-          
-          [{{ stanza_name }}]
-          {% for node in pg_nodes %}
-          pg{{ loop.index }}-host={{ node.fqdn }}
-          pg{{ loop.index }}-host-user=postgres
-          pg{{ loop.index }}-port=5432
-          pg{{ loop.index }}-path={{ data_dir }}
-          pg{{ loop.index }}-socket-path=/var/run/postgresql
-          {% endfor %}
-        owner: postgres
-        group: postgres
-        mode: '0640'
+    # (The pgBackRest configuration file is created earlier in this play, right
+    # after the repository and spool directories, so the async-archiving spool
+    # exists before the config references it.)
 
     # The pgBackRest server TLS daemon is NOT used by this stack: archiving is SSH-based
     # (repo1-host on pg nodes, pg1-host..pgN-host on the backrest node). No unit file is
@@ -357,6 +400,15 @@
         line: "{{ pgbackrest_pubkey.stdout }}"
         state: present
 
+    # Telco-grade Phase 6: async archiving spool on the archive-push side.
+    - name: Create pgBackRest async-archiving spool directory
+      file:
+        path: "{{ pgbackrest_spool_path | default('/var/spool/pgbackrest') }}"
+        state: directory
+        mode: '0750'
+        owner: postgres
+        group: postgres
+
     # Create pgBackRest configuration
     - name: Create pgBackRest configuration file
       copy:
@@ -365,20 +417,34 @@
           [global]
           repo1-host={{ groups['pg_backrest'][0] }}
           repo1-host-user=postgres
-          
+          {% if pgbackrest_cipher_type | default('') | length > 0 %}
+          # Encryption at rest (key material comes from Vault - never commit it)
+          repo1-cipher-type={{ pgbackrest_cipher_type }}
+          repo1-cipher-pass={{ pgbackrest_cipher_pass }}
+          {% endif %}
+
           # General options
-          process-max=16
+          process-max={{ sz_pgbr_process_max | default(8) }}
           log-level-console=info
           log-level-file=debug
           # Bound protocol reads so a hung/half-dead SSH session fails fast
           # instead of blocking restore_command (and promotion) for ~31min.
           protocol-timeout=30
-          
+          {% if pgbackrest_archive_async | default(true) | bool %}
+          # Telco-grade Phase 6: async archiving - WAL pushes stay off the
+          # database commit path. WARNING: once archive-push-queue-max is hit
+          # pgBackRest DROPS WAL (PITR gap) - alert on the queue size early.
+          archive-async=y
+          spool-path={{ pgbackrest_spool_path | default('/var/spool/pgbackrest') }}
+          archive-push-queue-max={{ pgbackrest_archive_push_queue_max | default('200GB') }}
+          {% endif %}
+
           [{{ scope }}]
           pg1-path={{ data_dir }}
         owner: postgres
         group: postgres
         mode: '0640'
+      no_log: "{{ (pgbackrest_cipher_pass | default('')) | length > 0 }}"
 
     # The pgBackRest server TLS daemon is NOT used by this stack: archiving is SSH-based
     # (repo1-host on pg nodes, pg1-host..pgN-host on the backrest node). No unit file is
@@ -610,6 +676,14 @@
 
     - name: Take initial full backup
       command: sudo -iu postgres pgbackrest --stanza={{ scope }} --type=full backup
+      changed_when: false
+      ignore_errors: yes
+      timeout: 300
+
+    # Telco-grade Phase 6: verify the archive chain end to end after every
+    # configuration change (checks that WAL in the repo is complete).
+    - name: Check pgBackRest stanza and archive chain
+      command: sudo -iu postgres pgbackrest --stanza={{ scope }} check
       changed_when: false
       ignore_errors: yes
       timeout: 300

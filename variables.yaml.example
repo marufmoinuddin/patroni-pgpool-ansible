@@ -35,6 +35,56 @@ patroni_admin_password: "CHANGE_ME_ADMIN_PASSWORD"
 # (Patroni stops feeding /dev/watchdog -> host reboots instead of split-brain)
 patroni_watchdog: true
 
+# --- Patroni HA tuning (Telco-Grade plan, Phase 2) ---
+# Faster, quorum-safe failover. Constraint: loop_wait + 2 x retry_timeout
+# must stay <= ttl (5 + 10 = 15 <= 20). Validate on your network before going
+# lower; Patroni enforces minimum values for some of these.
+patroni_ttl: 20
+patroni_loop_wait: 5
+patroni_retry_timeout: 5
+patroni_maximum_lag_on_failover: 1048576
+
+# Synchronous replication: only the synchronous standby is promotable, so
+# acknowledged commits survive failover. Non-strict (default) falls back to
+# asynchronous when no sync standby exists - alert on 'no sync standby'.
+# Set patroni_synchronous_mode_strict: true to block writes instead
+# (ledger-grade RPO 0, at the cost of write availability).
+patroni_synchronous_mode: true
+patroni_synchronous_node_count: 1
+patroni_synchronous_mode_strict: false
+# If etcd becomes unreachable, the primary keeps running as long as it can
+# still reach all other members via the REST API (instead of demoting).
+patroni_failsafe_mode: true
+
+# Cap WAL retained for a dead replica's slot so it cannot fill the primary's
+# disk (a replica exceeding it needs `patronictl reinit`). The pg_sizing role
+# recomputes this from the WAL volume size when 08_Apply_Sizing.yml runs.
+pg_max_slot_wal_keep_size: "100GB"
+
+# --- Patroni REST API security (Telco-Grade plan, Phase 2) ---
+# Off by default to keep existing deployments working; enable for production.
+# patroni_restapi_auth: basic auth on :8008 (uses patroni_admin_username/password
+#   above; patronictl reads them from patroni.yml automatically).
+# patroni_restapi_tls: TLS on :8008. Health checkers (HAProxy/LB) must then
+#   present a client certificate when verify_client is 'required'.
+# patroni_restapi_allowlist: CIDRs allowed to reach the REST API.
+patroni_restapi_auth: false
+patroni_restapi_tls: false
+patroni_restapi_certfile: /etc/patroni/tls/server.pem
+patroni_restapi_keyfile: /etc/patroni/tls/server.key
+patroni_restapi_cafile: /etc/patroni/tls/ca.crt
+patroni_restapi_verify_client: none   # none | optional | required
+patroni_restapi_allowlist: []         # e.g. ["10.0.1.0/24"]
+
+# --- PostgreSQL security (Telco-Grade plan, Phase 5) ---
+# pg_hba is hardened by default: no `trust`, no 0.0.0.0/0 - only subnet-scoped
+# scram-sha-256 rules for the subnets below (defaults fit the lab subnet).
+# Set pg_ssl: true to turn every rule into hostssl and enable ssl=on
+# (provision server certificates first; see the plan, Phase 5).
+pg_hba_subnets: ["192.168.122.0/24"]
+pg_ssl: false
+pg_ssl_min_protocol_version: "TLSv1.2"
+
 # Percona monitoring user (used by Patroni for health checks)
 percona_username: "percona"
 percona_password: "CHANGE_ME_PERCONA_PASSWORD"
@@ -60,6 +110,27 @@ pgpool_admin_password: "CHANGE_ME_PGPOOL_ADMIN_PASSWORD"
 # --- pgBackRest ---
 pgbackrest_stanza: "maruf"
 pgbackrest_repo_path: "/postgres/pgbackup"
+
+# --- pgBackRest (Telco-Grade plan, Phase 6) ---
+# 2+ fulls retained so a bad full never leaves you without a restore point.
+pgbackrest_retention_full: 2
+pgbackrest_retention_diff: 7
+# Async archiving keeps WAL pushes off the database commit path. WARNING: once
+# archive-push-queue-max is hit pgBackRest DROPS WAL (a PITR gap) - alert on
+# the queue size well before the limit.
+pgbackrest_archive_async: true
+pgbackrest_spool_path: "/var/spool/pgbackrest"
+pgbackrest_archive_push_queue_max: "200GB"
+# Encryption at rest: set the type to enable (key material from Vault only).
+pgbackrest_cipher_type: ""            # e.g. "aes-256-cbc"
+pgbackrest_cipher_pass: ""            # from Vault - never commit a real value
+# Offsite S3-compatible second repository (repo2). Enable and fill in after
+# provisioning the bucket; credentials come from Vault or an IAM role.
+pgbackrest_repo2_enabled: false
+pgbackrest_repo2_s3_endpoint: "s3.example.internal"
+pgbackrest_repo2_s3_bucket: "pg-backups"
+pgbackrest_repo2_s3_region: "us-east-1"
+pgbackrest_repo2_retention_full: 4
 
 # --- PMM (Percona Monitoring & Management) ---
 pmm_admin_password: "CHANGE_ME_PMM_ADMIN_PASSWORD"
@@ -132,6 +203,30 @@ etcd_token: "PostgreSQL_HA_Cluster_1"
 etcd_data_dir: "/var/lib/etcd"
 etcd_endpoints: "http://192.168.122.150:2379,http://192.168.122.151:2379,http://192.168.122.152:2379"
 
+# --- etcd TLS & hardening (Telco-Grade plan, Phase 1) ---
+# Off by default (plain HTTP, as before). Enable only after provisioning an
+# internal CA plus server/peer/client certificates to /etc/etcd/tls/ (or the
+# paths below) on every etcd member, and the CA + a client cert/key on every
+# Patroni node (readable by postgres). With etcd_tls: true the playbooks
+# switch etcd, etcdctl, Patroni and the health monitor to https + client
+# certificate auth automatically.
+etcd_tls: false
+etcd_cert_dir: "/etc/etcd/tls"
+etcd_ca_cert: "{{ etcd_cert_dir }}/ca.crt"
+etcd_server_cert: "{{ etcd_cert_dir }}/server.crt"
+etcd_server_key: "{{ etcd_cert_dir }}/server.key"
+etcd_peer_cert: "{{ etcd_cert_dir }}/peer.crt"
+etcd_peer_key: "{{ etcd_cert_dir }}/peer.key"
+etcd_client_cert: "{{ etcd_cert_dir }}/client.crt"
+etcd_client_key: "{{ etcd_cert_dir }}/client.key"
+
+# etcd operational flags (safe defaults from the plan; tune per network):
+etcd_auto_compaction_mode: "periodic"
+etcd_auto_compaction_retention: "1h"
+etcd_quota_backend_bytes: 8589934592
+etcd_heartbeat_interval: 100
+etcd_election_timeout: 1000
+
 # Optional: run etcd on a dedicated witness group instead of the DB hosts.
 # Set etcd_group: "etcd_nodes" and add an [etcd_nodes] group to hosts.ini
 # (odd number of members recommended; 3 witnesses -> tolerates 2 host failures
@@ -156,3 +251,9 @@ percona_repo_rpm_url: "https://repo.percona.com/yum/percona-release-latest.noarc
 pmm_server_version: "3"
 pmm_server_image: "perconalab/pmm-server:{{ pmm_server_version }}"
 pmm_server_port: 443
+
+# --- Hardware-derived sizing (Telco-Grade plan, Phase 4) ---
+# Sizing inputs (storage type, connections-per-core, pool count, WAL volume
+# mount, per-host overrides for cgroup-limited VMs) live in
+# group_vars/all/sizing_inputs.yml - the computed values are derived there
+# from Ansible hardware facts and applied by 08_Apply_Sizing.yml.

@@ -13,3 +13,6 @@
 # decision + br1 resize / metrics-stack split. See README §12.8.
 #- import_playbook: 07_Install_Pmm_Monitoring.yml
 - import_playbook: 06_Configure_Cluster_Health.yml
+# Telco-grade Phase 4: hardware-derived sizing (hugepages, kernel settings,
+# cluster-wide PostgreSQL parameters via the Patroni DCS).
+- import_playbook: 08_Apply_Sizing.yml

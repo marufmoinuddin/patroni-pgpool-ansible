@@ -43,6 +43,33 @@
     - name: Build ETCD client endpoint list for Patroni (client-side DCS redundancy)
       set_fact:
         etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', '\\1:2379') | join(',') }}"
+        # etcdctl needs full URLs (scheme included), unlike Patroni's etcd3.hosts
+        etcdctl_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', ('https' if (etcd_tls | default(false) | bool) else 'http') ~ '://\\1:2379') | join(',') }}"
+
+    # ============================================================
+    # TELCO-GRADE PHASE 1: when etcd runs with client-cert auth, every
+    # Patroni node needs the CA plus its own client certificate/key,
+    # readable by the postgres user. Refuse to bootstrap without them.
+    # ============================================================
+    - name: Verify etcd client certificates exist on this node (etcd_tls)
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ etcd_ca_cert | default('/etc/etcd/tls/ca.crt') }}"
+        - "{{ etcd_client_cert | default('/etc/etcd/tls/client.crt') }}"
+        - "{{ etcd_client_key | default('/etc/etcd/tls/client.key') }}"
+      register: etcd_client_tls_files
+      when: etcd_tls | default(false) | bool
+
+    - name: Refuse to configure Patroni without etcd client certificates
+      ansible.builtin.fail:
+        msg: >-
+          etcd_tls is enabled but the client certificate files are missing on
+          {{ inventory_hostname }}. Copy the CA and a client cert/key
+          (readable by postgres, e.g. /etc/etcd/tls/) to every DB node first.
+      when: >
+        (etcd_tls | default(false) | bool)
+        and (etcd_client_tls_files.results | selectattr('stat.exists', 'equalto', false) | list | length > 0)
 
 
     # ============================================================
@@ -224,6 +251,10 @@
     # Enhanced ETCD Cleanup
     - name: Perform complete ETCD cleanup
       ansible.builtin.shell: |
+        ETCD_TLS_ARGS=""
+        {% if etcd_tls | default(false) | bool %}
+        ETCD_TLS_ARGS="--cacert={{ etcd_ca_cert | default('/etc/etcd/tls/ca.crt') }} --cert={{ etcd_client_cert | default('/etc/etcd/tls/client.crt') }} --key={{ etcd_client_key | default('/etc/etcd/tls/client.key') }}"
+        {% endif %}
         for key in \
           "/{{ dcs_namespace }}/{{ patroni_scope }}" \
           "/{{ dcs_namespace }}/{{ patroni_scope }}/leader" \
@@ -232,7 +263,7 @@
           "/{{ dcs_namespace }}/{{ patroni_scope }}/members" \
           "/{{ dcs_namespace }}/{{ patroni_scope }}/config"
         do
-          /usr/bin/etcdctl --endpoints="{{ etcd_client_endpoints }}" del "$key" --prefix
+          /usr/bin/etcdctl --endpoints="{{ etcdctl_endpoints }}" $ETCD_TLS_ARGS del "$key" --prefix
         done
       ignore_errors: yes
 
@@ -245,7 +276,7 @@
           register: data_dir_stat
 
         - name: Check ETCD keys
-          ansible.builtin.shell: "etcdctl --endpoints='{{ etcd_client_endpoints }}' get '/{{ dcs_namespace }}/{{ scope }}' --prefix | wc -l"
+          ansible.builtin.shell: "etcdctl {% if etcd_tls | default(false) | bool %}--cacert={{ etcd_ca_cert | default('/etc/etcd/tls/ca.crt') }} --cert={{ etcd_client_cert | default('/etc/etcd/tls/client.crt') }} --key={{ etcd_client_key | default('/etc/etcd/tls/client.key') }}{% endif %} --endpoints='{{ etcdctl_endpoints }}' get '/{{ dcs_namespace }}/{{ scope }}' --prefix | wc -l"
           register: etcd_keys
           ignore_errors: yes
 
@@ -309,17 +340,21 @@
           softdog
       when: patroni_watchdog | default(true)
 
-    - name: Give postgres write access to the watchdog device (udev rule)
+    - name: Restrict watchdog device access to the postgres user (udev rule)
       ansible.builtin.copy:
         dest: /etc/udev/rules.d/99-watchdog.rules
         content: |
-          KERNEL=="watchdog*", MODE="0666"
+          # Telco-grade plan Phase 2: the previous MODE="0666" rule made the
+          # fencing device world-writable. Only postgres (the Patroni runtime
+          # user) needs to feed /dev/watchdog.
+          KERNEL=="watchdog*", OWNER="postgres", GROUP="postgres", MODE="0600"
       when: patroni_watchdog | default(true)
 
     - name: Apply watchdog udev rule and permissions
       ansible.builtin.shell: |
         udevadm control --reload-rules && udevadm trigger
-        chmod 666 /dev/watchdog 2>/dev/null || true
+        chown postgres:postgres /dev/watchdog 2>/dev/null || true
+        chmod 600 /dev/watchdog 2>/dev/null || true
       when: patroni_watchdog | default(true)
       changed_when: false
 
@@ -334,6 +369,30 @@
       ansible.builtin.debug:
         var: watchdog_dev.stdout
       when: patroni_watchdog | default(true) and watchdog_dev.stdout is defined
+
+    # ============================================================
+    # TELCO-GRADE PHASE 5: hardened pg_hba. Replaces the guide's
+    # `trust` entry for replication on 127.0.0.1 and the 0.0.0.0/0
+    # catch-alls with subnet-scoped scram-sha-256 rules. pgpool
+    # backend/sr_check connections originate from the DB-node subnet,
+    # and pgBackRest connects over the local unix socket, so the
+    # defaults below keep the lab fully functional.
+    # ============================================================
+    - name: Build hardened pg_hba bootstrap rules
+      set_fact:
+        pg_hba_bootstrap: >-
+          {%- set kw = 'hostssl' if (pg_ssl | default(false) | bool) else 'host' -%}
+          {%- set subnets = pg_hba_subnets | default(['192.168.122.0/24']) -%}
+          {%- set rules = ['local all all peer',
+                            kw ~ ' replication ' ~ replicator_username ~ ' 127.0.0.1/32 scram-sha-256',
+                            kw ~ ' replication ' ~ replicator_username ~ ' ::1/128 scram-sha-256'] -%}
+          {%- for s in subnets -%}
+          {%- set _ = rules.append(kw ~ ' replication ' ~ replicator_username ~ ' ' ~ s ~ ' scram-sha-256') -%}
+          {%- endfor -%}
+          {%- for s in subnets -%}
+          {%- set _ = rules.append(kw ~ ' all all ' ~ s ~ ' scram-sha-256') -%}
+          {%- endfor -%}
+          {{ rules }}
 
     - name: Create Patroni configuration file
       ansible.builtin.blockinfile:
@@ -350,11 +409,36 @@
           restapi:
               listen: 0.0.0.0:8008
               connect_address: {{ node_ip }}:8008
+          {% if patroni_restapi_auth | default(false) | bool %}
+              # Telco-grade plan Phase 2: basic auth on the REST API. patronictl
+              # picks the credentials up from this file automatically.
+              authentication:
+                  username: {{ patroni_admin_username }}
+                  password: "{{ patroni_admin_password }}"
+          {% endif %}
+          {% if patroni_restapi_allowlist | default([]) | length > 0 %}
+              allowlist: [{{ patroni_restapi_allowlist | join(', ') }}]
+          {% endif %}
+          {% if patroni_restapi_tls | default(false) | bool %}
+              # Telco-grade plan Phase 2: TLS on the REST API. Health checkers
+              # (HAProxy/LB) must then present a client certificate when
+              # verify_client is 'required'.
+              certfile: {{ patroni_restapi_certfile | default('/etc/patroni/tls/server.pem') }}
+              keyfile: {{ patroni_restapi_keyfile | default('/etc/patroni/tls/server.key') }}
+              cafile: {{ patroni_restapi_cafile | default('/etc/patroni/tls/ca.crt') }}
+              verify_client: {{ patroni_restapi_verify_client | default('none') }}
+          {% endif %}
 
           etcd3:
               # All etcd endpoints, not just the local one: DCS access survives
               # a local etcd failure (client-side redundancy).
               hosts: {{ etcd_client_endpoints }}
+          {% if etcd_tls | default(false) | bool %}
+              protocol: https
+              cacert: {{ etcd_ca_cert | default('/etc/etcd/tls/ca.crt') }}
+              cert: {{ etcd_client_cert | default('/etc/etcd/tls/client.crt') }}
+              key: {{ etcd_client_key | default('/etc/etcd/tls/client.key') }}
+          {% endif %}
 
           {% if patroni_watchdog | default(true) %}
           # Self-fencing: if this Patroni loses DCS quorum / becomes partitioned,
@@ -369,10 +453,27 @@
 
           bootstrap:
             dcs:
-                ttl: 30
-                loop_wait: 10
-                retry_timeout: 10
-                maximum_lag_on_failover: 1048576
+                # Telco-grade plan Phase 2: faster, quorum-safe failover.
+                # Constraint: loop_wait + 2 x retry_timeout <= ttl (5 + 10 = 15
+                # <= 20). Validate on your network before going lower.
+                ttl: {{ patroni_ttl | default(20) }}
+                loop_wait: {{ patroni_loop_wait | default(5) }}
+                retry_timeout: {{ patroni_retry_timeout | default(5) }}
+                maximum_lag_on_failover: {{ patroni_maximum_lag_on_failover | default(1048576) }}
+                # Only the synchronous standby is promotable, so acknowledged
+                # commits survive failover. Non-strict (default) falls back to
+                # asynchronous when no sync standby exists - alert on
+                # 'no sync standby'. Set patroni_synchronous_mode_strict: true
+                # to block writes instead (ledger-grade RPO 0).
+                synchronous_mode: {{ 'true' if (patroni_synchronous_mode | default(true) | bool) else 'false' }}
+                synchronous_node_count: {{ patroni_synchronous_node_count | default(1) }}
+                {% if patroni_synchronous_mode_strict | default(false) | bool %}
+                synchronous_mode_strict: true
+                {% endif %}
+                # If etcd becomes unreachable, the primary keeps running as
+                # long as it can still reach all other members via the REST
+                # API, instead of demoting (etcd write-availability risk).
+                failsafe_mode: {{ 'true' if (patroni_failsafe_mode | default(true) | bool) else 'false' }}
 
                 postgresql:
                     use_pg_rewind: true
@@ -402,6 +503,20 @@
                         max_replication_slots: 20
                         wal_log_hints: "on"
                         wal_keep_size: "1GB"
+                        # Telco-grade Phase 2: cap WAL retained for a dead
+                        # replica's slot so it cannot fill the primary's disk
+                        # (a replica that exceeds it needs patronictl reinit).
+                        max_slot_wal_keep_size: "{{ pg_max_slot_wal_keep_size | default('100GB') }}"
+                        {% if patroni_synchronous_mode | default(true) | bool %}
+                        # Each commit waits for the sync standby's flush.
+                        # Keep replicas within 1-2 ms round-trip.
+                        synchronous_commit: 'on'
+                        {% endif %}
+                        {% if pg_ssl | default(false) | bool %}
+                        # --- TLS (Phase 5) ---
+                        ssl: 'on'
+                        ssl_min_protocol_version: '{{ pg_ssl_min_protocol_version | default('TLSv1.2') }}'
+                        {% endif %}
                         # --- LOGGING ---
                         logging_collector: 'on'
                         log_destination: 'stderr'
@@ -437,10 +552,13 @@
                 - data-checksums
 
             pg_hba:
-                - host replication replicator 127.0.0.1/32 trust
-                - host replication replicator 0.0.0.0/0 scram-sha-256
-                - host all all 0.0.0.0/0 scram-sha-256
-                - host all all ::0/0 scram-sha-256
+              # Telco-grade Phase 5: no `trust`, no 0.0.0.0/0. Rules are
+              # subnet-scoped (pg_hba_subnets) and become hostssl when
+              # pg_ssl is enabled. (Rendered as a single interpolation
+              # because Ansible's templar concatenates the whitespace
+              # preceding a Jinja loop tag into every iteration, which
+              # breaks list indentation.)
+          {{ pg_hba_bootstrap | map('regex_replace', '^(.*)$', '    - "\\1"') | join('\n') }}
 
             users:
                 admin:

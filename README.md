@@ -33,6 +33,7 @@ The docs live in `docs/`, organized by topic (Percona-style documentation):
 | **Operations** | [Daily Commands](docs/operations/operations.md) · [Validation](docs/operations/validation.md) · [Resilience](docs/concepts/resilience.md) · [Security](docs/operations/security.md) · [Production Recommendations](docs/operations/production-recommendations.md) |
 | **Troubleshooting** | [Common Issues](docs/troubleshooting/troubleshooting.md) · [Failure Testing](docs/troubleshooting/failover-testing.md) · [Step 6 Report](docs/solutions/failover-test-report.md) |
 | **Decision guides** | See below |
+| **Improvement plan** | [Telco-Grade Patroni Cluster Improvement Plan](docs/Telco-Grade%20Patroni%20Cluster%20Improvement%20Plan.md) |
 | **References** | [External References](docs/reference/external-references.md) |
 
 ### Decision Guides
@@ -86,6 +87,25 @@ Backup node (.153): pgBackRest (PMM Server Docker container is optional and disa
 
 **Patroni owns the data plane** — which node is primary, replication, failover, slots, config.
 **pgpool-II owns the access plane** — where clients connect, connection pooling, query routing, VIP.
+
+---
+
+## Telco-Grade Improvements (implemented)
+
+The [Telco-Grade Patroni Cluster Improvement Plan](docs/Telco-Grade%20Patroni%20Cluster%20Improvement%20Plan.md) is a phased roadmap to a design you can defend for high-volume, low-tolerance workloads. The following phases are implemented in this repository; each is variable-driven and documented in `variables.yaml.example`:
+
+| Plan phase | What changed | Where |
+|------------|--------------|-------|
+| **1 — Dedicated, secured etcd** | Optional TLS (server/peer/client certs, client-cert auth) for etcd, etcdctl, Patroni and the health monitor; auto-compaction, backend quota, heartbeat/election tuning. Dedicated `[etcd_nodes]` group was already supported. | `02_Configure_Etcd.yml`, `03_Configure_Patroni.yml`, `06_Configure_Cluster_Health.yml` |
+| **2 — Patroni tuning, sync replication, failsafe** | `ttl 20 / loop_wait 5 / retry_timeout 5`; `synchronous_mode` with 1 sync standby; `failsafe_mode`; `max_slot_wal_keep_size`; watchdog device restricted to `postgres` mode `0600` (was world-writable `0666`); optional REST API auth/TLS/allowlist. | `03_Configure_Patroni.yml` |
+| **4 — PostgreSQL and OS tuning** | `pg_sizing` role computes every value from Ansible CPU/RAM/WAL-volume facts (smallest node wins for cluster-wide settings), refuses unsafe results, applies kernel settings (hugepages, dirty writeback) and pushes parameters to the Patroni DCS. | `roles/pg_sizing/`, `group_vars/all/sizing*.yml`, `08_Apply_Sizing.yml` |
+| **5 — Security hardening (config side)** | Hardened `pg_hba`: the `trust` replication rule and `0.0.0.0/0` catch-alls are gone, replaced by subnet-scoped `scram-sha-256` rules (`pg_hba_subnets`); optional `ssl=on` with `hostssl` rules. | `03_Configure_Patroni.yml` |
+| **6 — Backup** | `repo1-retention-full=2` (was 1) + diff retention; async archiving with a bounded push queue; optional AES-256-CBC encryption; optional offsite S3 `repo2`; `pgbackrest check` after stanza creation. | `05_Configure_Pgbackrest.yml` |
+| **7 — Observability** | Canary writer (lost-commit + write-gap measurement), canary analyzer, and split-brain probe for every failover test. | `tests/canary_writer.sh`, `tests/canary_analyze.sh`, `tests/splitbrain_probe.sh` |
+
+**Deliberately not implemented (yet):** Phase 3 (replacing pgpool-II with HAProxy + PgBouncer) — the plan itself makes that a data-driven decision after the Phase 0 baseline; see [Patroni + pgpool-II vs Patroni + HAProxy + PgBouncer](docs/solutions/patroni-pgpool-vs-haproxy-pgbouncer.md). Phases 0, 8 and 12 (requirements sheet, baseline, chaos campaign, pilot) are lab work — use the canary/probe scripts above and the existing [tests/](tests) harness for them.
+
+**Sizing note:** `03_Configure_Patroni.yml` bootstraps with its own pgtune-style values; run `08_Apply_Sizing.yml` afterwards to replace them with the fact-derived sizing (it applies through the DCS, so it survives reboots). Restart-pending parameters must then be rolled one node at a time (`patronictl restart <scope> <member> --pending`, replicas first).
 
 ---
 

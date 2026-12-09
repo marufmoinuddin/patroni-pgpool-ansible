@@ -23,7 +23,9 @@
     dcs_namespace: "{{ dcs_namespace | default(patroni_namespace) }}"
     scope: "{{ patroni_scope }}"
     etcd_member_hosts: "{{ groups[etcd_group] if (etcd_group is defined and etcd_group | length > 0) else groups['pg_nodes'] }}"
-    etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', 'http://\\1:2379') | join(',') }}"
+    etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', ('https' if (etcd_tls | default(false) | bool) else 'http') ~ '://\\1:2379') | join(',') }}"
+    # etcdctl client-cert flags for the health monitor when etcd_tls is on
+    etcdctl_tls_args: "{{ '--cacert=' ~ (etcd_ca_cert | default('/etc/etcd/tls/ca.crt')) ~ ' --cert=' ~ (etcd_client_cert | default('/etc/etcd/tls/client.crt')) ~ ' --key=' ~ (etcd_client_key | default('/etc/etcd/tls/client.key')) if (etcd_tls | default(false) | bool) else '' }}"
     pgpool_conf_dir: "{{ '/etc/pgpool2' if ansible_os_family == 'Debian' else '/etc/pgpool-II' }}"
 
   tasks:
@@ -150,6 +152,7 @@
           SCOPE="{{ scope }}"
           PATRONI_CFG="/etc/patroni/patroni.yml"
           ETCD_ENDPOINTS="{{ etcd_client_endpoints }}"
+          ETCDCTL_TLS_ARGS="{{ etcdctl_tls_args }}"
           VIP="{{ vip_address }}"
           VIP_IF="{{ vip_interface_override | default(ansible_default_ipv4.interface) }}"
           PCP_PORT={{ pcp_port }}
@@ -185,7 +188,7 @@
           ETCD_HEALTHY=0; ETCD_QUORUM=0; ETCD_UP=0; ETCD_TOTAL=0
           for ep in $(echo "$ETCD_ENDPOINTS" | tr ',' ' '); do
             ETCD_TOTAL=$((ETCD_TOTAL + 1))
-            if ETCDCTL_API=3 etcdctl --endpoints="$ep" endpoint health >/dev/null 2>&1; then
+            if ETCDCTL_API=3 etcdctl $ETCDCTL_TLS_ARGS --endpoints="$ep" endpoint health >/dev/null 2>&1; then
               ETCD_UP=$((ETCD_UP + 1))
             fi
           done
