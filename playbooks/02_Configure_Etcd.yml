@@ -132,7 +132,7 @@
 
     - name: Build ETCD client endpoint list (scheme://ip:2379, ...)
       ansible.builtin.set_fact:
-        etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', etcd_scheme ~ '\\1:2379') | join(',') }}"
+        etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', etcd_scheme ~ '://\\1:2379') | join(',') }}"
 
     - name: Display ETCD cluster plan
       ansible.builtin.debug:

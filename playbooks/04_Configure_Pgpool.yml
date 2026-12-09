@@ -106,12 +106,20 @@
             update_cache: yes
       when: ansible_os_family == "Debian"
 
-    - name: Install Pgpool-II (Debian/Ubuntu) — pinned to PGDG 4.7.x
+    - name: Install Pgpool-II (Debian/Ubuntu) — from PGDG only
+      vars:
+        # Optional exact-version pin for reproducible deployments. Empty
+        # (default) = the newest 4.7.x in PGDG. NOTE: Percona's ppg-16 repo
+        # also ships pgpool packages with a higher epoch; default_release
+        # below forces a consistent PGDG set and avoids the mixed-repo
+        # "held broken packages" conflict.
+        pgpool2_pin_suffix: "{{ ('=' ~ pgpool2_pgdg_pin) if (pgpool2_pgdg_pin | default('')) else '' }}"
       apt:
         name:
-        - "pgpool2=4.7.2-1.pgdg{{ ansible_distribution_major_version }}+1"
-        - "libpgpoolpcp3=4.7.2-1.pgdg{{ ansible_distribution_major_version }}+1"
-        - "postgresql-{{ pg_version }}-pgpool2=4.7.2-1.pgdg{{ ansible_distribution_major_version }}+1"
+        - "pgpool2{{ pgpool2_pin_suffix }}"
+        - "libpgpoolpcp3{{ pgpool2_pin_suffix }}"
+        - "postgresql-{{ pg_version }}-pgpool2{{ pgpool2_pin_suffix }}"
+        default_release: "{{ ansible_distribution_release }}-pgdg"
         state: present
         update_cache: yes
       when: ansible_os_family == "Debian"
@@ -193,6 +201,8 @@
         - name: Create pgpool_admin user - SQL file
           ansible.builtin.copy:
             dest: /tmp/pgpool_admin.sql
+            owner: postgres
+            group: postgres
             mode: '0600'   # AUDIT H5: contains superuser passwords
             content: |
               DO $body$
@@ -217,6 +227,8 @@
         - name: Create pcp user (for PCP commands) - SQL file
           ansible.builtin.copy:
             dest: /tmp/pcp_user.sql
+            owner: postgres
+            group: postgres
             mode: '0600'   # AUDIT H5: contains superuser passwords
             content: |
               DO $body$
@@ -241,6 +253,8 @@
         - name: Create health check user (pgpool) - SQL file
           ansible.builtin.copy:
             dest: /tmp/health_check_user.sql
+            owner: postgres
+            group: postgres
             mode: '0600'   # AUDIT H5: contains superuser passwords
             content: |
               DO $body$
@@ -369,6 +383,8 @@
       changed_when: false
       run_once: true
       delegate_to: "{{ groups['pg_nodes'][0] }}"
+      args:
+        executable: /bin/bash
 
     - name: Distribute the resolved watchdog auth key to all nodes
       ansible.builtin.set_fact:

@@ -86,6 +86,8 @@
     - name: Create the PgBouncer auth-query user and function (SQL file)
       ansible.builtin.copy:
         dest: /tmp/pgbouncer_auth.sql
+        owner: postgres
+        group: postgres
         mode: '0600'   # contains a password
         content: |
           DO $body$
@@ -170,6 +172,16 @@
         mode: '0700'
       loop: "{{ pgbouncer_instances }}"
 
+    - name: Deploy the PgBouncer userlist (auth-query bootstrap credentials)
+      ansible.builtin.copy:
+        dest: "{{ pgbouncer_conf_dir }}/userlist.txt"
+        owner: postgres
+        group: postgres
+        mode: '0600'
+        content: |
+          "{{ pgbouncer_auth_user }}" "{{ pgbouncer_auth_password }}"
+      notify: restart pgbouncer fleet
+
     - name: Render the per-instance PgBouncer configs
       ansible.builtin.copy:
         dest: "{{ pgbouncer_conf_dir }}/pgbouncer-{{ item.fleet }}-{{ item.id }}.ini"
@@ -194,11 +206,17 @@
           peer_id = {{ item.id }}
           unix_socket_dir = {{ pgbouncer_run_dir }}/{{ item.fleet }}-{{ item.id }}
           pidfile = {{ pgbouncer_run_dir }}/{{ item.fleet }}-{{ item.id }}/pgbouncer.pid
-          logfile = syslog
+          # Log to syslog (logfile is a file path, not a keyword)
+          syslog = 1
+          syslog_facility = daemon
 
           # Auth: no plaintext password file - ask PostgreSQL via auth_query.
           auth_type = scram-sha-256
+          # auth_query needs its own credentials to bootstrap: the auth user's
+          # password lives in userlist.txt (0600, postgres-owned).
+          auth_file = {{ pgbouncer_conf_dir }}/userlist.txt
           auth_user = {{ pgbouncer_auth_user }}
+          auth_dbname = postgres
           auth_query = SELECT usename, passwd FROM pgbouncer.get_auth($1)
           admin_users = {{ pgbouncer_admin_users | default('postgres') }}
 
@@ -231,6 +249,7 @@
           {{ sibling.id }} = host={{ pgbouncer_run_dir }}/{{ item.fleet }}-{{ sibling.id }}
           {% endfor %}
       loop: "{{ pgbouncer_instances }}"
+      notify: restart pgbouncer fleet
 
     - name: Deploy the PgBouncer systemd template unit (hardened)
       ansible.builtin.copy:
@@ -263,6 +282,13 @@
           [Install]
           WantedBy=multi-user.target
 
+    - name: Disable the distro's default PgBouncer service (the fleet replaces it)
+      ansible.builtin.systemd:
+        name: pgbouncer
+        enabled: no
+        state: stopped
+      failed_when: false
+
     - name: Reload systemd
       ansible.builtin.systemd:
         daemon_reload: yes
@@ -294,6 +320,7 @@
         mode: '0640'
         owner: haproxy
         group: haproxy
+        # restart is handled by the flush_handlers below
         content: |
           global
             maxconn {{ sz_haproxy_maxconn }}
@@ -324,7 +351,10 @@
           # honours lag= (documented for /replica and /async).
           listen pg_readonly
             bind *:5001
-            balance leastconn
+            # roundrobin (not leastconn): pooled client connections are
+            # long-lived, so the balancer only sees new connections - round
+            # robin spreads them deterministically across all 3 nodes.
+            balance roundrobin
             option httpchk GET /read-only
             http-check expect status 200
             default-server inter 1s fall 2 rise 2 on-marked-down shutdown-sessions {{ haproxy_check_tls }}port 8008
@@ -342,6 +372,13 @@
           {% for host in groups['pg_nodes'] %}
             server {{ host }} {{ hostvars[host]['ansible_host'] }}:6433 check
           {% endfor %}
+      notify: restart haproxy
+
+    - name: Create the HAProxy systemd override directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/haproxy.service.d
+        state: directory
+        mode: '0755'
 
     - name: Deploy the HAProxy systemd override (hardened)
       ansible.builtin.copy:
@@ -384,6 +421,8 @@
       changed_when: false
       run_once: true
       delegate_to: "{{ groups['pg_nodes'][0] }}"
+      args:
+        executable: /bin/bash
 
     - name: Distribute the resolved VRRP auth pass
       ansible.builtin.set_fact:
@@ -400,7 +439,7 @@
           # {{ vip_address | default('192.168.122.200') }}; this stack serves
           # {{ haproxy_vip_address | default('192.168.122.201') }} until cutover.
           vrrp_script chk_haproxy {
-              script "pidof haproxy"
+              script "/usr/bin/pgrep -x haproxy"
               interval 2
               fall 2
               rise 2
@@ -422,6 +461,7 @@
                   chk_haproxy
               }
           }
+      notify: restart keepalived
 
     - name: Enable and start keepalived
       ansible.builtin.systemd:
@@ -429,6 +469,10 @@
         enabled: yes
         state: started
         daemon_reload: yes
+
+    # Apply any rendered config changes before verification.
+    - name: Flush handlers (apply config changes)
+      ansible.builtin.meta: flush_handlers
 
     # ============================================================
     # 4. VERIFY
@@ -449,7 +493,7 @@
       ansible.builtin.shell: |
         for fleet in txn sess; do
           for i in $(seq 1 {{ sz_pgb_instances }}); do
-            OUT=$(su - postgres -c "psql -h 127.0.0.1 -p $([ $fleet = txn ] && echo 6432 || echo 6433) -U {{ pgbouncer_admin_users | default('postgres') }} pgbouncer -qAt -c 'SHOW CONFIG' 2>/dev/null" | grep -E "^max_packet_size\|" | awk -F'|' '{print $3}')
+            OUT=$(PGPASSWORD='{{ postgres_password }}' psql -h 127.0.0.1 -p $([ $fleet = txn ] && echo 6432 || echo 6433) -U {{ pgbouncer_admin_users | default('postgres') }} pgbouncer -qAt -c 'SHOW CONFIG' 2>/dev/null | grep -E "^max_packet_size\|" | awk -F'|' '{print $2}')
             [ "$OUT" = "{{ pgbouncer_max_packet_size | default(268435456) }}" ] || { echo "max_packet_size on $fleet-$i is '$OUT', expected {{ pgbouncer_max_packet_size | default(268435456) }}"; exit 1; }
           done
         done
@@ -466,3 +510,20 @@
           - "VIP: {{ haproxy_vip_address | default('192.168.122.201') }} (keepalived, tracks HAProxy)"
           - "pgpool still serves {{ vip_address | default('192.168.122.200') }} - mirror traffic, then cut over app-by-app (roadmap R2)."
       run_once: true
+
+  handlers:
+    - name: restart haproxy
+      ansible.builtin.systemd:
+        name: haproxy
+        state: restarted
+
+    - name: restart keepalived
+      ansible.builtin.systemd:
+        name: keepalived
+        state: restarted
+
+    - name: restart pgbouncer fleet
+      ansible.builtin.systemd:
+        name: "pgbouncer@{{ item.fleet }}-{{ item.id }}"
+        state: restarted
+      loop: "{{ pgbouncer_instances }}"

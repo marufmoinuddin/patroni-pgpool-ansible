@@ -167,7 +167,7 @@
         conf: "{{ lookup('file', '/tmp/al_keepalived.conf') }}"
       ansible.builtin.assert:
         that:
-          - "'script \"pidof haproxy\"' in conf"
+          - "'script \"/usr/bin/pgrep -x haproxy\"' in conf"
           - "'priority 100' in conf"          # db1 (first node)
           - "'auth_pass aabb1122' in conf"
           - "'192.168.122.201/24' in conf"    # the SECOND VIP, not pgpool's .200

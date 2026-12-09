@@ -435,6 +435,14 @@
           {%- endfor -%}
           {{ rules }}
 
+    # blockinfile double-processes backslashes in its `block` parameter
+    # (a Jinja `\1`/`\n` inside the block renders literally). Rendering
+    # the formatted lines HERE - where escaping is correct - and inserting
+    # the finished string keeps the pg_hba list indented and valid.
+    - name: Pre-render the pg_hba YAML block for the config file
+      set_fact:
+        pg_hba_bootstrap_block: "{{ pg_hba_bootstrap | map('regex_replace', '^(.*)$', '    - \"\\1\"') | join('\n') }}"
+
     - name: Create Patroni configuration file
       ansible.builtin.blockinfile:
         path: "/etc/patroni/patroni.yml"
@@ -613,7 +621,7 @@
               # because Ansible's templar concatenates the whitespace
               # preceding a Jinja loop tag into every iteration, which
               # breaks list indentation.)
-          {{ pg_hba_bootstrap | map('regex_replace', '^(.*)$', '    - "\\1"') | join('\n') }}
+          {{ pg_hba_bootstrap_block }}
 
             users:
                 admin:

@@ -196,6 +196,12 @@ heartbeat_port: 9694
 # re-runs (playbooks/04_Configure_Pgpool.yml). Set a value only to pin it yourself.
 watchdog_authkey: ""
 
+# --- pgpool-II (Debian/Ubuntu, PGDG) ---
+# Optional exact-version pin for reproducible deploys, e.g.
+# "4.7.3-2.pgdg12+1". Empty = newest 4.7.x from PGDG (recommended unless
+# you mirror the repo; PGDG drops older point releases).
+pgpool2_pgdg_pin: ""
+
 # --- PostgreSQL Version ---
 pg_version: "16"
 
