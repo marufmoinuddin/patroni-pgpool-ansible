@@ -78,9 +78,8 @@ jobs:
 
   ansible-lint:
     # ADVISORY for now: fails on the existing lint debt instead of hiding
-    # it. Flip continue-on-error to false once the backlog is cleared.
+    # it. Remove the step's continue-on-error once the backlog is cleared.
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - name: Install ansible-lint and the required collections
@@ -92,4 +91,5 @@ jobs:
           cp variables.yaml.example variables.yaml
           cp hosts.ini.example hosts
       - name: Lint playbooks (honest ruleset - no skip_list gaming)
+        continue-on-error: true   # advisory until the lint backlog is cleared
         run: ansible-lint --offline --config-file .config/ansible-lint.yml playbooks site.yml

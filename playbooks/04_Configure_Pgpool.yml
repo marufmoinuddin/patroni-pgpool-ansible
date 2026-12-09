@@ -116,9 +116,9 @@
         pgpool2_pin_suffix: "{{ ('=' ~ pgpool2_pgdg_pin) if (pgpool2_pgdg_pin | default('')) else '' }}"
       apt:
         name:
-        - "pgpool2{{ pgpool2_pin_suffix }}"
-        - "libpgpoolpcp3{{ pgpool2_pin_suffix }}"
-        - "postgresql-{{ pg_version }}-pgpool2{{ pgpool2_pin_suffix }}"
+          - "pgpool2{{ pgpool2_pin_suffix }}"
+          - "libpgpoolpcp3{{ pgpool2_pin_suffix }}"
+          - "postgresql-{{ pg_version }}-pgpool2{{ pgpool2_pin_suffix }}"
         default_release: "{{ ansible_distribution_release }}-pgdg"
         state: present
         update_cache: yes

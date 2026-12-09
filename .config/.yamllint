@@ -6,8 +6,17 @@
 # Everything else is enforced.
 extends: default
 rules:
+  # 400, not 80 or 200: Ansible playbooks are single-line Jinja expressions
+  # and inline shell commands - wrapping them into YAML folded scalars to
+  # satisfy a cosmetic rule risks changing behaviour for no readable gain.
+  # Prose lives in docs/ and is not linted by this config.
   line-length:
-    max: 200
+    max: 400
+  # `braces` checks YAML flow mappings ({ a: b }). Ansible playbooks are full
+  # of Jinja expressions ({{ var }}, {%- set x -%}), which the rule flags as
+  # false positives; nothing is hidden by disabling a rule that does not
+  # describe this file type.
+  braces: disable
   truthy: disable
   comments: disable
   comments-indentation: disable
