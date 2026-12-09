@@ -28,12 +28,15 @@
       when: ansible_os_family == "RedHat"
 
     # ============================================================
-    # RESILIENCE: dcs_namespace alias + etcd member resolution.
-    # `dcs_namespace` was previously UNDEFINED (variables.yaml only ships
-    # patroni_namespace) - patroni.yml rendered `dcs_namespace: ` empty and the
-    # etcd cleanup keys were wrong. Also, Patroni must talk to ALL etcd
-    # endpoints (dedicated witness group if configured, else co-located
-    # pg_nodes) so DCS access survives a local etcd failure.
+    # DCS namespace + etcd member resolution. `dcs_namespace` is our
+    # variable (defaults to patroni_namespace); it is rendered into
+    # patroni.yml as the REAL Patroni `namespace:` key (AUDIT C3: the old
+    # `dcs_namespace:` key was ignored by Patroni, so DCS keys lived under
+    # the default /service/<scope> while the cleanup loop deleted
+    # /<namespace>/<scope> - a no-op. Clusters bootstrapped before this
+    # fix have their keys under /service/<scope>.) Patroni must also talk
+    # to ALL etcd endpoints (dedicated witness group if configured, else
+    # co-located pg_nodes) so DCS access survives a local etcd failure.
     # ============================================================
     - name: Resolve dcs_namespace alias and etcd member hosts
       set_fact:
@@ -185,117 +188,150 @@
           - "Service: {{ pg_service }}"
 
     # Enhanced Cleanup Section
-    - name: Stop all related services
-      ansible.builtin.systemd:
-        name: "{{ item }}"
-        state: stopped
-        enabled: false
-      loop:
-        - patroni
-        - "{{ pg_service }}"
-      ignore_errors: true
-
-    - name: Remove the PostgreSQL cluster (Debian/Ubuntu - pg_dropcluster)
-      ansible.builtin.shell: |
-        sudo pg_dropcluster {{ pg_version }} "{{ patroni_scope }}"
-      ignore_errors: true
-      when: ansible_os_family == "Debian"
-
-    - name: Remove the PostgreSQL cluster (RHEL/CentOS - remove data dir)
-      ansible.builtin.file:
-        path: "{{ data_dir }}"
-        state: absent
-        force: yes
-      ignore_errors: true
-      when: ansible_os_family == "RedHat"
-
-    # PostgreSQL Initialization - ONLY ON PRIMARY
-    - name: Create PostgreSQL cluster using pg_createcluster on primary node only (Debian/Ubuntu)
-      ansible.builtin.command: sudo pg_createcluster {{ pg_version }} {{ patroni_scope }} -d {{ data_dir }}
-      when: ansible_os_family == "Debian" and is_primary
-
-    # Stop the PostgreSQL cluster
-    - name: Stop the PostgreSQL cluster (Debian/Ubuntu)
-      ansible.builtin.shell: |
-        sudo /usr/bin/pg_ctlcluster "{{ pg_version }}-{{ patroni_scope }}" stop
-      ignore_errors: true
-      when: ansible_os_family == "Debian"
-
-    - name: Stop the PostgreSQL cluster (RHEL/CentOS)
-      ansible.builtin.systemd:
-        name: "{{ pg_service }}"
-        state: stopped
-      ignore_errors: true
-      when: ansible_os_family == "RedHat"
-
-    - name: Remove all configuration and data files
-      ansible.builtin.file:
+    # ============================================================
+    # AUDIT C2: 03 is a BOOTSTRAP playbook - everything between here and
+    # "Create required directories" destroys the existing cluster (services,
+    # data directories, DCS keys). It only runs with fresh_install: true.
+    # Without the flag, an existing cluster makes the run fail fast instead
+    # of being silently destroyed; a genuinely fresh VM proceeds normally.
+    # ============================================================
+    - name: Detect an existing Patroni installation
+      ansible.builtin.stat:
         path: "{{ item }}"
-        state: absent
-        force: yes
       loop:
         - /etc/patroni/patroni.yml
-        - /etc/patroni/patroni.yaml
-        - /etc/systemd/system/patroni.service
-        - "{{ data_dir }}"
-        - "{{ base_data_dir }}"
-        - /postgres/pgbackup/*
-        - /var/lib/postgresql/12/*
-        - /var/run/postgresql/*
-      ignore_errors: yes
+        - "{{ data_dir }}/PG_VERSION"
+      register: existing_install
 
-    - name: Ensure data directory is empty
-      ansible.builtin.stat:
-        path: "{{ data_dir }}"
-      register: data_dir_stat
+    - name: Refuse to re-bootstrap over an existing cluster without fresh_install
+      ansible.builtin.fail:
+        msg: >-
+          An existing Patroni installation was detected on {{ inventory_hostname }}
+          (patroni.yml or a populated data directory). 03_Configure_Patroni.yml is a
+          bootstrap playbook: re-running it destroys the cluster. Set fresh_install:
+          true in variables.yaml to intentionally rebuild, or apply configuration
+          changes through the Patroni DCS instead (patronictl edit-config /
+          08_Apply_Sizing.yml).
+      when: >
+        (not (fresh_install | default(false) | bool))
+        and (existing_install.results | selectattr('stat.exists', 'equalto', true) | list | length > 0)
 
-    - name: Remove data directory if it exists
-      ansible.builtin.command: rm -rf {{ data_dir }}
-      when: data_dir_stat.stat.exists
-
-    # Enhanced ETCD Cleanup
-    - name: Perform complete ETCD cleanup
-      ansible.builtin.shell: |
-        ETCD_TLS_ARGS=""
-        {% if etcd_tls | default(false) | bool %}
-        ETCD_TLS_ARGS="--cacert={{ etcd_ca_cert | default('/etc/etcd/tls/ca.crt') }} --cert={{ etcd_client_cert | default('/etc/etcd/tls/client.crt') }} --key={{ etcd_client_key | default('/etc/etcd/tls/client.key') }}"
-        {% endif %}
-        for key in \
-          "/{{ dcs_namespace }}/{{ patroni_scope }}" \
-          "/{{ dcs_namespace }}/{{ patroni_scope }}/leader" \
-          "/{{ dcs_namespace }}/{{ patroni_scope }}/system_id" \
-          "/{{ dcs_namespace }}/{{ patroni_scope }}/initialize" \
-          "/{{ dcs_namespace }}/{{ patroni_scope }}/members" \
-          "/{{ dcs_namespace }}/{{ patroni_scope }}/config"
-        do
-          /usr/bin/etcdctl --endpoints="{{ etcdctl_endpoints }}" $ETCD_TLS_ARGS del "$key" --prefix
-        done
-      ignore_errors: yes
-
-    # Verification of Cleanup
-    - name: Verify cleanup
+    # AUDIT C2: destructive cleanup - only on explicit fresh_install.
+    - name: Destroy the existing cluster state (only on explicit fresh_install)
+      when: fresh_install | default(false) | bool
       block:
-        - name: Check data directory is empty
+
+        - name: Stop all related services
+          ansible.builtin.systemd:
+            name: "{{ item }}"
+            state: stopped
+            enabled: false
+          loop:
+            - patroni
+            - "{{ pg_service }}"
+          ignore_errors: true
+
+        - name: Remove the PostgreSQL cluster (Debian/Ubuntu - pg_dropcluster)
+          ansible.builtin.shell: |
+            sudo pg_dropcluster {{ pg_version }} "{{ patroni_scope }}"
+          ignore_errors: true
+          when: ansible_os_family == "Debian"
+
+        - name: Remove the PostgreSQL cluster (RHEL/CentOS - remove data dir)
+          ansible.builtin.file:
+            path: "{{ data_dir }}"
+            state: absent
+            force: yes
+          ignore_errors: true
+          when: ansible_os_family == "RedHat"
+
+        # PostgreSQL Initialization - ONLY ON PRIMARY
+        - name: Create PostgreSQL cluster using pg_createcluster on primary node only (Debian/Ubuntu)
+          ansible.builtin.command: sudo pg_createcluster {{ pg_version }} {{ patroni_scope }} -d {{ data_dir }}
+          when: ansible_os_family == "Debian" and is_primary
+
+        # Stop the PostgreSQL cluster
+        - name: Stop the PostgreSQL cluster (Debian/Ubuntu)
+          ansible.builtin.shell: |
+            sudo /usr/bin/pg_ctlcluster "{{ pg_version }}-{{ patroni_scope }}" stop
+          ignore_errors: true
+          when: ansible_os_family == "Debian"
+
+        - name: Stop the PostgreSQL cluster (RHEL/CentOS)
+          ansible.builtin.systemd:
+            name: "{{ pg_service }}"
+            state: stopped
+          ignore_errors: true
+          when: ansible_os_family == "RedHat"
+
+        - name: Remove all configuration and data files
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+            force: yes
+          loop:
+            - /etc/patroni/patroni.yml
+            - /etc/patroni/patroni.yaml
+            - /etc/systemd/system/patroni.service
+            - "{{ data_dir }}"
+            - "{{ base_data_dir }}"
+            - /postgres/pgbackup/*
+            - /var/lib/postgresql/12/*
+            - /var/run/postgresql/*
+          ignore_errors: yes
+
+        - name: Ensure data directory is empty
           ansible.builtin.stat:
             path: "{{ data_dir }}"
           register: data_dir_stat
 
-        - name: Check ETCD keys
-          ansible.builtin.shell: "etcdctl {% if etcd_tls | default(false) | bool %}--cacert={{ etcd_ca_cert | default('/etc/etcd/tls/ca.crt') }} --cert={{ etcd_client_cert | default('/etc/etcd/tls/client.crt') }} --key={{ etcd_client_key | default('/etc/etcd/tls/client.key') }}{% endif %} --endpoints='{{ etcdctl_endpoints }}' get '/{{ dcs_namespace }}/{{ scope }}' --prefix | wc -l"
-          register: etcd_keys
+        - name: Remove data directory if it exists
+          ansible.builtin.command: rm -rf {{ data_dir }}
+          when: data_dir_stat.stat.exists
+
+        # Enhanced ETCD Cleanup
+        - name: Perform complete ETCD cleanup
+          ansible.builtin.shell: |
+            ETCD_TLS_ARGS=""
+            {% if etcd_tls | default(false) | bool %}
+            ETCD_TLS_ARGS="--cacert={{ etcd_ca_cert | default('/etc/etcd/tls/ca.crt') }} --cert={{ etcd_client_cert | default('/etc/etcd/tls/client.crt') }} --key={{ etcd_client_key | default('/etc/etcd/tls/client.key') }}"
+            {% endif %}
+            for key in \
+              "/{{ dcs_namespace }}/{{ patroni_scope }}" \
+              "/{{ dcs_namespace }}/{{ patroni_scope }}/leader" \
+              "/{{ dcs_namespace }}/{{ patroni_scope }}/system_id" \
+              "/{{ dcs_namespace }}/{{ patroni_scope }}/initialize" \
+              "/{{ dcs_namespace }}/{{ patroni_scope }}/members" \
+              "/{{ dcs_namespace }}/{{ patroni_scope }}/config"
+            do
+              /usr/bin/etcdctl --endpoints="{{ etcdctl_endpoints }}" $ETCD_TLS_ARGS del "$key" --prefix
+            done
           ignore_errors: yes
 
-        - name: Display cleanup status
-          ansible.builtin.debug:
-            msg:
-              - "Data directory exists: {{ data_dir_stat.stat.exists }}"
-              - "ETCD keys found: {{ etcd_keys.stdout | default('0') | int }}"
+        # Verification of Cleanup
+        - name: Verify cleanup
+          block:
+            - name: Check data directory is empty
+              ansible.builtin.stat:
+                path: "{{ data_dir }}"
+              register: data_dir_stat
 
-    - name: Wait for cleanup to settle
-      ansible.builtin.pause:
-        seconds: 10
+            - name: Check ETCD keys
+              ansible.builtin.shell: "etcdctl {% if etcd_tls | default(false) | bool %}--cacert={{ etcd_ca_cert | default('/etc/etcd/tls/ca.crt') }} --cert={{ etcd_client_cert | default('/etc/etcd/tls/client.crt') }} --key={{ etcd_client_key | default('/etc/etcd/tls/client.key') }}{% endif %} --endpoints='{{ etcdctl_endpoints }}' get '/{{ dcs_namespace }}/{{ scope }}' --prefix | wc -l"
+              register: etcd_keys
+              ignore_errors: yes
 
-    # Directory Setup
+            - name: Display cleanup status
+              ansible.builtin.debug:
+                msg:
+                  - "Data directory exists: {{ data_dir_stat.stat.exists }}"
+                  - "ETCD keys found: {{ etcd_keys.stdout | default('0') | int }}"
+
+        - name: Wait for cleanup to settle
+          ansible.builtin.pause:
+            seconds: 10
+
+        # Directory Setup
     - name: Create required directories
       ansible.builtin.file:
         path: "{{ item.path }}"
@@ -403,11 +439,16 @@
       ansible.builtin.blockinfile:
         path: "/etc/patroni/patroni.yml"
         create: yes
-        mode: '0644'
+        mode: '0600'
         owner: postgres
         group: postgres
         block: |
-          dcs_namespace: {{ dcs_namespace }}
+          # AUDIT C3: the real Patroni key is `namespace` (default /service).
+          # The previous `dcs_namespace:` key was silently ignored, so DCS keys
+          # lived under /service/<scope> while the cleanup loop deleted
+          # /<namespace>/<scope> - a no-op that wedged re-bootstraps. Rendering
+          # the real key makes the layout match the cleanup path below.
+          namespace: /{{ dcs_namespace }}
           scope: {{ scope }}
           name: {{ node_name }}
 

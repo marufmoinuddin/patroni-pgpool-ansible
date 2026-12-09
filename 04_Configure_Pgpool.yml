@@ -193,6 +193,7 @@
         - name: Create pgpool_admin user - SQL file
           ansible.builtin.copy:
             dest: /tmp/pgpool_admin.sql
+            mode: '0600'   # AUDIT H5: contains superuser passwords
             content: |
               DO $body$
               BEGIN
@@ -216,6 +217,7 @@
         - name: Create pcp user (for PCP commands) - SQL file
           ansible.builtin.copy:
             dest: /tmp/pcp_user.sql
+            mode: '0600'   # AUDIT H5: contains superuser passwords
             content: |
               DO $body$
               BEGIN
@@ -239,6 +241,7 @@
         - name: Create health check user (pgpool) - SQL file
           ansible.builtin.copy:
             dest: /tmp/health_check_user.sql
+            mode: '0600'   # AUDIT H5: contains superuser passwords
             content: |
               DO $body$
               BEGIN
@@ -249,6 +252,11 @@
                 END IF;
               END
               $body$;
+              -- AUDIT H9: pgpool's sr_check reads pg_stat_replication to
+              -- measure replica lag (delay_threshold). pgpool docs require the
+              -- sr_check user to be a superuser or in pg_monitor; without the
+              -- grant lag is unmeasurable and reads route to stale replicas.
+              GRANT pg_monitor TO {{ health_check_user }};
           delegate_to: "{{ patroni_leader }}"
           run_once: true
 
@@ -258,6 +266,19 @@
           delegate_to: "{{ patroni_leader }}"
           run_once: true
           ignore_errors: true
+
+        # AUDIT H5: the SQL files above contain superuser passwords - never
+        # leave them on disk.
+        - name: Remove the temporary SQL files
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /tmp/pgpool_admin.sql
+            - /tmp/pcp_user.sql
+            - /tmp/health_check_user.sql
+          delegate_to: "{{ patroni_leader }}"
+          run_once: true
       when: is_first_node
 
     # ============================================================
@@ -329,12 +350,37 @@
     # ============================================================
     # 4. CONFIGURE PGROOL-II (pgpool.conf) - ALL INLINE
     # ============================================================
+    # ============================================================
+    # AUDIT M1: an empty wd_authkey disables watchdog/heartbeat
+    # authentication - an on-segment attacker can spoof peer heartbeats.
+    # If watchdog_authkey is unset, reuse the key already deployed in
+    # pgpool.conf (persisting across re-runs) or generate a strong one.
+    # ============================================================
+    - name: Read or generate the shared watchdog auth key (first node)
+      ansible.builtin.shell: |
+        set -o pipefail
+        CFG="{{ pgpool_conf_dir }}/pgpool.conf"
+        if [ -f "$CFG" ]; then
+          KEY=$(grep -E "^\s*wd_authkey\s*=" "$CFG" | head -1 | sed "s/^[^']*'//; s/'\s*$//")
+          if [ -n "$KEY" ]; then echo "$KEY"; exit 0; fi
+        fi
+        openssl rand -hex 16
+      register: wd_authkey_lookup
+      changed_when: false
+      run_once: true
+      delegate_to: "{{ groups['pg_nodes'][0] }}"
+
+    - name: Distribute the resolved watchdog auth key to all nodes
+      ansible.builtin.set_fact:
+        wd_authkey_resolved: "{{ (watchdog_authkey | default('')) if (watchdog_authkey | default('') | length > 0) else (hostvars[groups['pg_nodes'][0]]['wd_authkey_lookup'].stdout | trim) }}"
+
     - name: Configure pgpool.conf
       copy:
         dest: "{{ pgpool_conf_dir }}/pgpool.conf"
         owner: postgres
         group: postgres
-        mode: '0644'
+        # AUDIT H5: contains inline health_check/sr_check passwords
+        mode: '0640'
         content: |
           # ============================================================
           # Pgpool-II Configuration for PostgreSQL {{ pg_version }} + Patroni
@@ -382,10 +428,13 @@
           allow_sql_comments = off
 
           # ----------------------------------------------------------------------
-          # MASTER/SLAVE MODE (Streaming Replication with Patroni)
+          # STREAMING REPLICATION CLUSTERING (with Patroni)
+          # AUDIT H3: master_slave_mode / master_slave_sub_mode were removed in
+          # pgpool-II 4.2 (unified into backend_clustering_mode) and are silently
+          # ignored by 4.7 - the cluster only streamed because the compiled
+          # default happens to be streaming_replication. Set it explicitly.
           # ----------------------------------------------------------------------
-          master_slave_mode = on
-          master_slave_sub_mode = 'stream'
+          backend_clustering_mode = streaming_replication
 
           # Health check configuration
           health_check_period = 5
@@ -435,14 +484,18 @@
           {% endfor %}
           # Local node priority + auth key (single params, not indexed)
           wd_priority = {{ wd_priority_base + (3 - (node_index | int)) }}
-          wd_authkey = '{{ watchdog_authkey | default('') }}'
-          # Exit pgpool if the watchdog loses quorum (prevents split-brain VIP)
-          wd_quorum_exit = {{ pgpool_wd_quorum_exit | default('on') }}
+          wd_authkey = '{{ wd_authkey_resolved }}'
+          # AUDIT H3: wd_quorum_exit does not exist in pgpool-II 4.7 (silently
+          # ignored). Split-brain VIP protection comes from the watchdog quorum
+          # itself: a leader that loses quorum resigns the delegate_ip.
           # Heartbeat lifecheck (heartbeat_hostnameN/portN/deviceN - same as 4.7)
           {% for node in groups['pg_nodes'] %}
           heartbeat_hostname{{ loop.index0 }} = '{{ hostvars[node]['ansible_host'] }}'
           heartbeat_port{{ loop.index0 }} = {{ heartbeat_port | default(9694) }}
-          heartbeat_device{{ loop.index0 }} = '{{ vip_interface }}'
+          # AUDIT H4: SO_BINDTODEVICE needs euid=0; pgpool2 runs as postgres on
+          # Debian, so leave the device empty (default routing) instead of
+          # failing the bind on every heartbeat.
+          heartbeat_device{{ loop.index0 }} = ''
           {% endfor %}
           # Virtual IP - Debian uses delegate_IP (uppercase IP)
           delegate_IP = '{{ vip }}'
@@ -459,9 +512,10 @@
           {% endfor %}
           # Local node priority + auth key (single params, not indexed, in 4.7)
           wd_priority = {{ wd_priority_base + (3 - (node_index | int)) }}
-          wd_authkey = '{{ watchdog_authkey | default('') }}'
-          # Exit pgpool if the watchdog loses quorum (prevents split-brain VIP)
-          wd_quorum_exit = {{ pgpool_wd_quorum_exit | default('on') }}
+          wd_authkey = '{{ wd_authkey_resolved }}'
+          # AUDIT H3: wd_quorum_exit does not exist in pgpool-II 4.7 (silently
+          # ignored). Split-brain VIP protection comes from the watchdog quorum
+          # itself: a leader that loses quorum resigns the delegate_ip.
           # Heartbeat lifecheck - 4.7 names (heartbeat_port MUST differ from wd_port)
           {% for node in groups['pg_nodes'] %}
           heartbeat_hostname{{ loop.index0 }} = '{{ hostvars[node]['ansible_host'] }}'
@@ -470,11 +524,16 @@
           {% endfor %}
           delegate_ip = '{{ vip }}'
           {% endif %}
+          # AUDIT H4: on Debian/Ubuntu the packaged pgpool2.service runs as
+          # postgres (not root), and `ip addr add` / `arping` require root.
+          # Without the sudo prefix the watchdog can win the election but never
+          # bring the VIP up. The sudoers grant (deployed below) allows exactly
+          # these commands; RHEL keeps running pgpool as root, no sudo needed.
           if_cmd_path = '{{ if_cmd_path }}'
-          if_up_cmd = '{{ if_cmd_path }}/ip addr add {{ vip }}/{{ vip_cidr }} dev {{ vip_interface }} label {{ vip_interface }}:pgpool'
-          if_down_cmd = '{{ if_cmd_path }}/ip addr del {{ vip }}/{{ vip_cidr }} dev {{ vip_interface }}'
+          if_up_cmd = '{{ 'sudo ' if ansible_os_family == 'Debian' }}{{ if_cmd_path }}/ip addr add {{ vip }}/{{ vip_cidr }} dev {{ vip_interface }} label {{ vip_interface }}:pgpool'
+          if_down_cmd = '{{ 'sudo ' if ansible_os_family == 'Debian' }}{{ if_cmd_path }}/ip addr del {{ vip }}/{{ vip_cidr }} dev {{ vip_interface }}'
           arping_path = '{{ arping_path }}'
-          arping_cmd = '{{ arping_path }}/arping -U {{ vip }} -w 1 -I {{ vip_interface }}'
+          arping_cmd = '{{ 'sudo ' if ansible_os_family == 'Debian' }}{{ arping_path }}/arping -U {{ vip }} -w 1 -I {{ vip_interface }}'
 
           # ----------------------------------------------------------------------
           # POOLING SETTINGS (auto-tuned by the sizing algorithm - see
@@ -520,7 +579,11 @@
           # ----------------------------------------------------------------------
           # FAILOVER SETTINGS (unique keys only - do not duplicate keys above)
           # ----------------------------------------------------------------------
-          failover_on_backend_error = on
+          # AUDIT M3: Patroni is the sole failover authority. With 'on', a
+          # transient single-session backend error escalates to a node detach +
+          # failover_command run - noise and availability risk. pgpool should
+          # only reconcile routing; Patroni decides promotions.
+          failover_on_backend_error = off
           search_primary_node_timeout = 10
 
           # ----------------------------------------------------------------------
@@ -814,51 +877,11 @@
     # ============================================================
     # 6. CONFIGURE WATCHDOG - OS-conditional
     # ============================================================
-    # RHEL/CentOS Percona pgpool-II 4.7+: uses separate pgpool_watchdog.conf
-    - name: Configure pgpool_watchdog.conf (RHEL/CentOS only)
-      copy:
-        dest: "{{ pgpool_conf_dir }}/pgpool_watchdog.conf"
-        owner: postgres
-        group: postgres
-        mode: '0644'
-        content: |
-          # ============================================================
-          # Pgpool-II Watchdog Configuration
-          # Generated by Ansible - DO NOT EDIT DIRECTLY
-          # ============================================================
-
-          use_watchdog = on
-          wd_lifecheck_method = heartbeat
-          wd_monitoring_interfaces_list = '{{ vip_interface }}'
-          # Watchdog nodes - indexed tuples, ALL 3 on EVERY node (Pgpool 4.7 format)
-          {% for node in groups['pg_nodes'] %}
-          hostname{{ loop.index0 }} = '{{ hostvars[node]['ansible_host'] }}'
-          wd_port{{ loop.index0 }} = {{ wd_port }}
-          pgpool_port{{ loop.index0 }} = {{ pgpool_port }}
-          {% endfor %}
-          # Local node priority + auth key (single params, not indexed, in 4.7)
-          wd_priority = {{ wd_priority_base + (3 - (node_index | int)) }}
-          wd_authkey = '{{ watchdog_authkey | default('') }}'
-          # Exit pgpool if the watchdog loses quorum (prevents split-brain VIP)
-          wd_quorum_exit = {{ pgpool_wd_quorum_exit | default('on') }}
-
-          # Heartbeat lifecheck - 4.7 names (heartbeat_port MUST differ from wd_port)
-          {% for node in groups['pg_nodes'] %}
-          heartbeat_hostname{{ loop.index0 }} = '{{ hostvars[node]['ansible_host'] }}'
-          heartbeat_port{{ loop.index0 }} = {{ heartbeat_port | default(9694) }}
-          heartbeat_device{{ loop.index0 }} = '{{ vip_interface }}'
-          {% endfor %}
-
-          # Virtual IP (VIP) management
-          delegate_ip = '{{ vip }}'
-          if_cmd_path = '{{ if_cmd_path }}'
-          if_up_cmd = '{{ if_cmd_path }}/ip addr add {{ vip }}/{{ vip_cidr }} dev {{ vip_interface }} label {{ vip_interface }}:pgpool'
-          if_down_cmd = '{{ if_cmd_path }}/ip addr del {{ vip }}/{{ vip_cidr }} dev {{ vip_interface }}'
-          arping_path = '{{ arping_path }}'
-          arping_cmd = '{{ arping_path }}/arping -U {{ vip }} -w 1 -I {{ vip_interface }}'
-      notify: restart pgpool
-      when: ansible_os_family == "RedHat"
-
+    # AUDIT H3: the separate pgpool_watchdog.conf file (RHEL branch) has been
+    # removed - no pgpool-II build reads it (zero hits in the V4_7_STABLE
+    # source, docs and sample config). The watchdog configuration lives
+    # inline in pgpool.conf for BOTH distro families (section 4 above),
+    # which is where pgpool-II 4.7 actually reads it.
     # ============================================================
     # 7. SYSTEMD OVERRIDES (VIP capabilities + fast stop)
     # ============================================================

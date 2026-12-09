@@ -57,21 +57,24 @@
         state: present
       loop: "{{ pg_nodes }}"
 
-    # Purge existing pgBackRest installation
-    - name: Purge existing pgBackRest installation
+    # AUDIT C4: the purge is DESTRUCTIVE and only runs on an explicit
+    # fresh_install. The backup repository (/postgres/pgbackup) is NEVER
+    # deleted by automation - destroying backups must stay a human decision.
+    - name: Purge existing pgBackRest installation (only on explicit fresh_install)
       package:
         name: percona-pgbackrest
         state: absent
+      when: fresh_install | default(false) | bool
       ignore_errors: true
 
-    - name: Remove existing pgBackRest related dirs and files
+    - name: Remove existing pgBackRest config (only on explicit fresh_install)
       file:
         path: "{{ item }}"
         state: absent
       loop:
         - /etc/pgbackrest.conf
         - /etc/systemd/system/pgbackrest.service
-        - /postgres/pgbackup
+      when: fresh_install | default(false) | bool
 
     # Install pgBackRest
     - name: Install pgBackRest (Debian/Ubuntu)
@@ -315,21 +318,24 @@
         state: present
       loop: "{{ groups['pg_nodes'] }}"
 
-    # Purge existing pgBackRest installation
-    - name: Purge existing pgBackRest installation
+    # AUDIT C4: the purge is DESTRUCTIVE and only runs on an explicit
+    # fresh_install. The backup repository (/postgres/pgbackup) is NEVER
+    # deleted by automation - destroying backups must stay a human decision.
+    - name: Purge existing pgBackRest installation (only on explicit fresh_install)
       package:
         name: percona-pgbackrest
         state: absent
+      when: fresh_install | default(false) | bool
       ignore_errors: true
 
-    - name: Remove existing pgBackRest related dirs and files
+    - name: Remove existing pgBackRest config (only on explicit fresh_install)
       file:
         path: "{{ item }}"
         state: absent
       loop:
         - /etc/pgbackrest.conf
         - /etc/systemd/system/pgbackrest.service
-        - /postgres/pgbackup
+      when: fresh_install | default(false) | bool
 
     # Install pgBackRest
     - name: Install pgBackRest (Debian/Ubuntu)
@@ -514,18 +520,27 @@
     # the no-pgBackRest default. Running this play re-enables archiving and swaps
     # the commands for pgbackrest archive-push/archive-get (archive_command under
     # postgresql.parameters, restore_command under postgresql.recovery_conf).
+    # AUDIT M2: these used ignore_errors, so a failed archive enablement
+    # (no archiving, no error surfaced) or a failed restart passed silently.
     - name: Update Patroni configuration for pgBackRest archiving
       command: >
-        patronictl -c {{ patroni_config_file }} edit-config 
+        patronictl -c {{ patroni_config_file }} edit-config
         -s postgresql.parameters.archive_mode=on
         -s postgresql.parameters.archive_command="pgbackrest --stanza={{ scope }} archive-push {{ data_dir }}/pg_wal/%f"
         -s postgresql.recovery_conf.restore_command="timeout 60 pgbackrest --config=/etc/pgbackrest.conf --stanza={{ scope }} archive-get %f %p"
         --force
-      ignore_errors: yes
 
     - name: Restart Patroni service to apply changes
       command: patronictl -c {{ patroni_config_file }} restart {{ scope }} --force
-      ignore_errors: yes
+
+    - name: Verify archiving is enabled after the restart
+      ansible.builtin.shell: |
+        su - postgres -c "psql -p 5432 -qAt -c 'SHOW archive_mode; SHOW archive_command;'" 2>/dev/null || true
+      register: archive_check
+      changed_when: false
+      until: "'on' in archive_check.stdout and 'pgbackrest' in archive_check.stdout"
+      retries: 6
+      delay: 10
 
 - name: Set up SSH Authentication Between PostgreSQL Nodes and pgBackRest Server
   hosts: pg_nodes
@@ -699,3 +714,88 @@
     - name: Print message for backup info
       debug:
         msg: "After the backup is complete, check the backup status manually by running: sudo -iu postgres pgbackrest --stanza={{ scope }} info"
+
+    # ============================================================
+    # AUDIT H10: backups were one-shot with ignore_errors and no
+    # schedule - a corrupted sole full backup meant no restore point.
+    # Deploy systemd timers: weekly full, daily differential, weekly
+    # archive-chain check. Persistent=true catches up after downtime.
+    # ============================================================
+    - name: Deploy pgBackRest backup service units
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item }}"
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=pgBackRest {{ item.split('-')[1] | capitalize }} backup ({{ scope }})
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=oneshot
+          User=postgres
+          ExecStart=/usr/bin/pgbackrest --stanza={{ scope }} --type={{ 'full' if 'full' in item else 'diff' }} backup
+          Nice=10
+          IOSchedulingClass=best-effort
+          IOSchedulingPriority=7
+      loop:
+        - pgbackrest-full.service
+        - pgbackrest-diff.service
+
+    - name: Deploy pgBackRest backup timers
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Schedule pgBackRest {{ item.type }} backups ({{ scope }})
+
+          [Timer]
+          OnCalendar={{ item.calendar }}
+          Persistent=true
+          RandomizedDelaySec=600
+
+          [Install]
+          WantedBy=timers.target
+      loop:
+        - { name: pgbackrest-full.timer, type: full, calendar: "{{ pgbackrest_full_backup_calendar | default('Sun *-*-* 02:00:00') }}" }
+        - { name: pgbackrest-diff.timer, type: diff, calendar: "{{ pgbackrest_diff_backup_calendar | default('*-*-* 02:30:00') }}" }
+
+    - name: Deploy the weekly pgBackRest archive-chain check timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pgbackrest-check.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=pgBackRest archive-chain check ({{ scope }})
+
+          [Service]
+          Type=oneshot
+          User=postgres
+          ExecStart=/usr/bin/pgbackrest --stanza={{ scope }} check
+
+    - name: Deploy the pgBackRest check timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pgbackrest-check.timer
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Schedule the pgBackRest archive-chain check
+
+          [Timer]
+          OnCalendar={{ pgbackrest_check_calendar | default('Mon *-*-* 03:00:00') }}
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: Enable and start the pgBackRest timers
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: yes
+        state: started
+        daemon_reload: yes
+      loop:
+        - pgbackrest-full.timer
+        - pgbackrest-diff.timer
+        - pgbackrest-check.timer

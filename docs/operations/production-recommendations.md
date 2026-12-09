@@ -13,7 +13,7 @@
 7. **Test failover monthly** — run the procedures in [FAILOVER_TESTING.md](../troubleshooting/failover-testing.md) on a schedule. A HA cluster you never test is a false promise.
 8. **Monitor the monitors** — if you re-enable PMM (play 07, disabled by policy), its alerting should include: Patroni node down, etcd quorum lost, replica lag, backup age, VIP owner changes. Without PMM, use playbook 06's `health_alert_command` hook.
 9. **Keep the deployment reproducible** — the whole point of this repo: one `ansible-playbook` run rebuilds the world. Store your customized `hosts` + vars in Git (secrets in Vault).
-10. **Backup the etcd data too** — etcd holds the cluster brain (`/percona_lab/maruf/*`). A full backup strategy includes `etcdctl snapshot save`.
+10. **Backup the etcd data too** — etcd holds the cluster brain. With the current playbooks the keys live under `/<namespace>/<scope>` (e.g. `/percona_lab/maruf/*`); clusters bootstrapped before the `namespace:` fix have them under `/service/<scope>`. Check with `etcdctl get --keys-only --prefix /` and include `etcdctl snapshot save` in the backup strategy.
 
 ---
 

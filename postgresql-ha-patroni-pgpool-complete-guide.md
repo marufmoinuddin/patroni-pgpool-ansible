@@ -338,7 +338,7 @@ Both architectures share the **same Patroni + etcd data plane** — automatic fa
 ### Key differences that matter to a decision-maker
 
 1. **SQL awareness.** pgpool parses queries, so it can route `SELECT` to replicas and `INSERT/UPDATE/DELETE` to the primary **from a single connection string**, blacklist unsafe functions (`nextval`, `setval`, …), and handle `SELECT … FOR UPDATE` correctly. HAProxy cannot see SQL at all — read/write splitting is done **by pool**, which means **the application must use separate connection strings for reads vs. writes**.
-2. **Built-in VIP vs. extra daemon.** pgpool's watchdog elects a leader and floats the VIP with quorum + `wd_quorum_exit` split-brain protection (already hardened in this repo). Option B needs a separate Keepalived — an extra daemon and an extra split-brain surface.
+2. **Built-in VIP vs. extra daemon.** pgpool's watchdog elects a leader and floats the VIP with quorum-gated split-brain protection (a leader that loses quorum resigns the delegate_ip). Option B needs a separate Keepalived — an extra daemon and an extra split-brain surface.
 3. **Active failover signaling.** This repo wires a Patroni `on_role_change` callback that runs `pcp_promote_node` immediately, closing the switchover detection gap to ~3–4 s. HAProxy relies on polling the `:8008` health check (you can script a push, but it's extra work).
 4. **Pooling strength.** PgBouncer is the de-facto standard for extreme concurrency (transaction pooling, thousands of clients). pgpool's pooling is adequate for hundreds to low thousands of connections but not as battle-tested at that scale.
 5. **Component count and ops.** One service per node vs. three; fewer failure modes, less config drift — but pgpool is a heavier, more complex process with a steeper config surface than HAProxy.
@@ -730,7 +730,8 @@ pgpool_port2 = 9999
 wd_priority = 3
 wd_authkey = 'CHANGE_ME_WD_AUTH'
 # Exit pgpool if the watchdog loses quorum (prevents split-brain VIP)
-wd_quorum_exit = on
+# (wd_quorum_exit removed - not a pgpool-II 4.7 parameter; the watchdog
+# leader resigns the delegate_ip when it loses quorum)
 # Heartbeat lifecheck (heartbeat_port MUST differ from wd_port 9000)
 heartbeat_hostname0 = '192.168.122.151'
 heartbeat_port0 = 9694
@@ -1120,7 +1121,7 @@ The default co-located topology tolerates losing **any single host**. Losing **t
 
 ### 6. Watchdog/VIP hard facts
 
-- `wd_quorum_exit = on` (default): a pgpool instance that loses watchdog quorum **exits** rather than serving the VIP alone → no split-brain VIP.
+- ~~`wd_quorum_exit`~~ **removed (audit H3)** — the parameter does not exist in pgpool-II 4.7 and was silently ignored. Split-brain VIP protection comes from the watchdog quorum: a leader that loses quorum **resigns the delegate_ip** rather than serving the VIP alone.
 - The VIP is served by the *watchdog leader*, which is elected independently of the PostgreSQL primary — the VIP may move without a DB failover (and vice versa). If the pgpool process on the VIP-holding node dies, the VIP must move (measured ~50 s blip in one test) — applications should retry connections.
 - `heartbeat_port` (9694) **must differ** from `wd_port` (9000), or watchdog heartbeats collide.
 

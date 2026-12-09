@@ -11,6 +11,14 @@
 # All playbooks include this file via: vars_files: [ "variables.yaml" ]
 # =============================================================================
 
+# --- Deployment safety (AUDIT C1/C2/C4) ---
+# The playbooks are SAFE TO RE-RUN by default: the destructive purge/wipe
+# sections in 01/03/05 only execute when fresh_install is true, and the
+# pgBackRest repository (/postgres/pgbackup) is never deleted by automation.
+# Set fresh_install: true ONLY for an intentional rebuild from scratch - it
+# stops services, deletes data directories and wipes the Patroni DCS keys.
+fresh_install: false
+
 # --- Cluster Identity ---
 patroni_scope: "maruf"
 patroni_namespace: "percona_lab"
@@ -132,16 +140,26 @@ pgbackrest_repo2_s3_bucket: "pg-backups"
 pgbackrest_repo2_s3_region: "us-east-1"
 pgbackrest_repo2_retention_full: 4
 
+# AUDIT H10: scheduled backups (systemd timers on the repo host).
+# OnCalendar syntax; Persistent=true catches up after downtime.
+pgbackrest_full_backup_calendar: "Sun *-*-* 02:00:00"
+pgbackrest_diff_backup_calendar: "*-*-* 02:30:00"
+pgbackrest_check_calendar: "Mon *-*-* 03:00:00"
+
 # --- PMM (Percona Monitoring & Management) ---
 pmm_admin_password: "CHANGE_ME_PMM_ADMIN_PASSWORD"
 pg_pmm_user_password: "CHANGE_ME_PG_PMM_PASSWORD"
 
 # --- Cluster Health Monitoring (06_Configure_Cluster_Health.yml) ---
 # Command executed when the cluster is CRITICAL (etcd quorum lost / no Patroni
-# leader / pgpool watchdog quorum lost). Example:
+# leader / pgpool watchdog quorum lost / replication lag / WAL or disk). Example:
 #   health_alert_command: "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"text\":\"$1\"}' https://hooks.example.com/webhook"
 # The message text is passed as the first argument ($1). Empty disables alerting.
 health_alert_command: ""
+# AUDIT E.56 alert thresholds for the health monitor:
+health_max_lag_sec: 30        # replication lag budget (seconds) on the primary
+health_max_wal_mb: 65536     # pg_wal size before "WAL stuck" alert (MB)
+health_disk_critical_pct: 90  # data filesystem usage before CRITICAL (%)
 # Optional directory where cluster_health.sh drops Prometheus textfile metrics
 # for PMM's node_exporter to scrape. When empty, the script auto-detects the
 # standard PMM textfile directories.
@@ -166,13 +184,9 @@ wd_priority_base: 1
 heartbeat_port: 9694
 
 # Shared watchdog auth key - MUST be identical on all pgpool nodes. Empty
-# disables watchdog authentication (not recommended for production).
+# (default) AUTO-GENERATES a strong key on first deploy and reuses it on
+# re-runs (04_Configure_Pgpool.yml). Set a value only to pin it yourself.
 watchdog_authkey: ""
-
-# Exit pgpool when the watchdog loses quorum. Prevents a split-brain VIP
-# (two pgpool instances serving the VIP). 'on' recommended; 'off' keeps
-# pgpool running without quorum (riskier). Debian pgpool2 4.7 supports it.
-pgpool_wd_quorum_exit: on
 
 # --- PostgreSQL Version ---
 pg_version: "16"

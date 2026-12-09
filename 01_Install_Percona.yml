@@ -49,151 +49,158 @@
   vars_files:
     - variables.yaml
   tasks:
-    - name: Stop and disable Patroni, PostgreSQL, Pgpool services
-      ansible.builtin.systemd:
-        name: "{{ item }}"
-        state: stopped
-        enabled: false
-      loop:
-        - patroni
-        - postgresql-{{ pg_version }}
-        - pgpool
-        - pgpool2
-        - etcd
-      ignore_errors: true
+    # AUDIT C1: the purge below is DESTRUCTIVE (stops services, purges
+    # packages, deletes data/config directories). It only runs when the
+    # operator explicitly sets fresh_install: true in variables.yaml -
+    # re-running site.yml on a live cluster must never destroy it.
+    - name: Purge existing installations (only on explicit fresh_install)
+      when: fresh_install | default(false) | bool
+      block:
+        - name: Stop and disable Patroni, PostgreSQL, Pgpool services
+          ansible.builtin.systemd:
+            name: "{{ item }}"
+            state: stopped
+            enabled: false
+          loop:
+            - patroni
+            - postgresql-{{ pg_version }}
+            - pgpool
+            - pgpool2
+            - etcd
+          ignore_errors: true
 
-    - name: Remove percona-release package and repo sources (Debian/Ubuntu)
-      ansible.builtin.apt:
-        name:
-          - percona-release
-        state: absent
-        purge: yes
-      ignore_errors: true
-      when: ansible_os_family == "Debian"
+        - name: Remove percona-release package and repo sources (Debian/Ubuntu)
+          ansible.builtin.apt:
+            name:
+              - percona-release
+            state: absent
+            purge: yes
+          ignore_errors: true
+          when: ansible_os_family == "Debian"
 
-    - name: Repair broken apt/dpkg state after purge (Debian/Ubuntu)
-      ansible.builtin.shell: |
-        dpkg --configure -a
-        apt-get -y -f install
-        apt-get -y autoremove
-      when: ansible_os_family == "Debian"
-      register: apt_repair
-      changed_when: apt_repair.rc == 0
-      ignore_errors: true
+        - name: Repair broken apt/dpkg state after purge (Debian/Ubuntu)
+          ansible.builtin.shell: |
+            dpkg --configure -a
+            apt-get -y -f install
+            apt-get -y autoremove
+          when: ansible_os_family == "Debian"
+          register: apt_repair
+          changed_when: apt_repair.rc == 0
+          ignore_errors: true
 
-    - name: Remove percona-release source list files (Debian/Ubuntu)
-      ansible.builtin.file:
-        path: "{{ item }}"
-        state: absent
-      loop:
-        - /etc/apt/sources.list.d/percona-release.list
-        - /etc/apt/sources.list.d/percona-release.list.save
-      ignore_errors: true
-      when: ansible_os_family == "Debian"
+        - name: Remove percona-release source list files (Debian/Ubuntu)
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /etc/apt/sources.list.d/percona-release.list
+            - /etc/apt/sources.list.d/percona-release.list.save
+          ignore_errors: true
+          when: ansible_os_family == "Debian"
 
-    - name: Purge Patroni and PostgreSQL packages (Debian/Ubuntu)
-      ansible.builtin.apt:
-        name:
-          - patroni
-          - postgresql-{{ pg_version }}
-          - postgresql-{{ pg_version }}-pgpool2
-          - postgresql-client-{{ pg_version }}
-          - postgresql-common
-          - postgresql-client-common
-          - libpgpool2
-          - percona-patroni
-          - percona-postgresql-{{ pg_version }}
-          - percona-postgresql-client-{{ pg_version }}
-        state: absent
-        purge: yes
-      ignore_errors: true
-      when: ansible_os_family == "Debian"
+        - name: Purge Patroni and PostgreSQL packages (Debian/Ubuntu)
+          ansible.builtin.apt:
+            name:
+              - patroni
+              - postgresql-{{ pg_version }}
+              - postgresql-{{ pg_version }}-pgpool2
+              - postgresql-client-{{ pg_version }}
+              - postgresql-common
+              - postgresql-client-common
+              - libpgpool2
+              - percona-patroni
+              - percona-postgresql-{{ pg_version }}
+              - percona-postgresql-client-{{ pg_version }}
+            state: absent
+            purge: yes
+          ignore_errors: true
+          when: ansible_os_family == "Debian"
 
-    - name: Purge Pgpool packages (Debian/Ubuntu)
-      ansible.builtin.apt:
-        name:
-          - pgpool2
-        state: absent
-        purge: yes
-      ignore_errors: true
-      when: ansible_os_family == "Debian"
+        - name: Purge Pgpool packages (Debian/Ubuntu)
+          ansible.builtin.apt:
+            name:
+              - pgpool2
+            state: absent
+            purge: yes
+          ignore_errors: true
+          when: ansible_os_family == "Debian"
 
-    - name: Purge Patroni and PostgreSQL packages (RHEL/CentOS)
-      ansible.builtin.dnf:
-        name:
-          - patroni
-          - postgresql{{ pg_version }}
-          - postgresql{{ pg_version }}-server
-          - postgresql{{ pg_version }}-contrib
-          - percona-patroni
-          - percona-postgresql{{ pg_version }}-server
-        state: absent
-        disable_gpg_check: true
-      ignore_errors: true
-      when: ansible_os_family == "RedHat"
+        - name: Purge Patroni and PostgreSQL packages (RHEL/CentOS)
+          ansible.builtin.dnf:
+            name:
+              - patroni
+              - postgresql{{ pg_version }}
+              - postgresql{{ pg_version }}-server
+              - postgresql{{ pg_version }}-contrib
+              - percona-patroni
+              - percona-postgresql{{ pg_version }}-server
+            state: absent
+            disable_gpg_check: true
+          ignore_errors: true
+          when: ansible_os_family == "RedHat"
 
-    - name: Purge Pgpool packages (RHEL/CentOS)
-      ansible.builtin.dnf:
-        name:
-          - percona-pgpool-II-pg{{ pg_version }}
-        state: absent
-        disable_gpg_check: true
-      ignore_errors: true
-      when: ansible_os_family == "RedHat"
+        - name: Purge Pgpool packages (RHEL/CentOS)
+          ansible.builtin.dnf:
+            name:
+              - percona-pgpool-II-pg{{ pg_version }}
+            state: absent
+            disable_gpg_check: true
+          ignore_errors: true
+          when: ansible_os_family == "RedHat"
 
-    - name: Remove Patroni data and config directories
-      ansible.builtin.file:
-        path: "{{ item }}"
-        state: absent
-      loop:
-        - /var/lib/patroni
-        - /etc/patroni
-        - /var/log/patroni
-      ignore_errors: true
+        - name: Remove Patroni data and config directories
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /var/lib/patroni
+            - /etc/patroni
+            - /var/log/patroni
+          ignore_errors: true
 
-    - name: Remove PostgreSQL data directories (Debian/Ubuntu)
-      ansible.builtin.file:
-        path: "{{ item }}"
-        state: absent
-      loop:
-        - /var/lib/postgresql/{{ pg_version }}
-        - /var/lib/postgresql/{{ pg_version }}/main
-        - /postgres/data
-        - /etc/postgresql/{{ pg_version }}
-      ignore_errors: true
-      when: ansible_os_family == "Debian"
+        - name: Remove PostgreSQL data directories (Debian/Ubuntu)
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /var/lib/postgresql/{{ pg_version }}
+            - /var/lib/postgresql/{{ pg_version }}/main
+            - /postgres/data
+            - /etc/postgresql/{{ pg_version }}
+          ignore_errors: true
+          when: ansible_os_family == "Debian"
 
-    - name: Remove PostgreSQL data directories (RHEL/CentOS)
-      ansible.builtin.file:
-        path: "{{ item }}"
-        state: absent
-      loop:
-        - /var/lib/pgsql/{{ pg_version }}
-        - /var/lib/pgsql/{{ pg_version }}/data
-        - /var/lib/pgsql/{{ pg_version }}/data/{{ patroni_scope }}
-      ignore_errors: true
-      when: ansible_os_family == "RedHat"
+        - name: Remove PostgreSQL data directories (RHEL/CentOS)
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /var/lib/pgsql/{{ pg_version }}
+            - /var/lib/pgsql/{{ pg_version }}/data
+            - /var/lib/pgsql/{{ pg_version }}/data/{{ patroni_scope }}
+          ignore_errors: true
+          when: ansible_os_family == "RedHat"
 
-    - name: Remove Pgpool config directories
-      ansible.builtin.file:
-        path: "{{ item }}"
-        state: absent
-      loop:
-        - /etc/pgpool2
-        - /etc/pgpool-II
-        - /var/log/pgpool2
-        - /var/log/pgpool
-      ignore_errors: true
+        - name: Remove Pgpool config directories
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /etc/pgpool2
+            - /etc/pgpool-II
+            - /var/log/pgpool2
+            - /var/log/pgpool
+          ignore_errors: true
 
-    - name: Remove pgbackrest directories
-      ansible.builtin.file:
-        path: "{{ item }}"
-        state: absent
-      loop:
-        - /etc/pgbackrest
-        - /var/log/pgbackrest
-        - /var/lib/pgbackrest
-      ignore_errors: true
+        - name: Remove pgbackrest directories
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /etc/pgbackrest
+            - /var/log/pgbackrest
+            - /var/lib/pgbackrest
+          ignore_errors: true
 
 - name: Install Percona Distribution and dependencies on all nodes
   hosts: all

@@ -126,6 +126,29 @@ Raise `pgpool_max_clients` and PostgreSQL `max_connections` follows; shrink the 
 
 ---
 
+## Audit Remediation (2026-12-09)
+
+The [production-focused audit](docs/patroni-pgpool-ansible-audit-2026-12-09.md) found the repository NO-GO for telco production as-is. The validated findings are remediated as follows:
+
+| Audit finding | Remediation |
+|---------------|-------------|
+| **C1/C2/C4** — re-running `site.yml` destroys the cluster and backups | All purge/wipe sections in 01/03/05 are guarded behind `fresh_install: true` (default **false** — re-runs are safe; fresh VMs deploy normally). 03 fails fast with guidance if an existing cluster is detected without the flag. The pgBackRest repository is never deleted by automation. |
+| **C3** — `dcs_namespace` is not a Patroni parameter; DCS cleanup was a no-op | patroni.yml now renders the real `namespace:` key, so DCS keys match the cleanup path. Clusters bootstrapped before the fix keep their keys under `/service/<scope>`. |
+| **H3** — `master_slave_mode`/`master_slave_sub_mode`/`wd_quorum_exit`/`pgpool_watchdog.conf` do not exist in pgpool-II 4.7 | `backend_clustering_mode = streaming_replication` set explicitly; phantom parameters and the dead `pgpool_watchdog.conf` file removed; docs corrected (split-brain VIP protection comes from the watchdog quorum resigning the delegate_ip). |
+| **H4** — Debian VIP never comes up (pgpool runs as postgres; `ip addr add` needs root) | `if_up_cmd`/`if_down_cmd`/`arping_cmd` are sudo-prefixed on Debian (the sudoers grant already existed); `heartbeat_device` left empty when non-root. |
+| **H5** — world-readable secrets | patroni.yml `0600`, pgpool.conf `0640`, password-bearing SQL temp files `0600` and removed after use. |
+| **H9** — sr_check user cannot read `pg_stat_replication` | `GRANT pg_monitor` added to the health-check user creation. |
+| **M1** — watchdog heartbeat unauthenticated | A strong `wd_authkey` is auto-generated on first deploy and reused on re-runs when unset. |
+| **M2** — archive enablement could fail silently | `ignore_errors` removed; `archive_mode`/`archive_command` verified after the restart. |
+| **M3** — transient backend errors escalated to node detach | `failover_on_backend_error = off` (Patroni is the sole failover authority). |
+| **H10** — no scheduled backups | systemd timers: weekly full, daily differential, weekly archive-chain check (all `Persistent=true`). |
+| **E.53** — logs append forever | logrotate (weekly, 8 rotations) for `/var/log/patroni` and pgpool callback logs. |
+| **E.56** — no lag/WAL/disk alerting | The health monitor now checks replication lag, `pg_wal` growth and data-filesystem usage, with thresholds (`health_max_lag_sec`, `health_max_wal_mb`, `health_disk_critical_pct`) and Prometheus metrics. |
+
+Still open (tracked for the next pass): pgpool running as root on RHEL (H6, partially mitigated by the 0600 watchdog device), end-to-end TLS defaults (H1/H2 machinery exists but is opt-in), the access-layer capacity redesign (H7's architectural half — the plan's Phase 3 decision), and the CI/lint baseline (P2).
+
+---
+
 ## License
 
 MIT — Adapted from Percona reference architectures and the community HA patterns for PostgreSQL.

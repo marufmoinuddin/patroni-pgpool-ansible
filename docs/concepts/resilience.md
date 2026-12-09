@@ -30,7 +30,7 @@ To use dedicated witnesses: add an `[etcd_nodes]` group (odd member count) to `h
 ## pgpool Watchdog Hardening
 
 - `heartbeat_port` (default `9694`) is now defined everywhere — it **must differ** from `wd_port` (`9000`) or watchdog heartbeats collide.
-- `wd_quorum_exit = on` (default): a pgpool instance that loses watchdog quorum **exits** instead of serving the VIP alone → no split-brain VIP.
+- ~~`wd_quorum_exit = on`~~ **removed (audit H3):** the parameter does not exist in pgpool-II 4.7 — it was silently ignored. Split-brain VIP protection comes from the watchdog quorum itself: a leader that loses quorum **resigns the delegate_ip** instead of serving the VIP alone.
 - `wd_authkey` is configurable via `watchdog_authkey` (identical on all nodes).
 - Duplicate config keys were removed from `pgpool.conf` (last-wins behaviour was a silent trap).
 
