@@ -17,8 +17,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install ansible-core
-        run: pip install ansible-core
+      - name: Install ansible-core and the required collections
+        run: |
+          pip install ansible-core
+          ansible-galaxy collection install -r requirements.yml
       - name: Synthesize runtime files from the committed examples
         run: |
           cp variables.yaml.example variables.yaml
@@ -81,8 +83,10 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-      - name: Install ansible-lint
-        run: pip install ansible-lint
+      - name: Install ansible-lint and the required collections
+        run: |
+          pip install ansible-lint
+          ansible-galaxy collection install -r requirements.yml
       - name: Synthesize runtime files from the committed examples
         run: |
           cp variables.yaml.example variables.yaml

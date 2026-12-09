@@ -577,7 +577,7 @@
     # Same race-guard as in the pg_nodes play: add all keys in ONE delegated
     # run_once task instead of per-node parallel writes to the shared file.
     - name: Add ALL PostgreSQL node public keys to pgBackRest server authorized_keys
-      authorized_key:
+      ansible.posix.authorized_key:
         user: postgres
         key: "{{ hostvars[item]['pg_node_pubkey'].stdout }}"
         state: present
