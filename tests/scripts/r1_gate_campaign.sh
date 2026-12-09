@@ -54,6 +54,15 @@ state_of() {
   echo "unknown"
 }
 
+node_ip() {
+  case "$1" in
+    db1) echo "${HARNESS_DB1_IP:-192.168.122.150}" ;;
+    db2) echo "${HARNESS_DB2_IP:-192.168.122.151}" ;;
+    db3) echo "${HARNESS_DB3_IP:-192.168.122.152}" ;;
+    *) echo "" ;;
+  esac
+}
+
 patronictl_any() {
   local host
   for host in ${PG_NODES:-192.168.122.160 192.168.122.161 192.168.122.162}; do
@@ -67,13 +76,17 @@ LOST_TOTAL=0
 RTO_FAILS=0
 for run in $(seq 1 "$RUNS"); do
   TARGET=$(leader) || { echo "FAIL run $run: no leader discovered"; exit 5; }
-  echo "--- run $run/$RUNS: killing leader $TARGET"
-  ./failover_test_harness.sh --targets "$TARGET" --action kill --allow-leader --execute >/dev/null 2>&1 || true
+  # Member names may be FQDN-ish (debian-db2); the harness maps db1..db3.
+  SHORT=$(echo "$TARGET" | grep -oE 'db[0-9]+$' || true)
+  [ -z "$SHORT" ] && SHORT="$TARGET"
+  IP=$(node_ip "$SHORT")
+  echo "--- run $run/$RUNS: killing leader $TARGET ($IP)"
+  ./failover_test_harness.sh --targets "$SHORT" --action kill --allow-leader --execute >/dev/null 2>&1 || true
 
   # Recover the killed node before the next run: restart ONLY patroni (it
   # manages PostgreSQL itself), then reinit if the node came back with a
   # diverged timeline (the "crashed" state found in the lab).
-  ssh "$SSH_USER@$TARGET" 'systemctl start patroni' >/dev/null 2>&1 || true
+  ssh "$SSH_USER@$IP" 'systemctl start patroni' >/dev/null 2>&1 || true
   sleep 8
   STATE=$(state_of "$TARGET")
   if [ "$STATE" = "crashed" ] || [ "$STATE" = "stopped" ]; then

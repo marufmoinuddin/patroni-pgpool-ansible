@@ -39,17 +39,28 @@
 # ============================================================================
 set -u
 
-# --- Static node map: short-name -> ssh root@IP on the management host ----
-# This is the ONLY node universe the harness knows. Edit here when the
-# topology changes.
+# --- Node map: short-name -> IP ---------------------------------------------
+# Override per environment, e.g. for a direct lab:
+#   HARNESS_DB1_IP=192.168.122.160 HARNESS_MGMT_HOST=local ./failover_test_harness.sh ...
 declare -A NODE_MAP=(
-    [db1]="192.168.122.150"
-    [db2]="192.168.122.151"
-    [db3]="192.168.122.152"
+    [db1]="${HARNESS_DB1_IP:-192.168.122.150}"
+    [db2]="${HARNESS_DB2_IP:-192.168.122.151}"
+    [db3]="${HARNESS_DB3_IP:-192.168.122.152}"
 )
-# Management host through which all node SSH happens (VPS).
-MGMT_HOST="144.79.249.124"
-MGMT_USER="maruf"
+# Management host through which node SSH happens. Empty or "local" = ssh
+# directly from the machine running the harness (e.g. a lab VM).
+MGMT_HOST="${HARNESS_MGMT_HOST-144.79.249.124}"
+MGMT_USER="${HARNESS_MGMT_USER-maruf}"
+
+# Run a command on a node, honouring the management-host setting.
+run_on_node() {
+    local ip="$1"; shift
+    if [ -z "$MGMT_HOST" ] || [ "$MGMT_HOST" = "local" ]; then
+        ssh $SSH_OPTS root@"$ip" "$@"
+    else
+        ssh $SSH_OPTS "$MGMT_USER@$MGMT_HOST" "ssh $SSH_OPTS root@$ip \"\$@\""
+    fi
+}
 SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15"
 
 LOG_FILE="${FAILOVER_LOG_FILE:-$HOME/.hermes/logs/failover_harness.log}"
@@ -105,9 +116,8 @@ esac
 
 # --- Leader guard -----------------------------------------------------------
 if [ "$ACTION" != "status" ]; then
-    LEADER=$(ssh $SSH_OPTS "$MGMT_USER@$MGMT_HOST" \
-        "ssh $SSH_OPTS root@${NODE_MAP[${TARGETS[0]}]} \
-         'patronictl -c $PATRONI_CFG list -f json 2>/dev/null | jq -r \".[] | select(.Role==\\\"Leader\\\") | .Member\"'" 2>/dev/null | tr -d '\r\n')
+    LEADER=$(run_on_node "${NODE_MAP[${TARGETS[0]}]}" \
+        "patronictl -c $PATRONI_CFG list -f json 2>/dev/null | jq -r '.[] | select(.Role==\"Leader\") | .Member'" 2>/dev/null | tr -d '\r\n')
     for t in "${TARGETS[@]}"; do
         if [ "$t" = "$LEADER" ] && [ "$ALLOW_LEADER" -eq 0 ]; then
             echo "REFUSED: '$t' is the current Patroni Leader. Pass --allow-leader to target it deliberately."
@@ -130,9 +140,8 @@ echo "============================================================"
 if [ "$ACTION" = "status" ]; then
     for t in "${TARGETS[@]}"; do
         log "STATUS $t"
-        ssh $SSH_OPTS "$MGMT_USER@$MGMT_HOST" \
-            "ssh $SSH_OPTS root@${NODE_MAP[$t]} \
-             'systemctl is-active patroni patroni-self-heal.timer cluster-health.timer; patronictl -c $PATRONI_CFG list'"
+        run_on_node "${NODE_MAP[$t]}" \
+            "systemctl is-active patroni patroni-self-heal.timer cluster-health.timer; patronictl -c $PATRONI_CFG list"
     done
     exit 0
 fi
@@ -178,8 +187,7 @@ for t in "${TARGETS[@]}"; do
             ssh $SSH_OPTS "$MGMT_USER@$MGMT_HOST" "virsh ${ACTION#vm-} $t; echo RC=\$?"
             ;;
         *)
-            ssh $SSH_OPTS "$MGMT_USER@$MGMT_HOST" \
-                "ssh $SSH_OPTS root@${NODE_MAP[$t]} 'systemctl $ACTION patroni; echo RC=\$?'"
+            run_on_node "${NODE_MAP[$t]}" "systemctl $ACTION patroni; echo RC=\$?"
             ;;
     esac
     log "Done $ACTION on $t"
@@ -198,9 +206,7 @@ case "$ACTION" in
         done
         ;;
     *)
-        ssh $SSH_OPTS "$MGMT_USER@$MGMT_HOST" \
-            "ssh $SSH_OPTS root@${NODE_MAP[${TARGETS[0]}]} \
-             'patronictl -c $PATRONI_CFG list'"
+        run_on_node "${NODE_MAP[${TARGETS[0]}]}" "patronictl -c $PATRONI_CFG list"
         ;;
 esac
 exit 0
