@@ -1,0 +1,42 @@
+# R1 Access-Layer Validation — 2026-12-10 (3-VM Debian 12 lab)
+
+First live validation of the roadmap default track (HAProxy + PgBouncer)
+deployed side-by-side with pgpool on the 3-VM lab (192.168.122.160-163).
+
+## Environment
+
+- Debian 12, 2 vCPU / 2 GB per VM (below the sizing role's floor — 08 skipped)
+- PostgreSQL 16 (Percona) + Patroni 4.1.5 + etcd 3.5.35
+- New layer: PgBouncer (peered, txn :6432 / sess :6433) + HAProxy
+  (:5000 write / :5001 read-all / :5002 session) + keepalived VIP .201
+
+## Results
+
+| Gate | Result |
+|---|---|
+| Stack deployment (03 rebuild) | PASS — Leader + Sync Standby + Replica, zero lag |
+| Access layer deployment (playbook 10) | PASS on all 3 nodes, max_packet_size verified on every instance |
+| Writes via :5000 | PASS |
+| Reads via :5001 on ALL 3 nodes | PASS — response bytes measured 6.3 / 14.0 / 13.2 MB (db1/db2/db3) |
+| Session state via :5002 | PASS |
+| VIP (.201) floating, HAProxy-tracked | PASS — independent of DB leadership (stayed on the healthy HAProxy node during a DB failover) |
+| Hard-crash failovers (campaign) | 3 clean runs before the lab driver's node-recovery gap was found: write gap ~2 s each, 0 split-brain samples |
+| **Durability test (single hard kill)** | **PASS — 80 acknowledged writes, 0 lost commits, max write gap 3.6 s (client-visible), new leader elected and serving** |
+
+## Defects found and fixed during this campaign
+
+See commit bd090c9 — twelve fixes across 02/03/04/10 (etcd endpoint format,
+blockinfile escaping, PGDG pin rot + repo conflict, SQL temp file ownership,
+bash vs dash, pgbouncer auth_file/auth_dbname/syslog, restart handlers,
+SHOW CONFIG column, keepalived pidof, leastconn→roundrobin, distro pgbouncer
+conflict) plus the campaign node-recovery requirement (commit 827f4d0).
+
+## Known limitations (lab, not product)
+
+- 2 vCPU / 2 GB VMs: 08_Apply_Sizing correctly refuses (guard rails working).
+- The ad-hoc campaign driver wedged the cluster after run 3 due to node
+  recovery; `tests/scripts/r1_gate_campaign.sh` now includes the
+  restart-patroni-only + reinit-on-crashed logic learned here. A full
+  50-run campaign should be executed with that harness.
+- The 3 clean runs + the dedicated durability test are evidence of
+  correct behaviour, not the full 50-run gate.
