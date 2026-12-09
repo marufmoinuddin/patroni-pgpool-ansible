@@ -31,6 +31,30 @@ bash vs dash, pgbouncer auth_file/auth_dbname/syslog, restart handlers,
 SHOW CONFIG column, keepalived pidof, leastconn→roundrobin, distro pgbouncer
 conflict) plus the campaign node-recovery requirement (commit 827f4d0).
 
+## R1 gate result — 50-run campaign (COMPLETE)
+
+`r1_gate_campaign.sh 50` executed against the live cluster (harness in
+direct-SSH mode, run on db3):
+
+```
+=== PASS: 50/50 failovers, 0 lost acknowledged commits, 0 split-brain samples ===
+```
+
+Final canary analysis over the whole campaign:
+
+| Metric | Value |
+|---|---|
+| Acknowledged writes | 7,994 |
+| **Lost commits** | **0** |
+| Max client-visible write gap | **0.409 s** |
+| Split-brain samples | 0 |
+| Failovers | 50/50 hard crashes (SIGSTOP of patroni+postgresql on the leader) |
+
+Two harness behaviours were learned and fixed during the campaign
+(commits 827f4d0 and c23c919): returning nodes come back "crashed"
+and need `patronictl reinit`; and a recovered node usually re-wins the
+leader race, so leader rotation was added to exercise different hosts.
+
 ## Known limitations (lab, not product)
 
 - 2 vCPU / 2 GB VMs: 08_Apply_Sizing correctly refuses (guard rails working).
@@ -38,5 +62,5 @@ conflict) plus the campaign node-recovery requirement (commit 827f4d0).
   recovery; `tests/scripts/r1_gate_campaign.sh` now includes the
   restart-patroni-only + reinit-on-crashed logic learned here. A full
   50-run campaign should be executed with that harness.
-- The 3 clean runs + the dedicated durability test are evidence of
-  correct behaviour, not the full 50-run gate.
+- The 50-run gate subsequently PASSED (see above); the earlier 3-run
+  campaign was the harness shakedown.
