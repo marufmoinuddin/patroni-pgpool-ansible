@@ -152,6 +152,43 @@ What it deliberately cannot prove — keep these on the lab gates:
 The test is mutation-checked: changing the transaction fleet to
 `pool_mode: session` in playbook 10 fails it.
 
+### 4.7 R3 — pgpool-free state, on the lab
+
+After decommissioning pgpool in the repo, `playbooks/06_Configure_Cluster_Health.yml`
+was deployed to the running lab (db1 `.160` / db2 `.161` / db3 `.162`) to check the
+rewritten monitor against real hosts:
+
+```bash
+ansible-playbook -i hosts playbooks/06_Configure_Cluster_Health.yml
+```
+
+Result on every node — `RESULT OK`, exit 0:
+
+```
+db1 (VIP holder): leader=debian-db3 leader_writable=1 etcd=3/3 access_ports=5/5 access_svc_down=none vip=1
+db3 (leader):     leader=debian-db3 leader_writable=1 etcd=3/3 access_ports=5/5 access_svc_down=none vip=0
+```
+
+`vip=1` only on the node holding the VIP is correct: keepalived moves it
+independently of database leadership, so the monitor reports presence, not
+ownership. Prometheus textfile output carries `access_layer_ports_listening 5`,
+`access_layer_ports_expected 5`, `access_layer_services_down 0` — and **zero**
+`pgpool_*` metrics.
+
+Negative path, run on db3 without touching the stack: a bogus unit name and an
+unused port produced `CRITICAL access-layer units down: nonexistent-svc` and
+`CRITICAL access-layer ports listening 1/2`, exit 1. The check detects.
+
+Re-running the playbook reports `changed=0` on all three nodes, and the leftover
+`/etc/logrotate.d/patroni-pgpool` from the pre-R3 deploy is removed by the
+playbook (it kept rotating a `/var/log/pgpool` directory that no longer exists —
+found by deploying and looking, not by reading the diff).
+
+Not covered here: a **from-scratch** `site.yml` build on clean VMs. The lab was
+converted in place, so the new play order (08 → 10 → 06) has been verified by
+syntax check and by 06 running against the live access layer, not by a fresh
+provision.
+
 ## 5. Evidence table (fill in during the run)
 
 | Gate | Target (from Phase 0 sheet) | Measured | Pass? |
