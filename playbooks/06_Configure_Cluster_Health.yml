@@ -18,7 +18,7 @@
   become: true
   gather_facts: true
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
   vars:
     dcs_namespace: "{{ dcs_namespace | default(patroni_namespace) }}"
     scope: "{{ patroni_scope }}"

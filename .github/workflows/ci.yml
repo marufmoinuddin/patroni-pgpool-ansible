@@ -25,8 +25,7 @@ jobs:
           cp hosts.ini.example hosts
       - name: Syntax-check every playbook
         run: |
-          for p in *.yml; do
-            [ "$p" = "site.yml" ] && continue
+          for p in playbooks/*.yml; do
             echo "== $p"
             ansible-playbook --syntax-check -i hosts "$p"
           done
@@ -49,7 +48,7 @@ jobs:
       - name: Install shellcheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
       - name: Lint shell scripts
-        run: shellcheck -S error files/*.sh tests/*.sh
+        run: shellcheck -S error files/*.sh tests/scripts/*.sh
 
   sizing-selftest:
     # The plan's section 11.7 sizing test: three hardware profiles through
@@ -77,4 +76,4 @@ jobs:
           cp variables.yaml.example variables.yaml
           cp hosts.ini.example hosts
       - name: Lint playbooks (honest ruleset - no skip_list gaming)
-        run: ansible-lint --offline --config-file .config/ansible-lint.yml
+        run: ansible-lint --offline --config-file .config/ansible-lint.yml playbooks site.yml

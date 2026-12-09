@@ -23,7 +23,7 @@
   become: true
   gather_facts: true
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
   vars:
     # Telco-grade plan Phase 1: TLS everywhere on the DCS. Off by default so
     # existing plain-HTTP clusters keep working; enable via etcd_tls: true in
@@ -51,7 +51,7 @@
         msg: >-
           etcd_tls is enabled but certificate files are missing.
           Provision the internal CA and server/peer certificates first
-          (see docs/Telco-Grade Patroni Cluster Improvement Plan.md, Phase 1).
+          (see docs/telco-grade-improvement-plan.md, Phase 1).
       when: >
         (etcd_tls | default(false) | bool)
         and (etcd_tls_files.results | selectattr('stat.exists', 'equalto', false) | list | length > 0)

@@ -3,7 +3,7 @@
   hosts: pg_nodes
   become: true
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
   tasks:
     - name: Ensure en_US.UTF-8 is uncommented in /etc/locale.gen
       ansible.builtin.lineinfile:
@@ -47,7 +47,7 @@
   hosts: all
   become: true
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
   tasks:
     # AUDIT C1: the purge below is DESTRUCTIVE (stops services, purges
     # packages, deletes data/config directories). It only runs when the
@@ -206,7 +206,7 @@
   hosts: all
   become: true
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
   tasks:
     - name: Install curl and wget (Debian/Ubuntu)
       ansible.builtin.apt:
@@ -219,7 +219,7 @@
         update_cache: yes
       when: ansible_os_family == "Debian"
 
-    # IMPORTANT: Install PGDG pgpool2 4.7 (handled in 04_Configure_Pgpool.yml)
+    # IMPORTANT: Install PGDG pgpool2 4.7 (handled in playbooks/04_Configure_Pgpool.yml)
     # No longer pinning native pgpool2 4.3.5 since we want PGDG 4.7
     # The old pin caused conflicts with PGDG repo priority
 
@@ -361,7 +361,7 @@
         disable_gpg_check: true
       when: ansible_os_family == "RedHat"
 
-    # pgpool2 install is now in 04_Configure_Pgpool.yml with PGDG 4.7 repo
+    # pgpool2 install is now in playbooks/04_Configure_Pgpool.yml with PGDG 4.7 repo
     # (no longer installing pgpool2 from default Debian repo here)
 
     - name: Install Pgpool-II (RHEL/CentOS)

@@ -5,8 +5,9 @@
 # Deploys the Patroni on_role_change callback that signals pgpool
 # immediately on promotion, and tightens sr_check_period.
 #
-# This playbook is SAFE to re-run on a live, healthy cluster
-# (unlike 03_Configure_Patroni.yml, which wipes data + etcd keys).
+# This playbook is SAFE to re-run on a live, healthy cluster (03's
+# destructive cleanup is now guarded behind fresh_install: true, but 03
+# remains a bootstrap playbook - this one is the day-2 path).
 # It only:
 #   1. copies the callback script
 #   2. adds the callbacks: block to the EXISTING patroni.yml
@@ -35,7 +36,7 @@
     # ------------------------------------------------------------
     - name: Deploy pgpool role-signal callback script
       ansible.builtin.copy:
-        src: files/pgpool_role_signal.sh
+        src: ../files/pgpool_role_signal.sh
         dest: "{{ callback_script }}"
         owner: postgres
         group: postgres

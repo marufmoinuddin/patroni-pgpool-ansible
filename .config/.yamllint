@@ -12,5 +12,5 @@ rules:
   comments: disable
   comments-indentation: disable
 ignore: |
-  tests/artifacts/
+  tests/results/
   tls/

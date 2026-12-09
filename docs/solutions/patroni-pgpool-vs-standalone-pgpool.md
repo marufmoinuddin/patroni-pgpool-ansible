@@ -155,7 +155,7 @@ This single question drives every other difference between the two options.
 6. **A clean REST API + `patronictl`.** Monitoring, switchover, restart, and reinit are
    one command away. This is what makes the cluster *operable* by a human.
 
-7. **Self-healing.** The repo's `06_Configure_Cluster_Health.yml` adds timers that
+7. **Self-healing.** The repo's `playbooks/06_Configure_Cluster_Health.yml` adds timers that
    restart a crashed local Patroni member and alert on quorum loss.
 
 8. **Proven in this repo.** 5 consecutive power-loss failovers, zero lost commits,

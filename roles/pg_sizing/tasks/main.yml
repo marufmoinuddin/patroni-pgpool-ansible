@@ -3,7 +3,7 @@
 #
 # Reads each host's CPU/RAM/WAL-volume facts, refuses unsafe results, applies
 # the kernel settings and pushes the cluster-wide PostgreSQL parameters to the
-# Patroni DCS. Run AFTER Patroni is installed (08_Apply_Sizing.yml).
+# Patroni DCS. Run AFTER Patroni is installed (playbooks/08_Apply_Sizing.yml).
 #
 # Parameters that need a restart (shared_buffers, max_connections,
 # max_worker_processes, autovacuum_max_workers, huge_pages) show as

@@ -29,8 +29,8 @@ Beyond the shell harness, the stack is validated with a **realistic customer-fac
 
 | Script | Role |
 |--------|------|
-| [`tests/bulk_failover_test.py`](../../tests/bulk_failover_test.py) | **Failover trigger** — detects the leader (or pgpool/VIP node) and kills it. Failover-only; no data/verify logic. |
-| [`tests/app_simulator.py`](../../tests/app_simulator.py) | **Realistic customer app** — fires purchase requests at the VIP with **zero cluster awareness**; never waits for the DB. |
+| [`tests/scripts/bulk_failover_test.py`](../../tests/scripts/bulk_failover_test.py) | **Failover trigger** — detects the leader (or pgpool/VIP node) and kills it. Failover-only; no data/verify logic. |
+| [`tests/scripts/app_simulator.py`](../../tests/scripts/app_simulator.py) | **Realistic customer app** — fires purchase requests at the VIP with **zero cluster awareness**; never waits for the DB. |
 
 **Why two scripts:** a failover-aware script that "waits for the DB" does **not** prove production failover — a real customer never waits. The app simulator behaves exactly like a real app: it keeps trying to buy during the incident and records every outcome (SUCCESS / FAILED / UNCERTAIN), then audits that no customer was wrongly charged.
 
@@ -51,5 +51,5 @@ Beyond the shell harness, the stack is validated with a **realistic customer-fac
 |----------|---------|
 | [`FAILOVER_TESTING.md`](../troubleshooting/failover-testing.md) | How to run the tests: manual Tests 1–4 + automated harness (Test 5) |
 | [`failover-test-report.md`](../solutions/failover-test-report.md) | What actually happened: 5/5 PASS, timelines, durability, split-brain, limitations |
-| [`charts/`](../charts/) | AntV G2 v5 visualizations of the Step 6 results |
+| [`assets/charts/`](../assets/charts/) | AntV G2 v5 visualizations of the Step 6 results |
 | [Resilience & Self-Healing](../concepts/resilience.md) | Architectural fixes derived from these tests |

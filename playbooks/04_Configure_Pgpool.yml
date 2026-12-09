@@ -4,7 +4,7 @@
   become: true
   gather_facts: true
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
   vars:
     # OS-specific paths (computed from variables.yaml vars)
     data_dir: "{{ '/postgres/data/' ~ pg_version ~ '/' ~ patroni_scope if ansible_os_family == 'Debian' else '/var/lib/pgsql/' ~ pg_version ~ '/data/' ~ patroni_scope }}"

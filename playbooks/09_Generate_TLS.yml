@@ -26,9 +26,9 @@
   gather_facts: false
   become: false
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
   vars:
-    tls_dir: "{{ tls_ca_dir | default(playbook_dir ~ '/tls') }}"
+    tls_dir: "{{ tls_ca_dir | default(playbook_dir ~ '/../tls') }}"
     etcd_member_hosts: "{{ groups[etcd_group] if (etcd_group is defined and etcd_group | length > 0) else groups['pg_nodes'] }}"
 
   tasks:
@@ -102,7 +102,7 @@
       ansible.builtin.debug:
         msg:
           - "Certificates generated in {{ tls_dir }} (CA + {{ etcd_member_hosts | length }} etcd certs + client cert + {{ groups['pg_nodes'] | length }} Patroni REST certs)."
-          - "Enable in variables.yaml, then re-run 02_Configure_Etcd.yml and 03_Configure_Patroni.yml (or site.yml):"
+          - "Enable in variables.yaml, then re-run playbooks/02_Configure_Etcd.yml and playbooks/03_Configure_Patroni.yml (or site.yml):"
           - "  etcd_tls: true"
           - "  patroni_restapi_tls: true"
           - "  patroni_restapi_verify_client: none    # 'required' only with a client-cert-presenting LB"
@@ -113,9 +113,9 @@
   become: true
   gather_facts: false
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
   vars:
-    tls_dir: "{{ tls_ca_dir | default(playbook_dir ~ '/tls') }}"
+    tls_dir: "{{ tls_ca_dir | default(playbook_dir ~ '/../tls') }}"
 
   tasks:
     - name: Create the etcd TLS directory
@@ -143,9 +143,9 @@
   become: true
   gather_facts: false
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
   vars:
-    tls_dir: "{{ tls_ca_dir | default(playbook_dir ~ '/tls') }}"
+    tls_dir: "{{ tls_ca_dir | default(playbook_dir ~ '/../tls') }}"
 
   tasks:
     - name: Create the TLS directories

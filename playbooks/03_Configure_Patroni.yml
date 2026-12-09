@@ -4,7 +4,7 @@
   become: true
   gather_facts: true
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
 
   tasks:
     - name: Set OS-specific paths (Debian/Ubuntu)
@@ -207,11 +207,11 @@
       ansible.builtin.fail:
         msg: >-
           An existing Patroni installation was detected on {{ inventory_hostname }}
-          (patroni.yml or a populated data directory). 03_Configure_Patroni.yml is a
+          (patroni.yml or a populated data directory). playbooks/03_Configure_Patroni.yml is a
           bootstrap playbook: re-running it destroys the cluster. Set fresh_install:
           true in variables.yaml to intentionally rebuild, or apply configuration
           changes through the Patroni DCS instead (patronictl edit-config /
-          08_Apply_Sizing.yml).
+          playbooks/08_Apply_Sizing.yml).
       when: >
         (not (fresh_install | default(false) | bool))
         and (existing_install.results | selectattr('stat.exists', 'equalto', true) | list | length > 0)
@@ -591,7 +591,7 @@
                         # would pile up forever with no cleanup (disk-bloat
                         # risk) and no PITR benefit (no base backups to restore
                         # to). Patroni HA (streaming + pg_rewind) does not need
-                        # archiving. If 05_Configure_Pgbackrest.yml is run, it
+                        # archiving. If playbooks/05_Configure_Pgbackrest.yml is run, it
                         # re-enables archive_mode and sets the pgbackrest
                         # archive-push/archive-get commands.
                         archive_mode: "off"
@@ -718,7 +718,7 @@
     # ============================================================
     - name: Deploy pgpool role-signal callback script
       ansible.builtin.copy:
-        src: files/pgpool_role_signal.sh
+        src: ../files/pgpool_role_signal.sh
         dest: /usr/local/sbin/pgpool_role_signal.sh
         owner: postgres
         group: postgres

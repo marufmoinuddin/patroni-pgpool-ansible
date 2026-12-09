@@ -19,6 +19,6 @@
   become: true
   gather_facts: true
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
   roles:
     - pg_sizing

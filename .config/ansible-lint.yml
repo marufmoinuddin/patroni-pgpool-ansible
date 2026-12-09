@@ -8,7 +8,7 @@
 #
 # Only exclude paths that cannot be linted:
 exclude_paths:
-  - tests/artifacts/
+  - tests/results/
   - docs/
   - tls/
 

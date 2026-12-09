@@ -249,7 +249,7 @@ The "wait" is governed by **two knobs**:
 
 ### 5.4 Concrete example: "wait up to 60 s, prefer db1"
 
-In `03_Configure_Patroni.yml`, the `bootstrap.dcs` block currently has:
+In `playbooks/03_Configure_Patroni.yml`, the `bootstrap.dcs` block currently has:
 
 ```yaml
 bootstrap:

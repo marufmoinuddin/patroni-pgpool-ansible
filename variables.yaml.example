@@ -22,9 +22,10 @@ fresh_install: false
 # --- Cluster Identity ---
 patroni_scope: "maruf"
 patroni_namespace: "percona_lab"
-# Alias used by the playbooks for the Patroni namespace prefix (keys under
-# /<namespace>/<scope>). Defaults to patroni_namespace.
-namespace: "{{ patroni_namespace }}"
+# The Patroni DCS namespace is rendered into patroni.yml as the real
+# `namespace:` key from dcs_namespace (defaults to patroni_namespace).
+# NOTE: do NOT define a variable literally named `namespace` - it is a
+# reserved Ansible name.
 cluster_name: "cluster_1"
 
 # --- PostgreSQL / Patroni Users ---
@@ -69,7 +70,7 @@ patroni_primary_start_timeout: 60
 
 # Cap WAL retained for a dead replica's slot so it cannot fill the primary's
 # disk (a replica exceeding it needs `patronictl reinit`). The pg_sizing role
-# recomputes this from the WAL volume size when 08_Apply_Sizing.yml runs.
+# recomputes this from the WAL volume size when playbooks/08_Apply_Sizing.yml runs.
 pg_max_slot_wal_keep_size: "100GB"
 
 # --- Patroni REST API security (Telco-Grade plan, Phase 2) ---
@@ -114,7 +115,7 @@ health_check_user: "pgpool"
 health_check_password: "{{ pgpool_password }}"
 
 # Pgpool admin user - for direct psql connections via the VIP
-# Used by 04_Configure_Pgpool.yml (admin user created on PostgreSQL)
+# Used by playbooks/04_Configure_Pgpool.yml (admin user created on PostgreSQL)
 pgpool_admin_user: "pgpool_admin"
 pgpool_admin_password: "CHANGE_ME_PGPOOL_ADMIN_PASSWORD"
 
@@ -153,7 +154,7 @@ pgbackrest_check_calendar: "Mon *-*-* 03:00:00"
 pmm_admin_password: "CHANGE_ME_PMM_ADMIN_PASSWORD"
 pg_pmm_user_password: "CHANGE_ME_PG_PMM_PASSWORD"
 
-# --- Cluster Health Monitoring (06_Configure_Cluster_Health.yml) ---
+# --- Cluster Health Monitoring (playbooks/06_Configure_Cluster_Health.yml) ---
 # Command executed when the cluster is CRITICAL (etcd quorum lost / no Patroni
 # leader / pgpool watchdog quorum lost / replication lag / WAL or disk). Example:
 #   health_alert_command: "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"text\":\"$1\"}' https://hooks.example.com/webhook"
@@ -188,7 +189,7 @@ heartbeat_port: 9694
 
 # Shared watchdog auth key - MUST be identical on all pgpool nodes. Empty
 # (default) AUTO-GENERATES a strong key on first deploy and reuses it on
-# re-runs (04_Configure_Pgpool.yml). Set a value only to pin it yourself.
+# re-runs (playbooks/04_Configure_Pgpool.yml). Set a value only to pin it yourself.
 watchdog_authkey: ""
 
 # --- PostgreSQL Version ---
@@ -222,7 +223,7 @@ etcd_endpoints: "http://192.168.122.150:2379,http://192.168.122.151:2379,http://
 
 # --- etcd TLS & hardening (Telco-Grade plan, Phase 1) ---
 # Off by default (plain HTTP, as before). The fastest path to enable it:
-#   1. ansible-playbook -i hosts 09_Generate_TLS.yml   (local CA + certs)
+#   1. ansible-playbook -i hosts playbooks/09_Generate_TLS.yml   (local CA + certs)
 #   2. set etcd_tls: true below and re-run 02/03 (or site.yml)
 # For production, issue certificates from your real PKI (step-ca, Vault,
 # cfssl) instead and point the *_cert paths at them.
@@ -236,7 +237,7 @@ etcd_peer_key: "{{ etcd_cert_dir }}/peer.key"
 etcd_client_cert: "{{ etcd_cert_dir }}/client.crt"
 etcd_client_key: "{{ etcd_cert_dir }}/client.key"
 
-# 09_Generate_TLS.yml: where the local CA and issued certificates are kept
+# playbooks/09_Generate_TLS.yml: where the local CA and issued certificates are kept
 # (gitignored - contains the CA key; keep it offline after generating).
 # tls_ca_dir: "/secure/offline/path"
 # Certificate lifetime for locally issued certs (days).
@@ -244,7 +245,7 @@ tls_cert_days: 825
 
 # etcd operational flags (safe defaults from the plan; tune per network).
 # etcd_quota_backend_bytes is AUTO-TUNED from the etcd host's RAM (25%,
-# clamped to 2-8 GiB) by 02_Configure_Etcd.yml. Uncomment to override:
+# clamped to 2-8 GiB) by playbooks/02_Configure_Etcd.yml. Uncomment to override:
 # etcd_quota_backend_bytes: 8589934592
 etcd_auto_compaction_mode: "periodic"
 etcd_auto_compaction_retention: "1h"
@@ -280,7 +281,7 @@ pmm_server_port: 443
 # Sizing inputs (storage type, connections-per-core, pool count, WAL volume
 # mount, per-host overrides for cgroup-limited VMs) live in
 # group_vars/all/sizing_inputs.yml - the computed values are derived there
-# from Ansible hardware facts and applied by 08_Apply_Sizing.yml.
+# from Ansible hardware facts and applied by playbooks/08_Apply_Sizing.yml.
 #
 # AUTO-TUNING ALGORITHM: PostgreSQL (max_connections, work_mem, ...), the
 # Patroni DCS parameters, pgpool-II (num_init_children, max_pool, ...) and

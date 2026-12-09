@@ -501,7 +501,7 @@ This is a **graceful** operation (zero data loss), used for planned maintenance 
 
 ### How to configure it in this repository
 
-In `03_Configure_Patroni.yml`, every node currently gets identical tags (no `failover_priority` — all three are equally preferred). To make db1 the preferred primary, add:
+In `playbooks/03_Configure_Patroni.yml`, every node currently gets identical tags (no `failover_priority` — all three are equally preferred). To make db1 the preferred primary, add:
 
 ```yaml
 # Inside the "Create Patroni configuration file" task, in the tags: block
@@ -567,7 +567,7 @@ This is the **complete, hand-by-hand path** — the same steps the Ansible playb
 | **Pgpool package** | `percona-pgpool-II-pg16` (4.7) | **PGDG `pgpool2` 4.7.2** + `postgresql-16-pgpool2` |
 | Postgres user home | `/var/lib/pgsql` | `/var/lib/postgresql` |
 
-> 📄 **The manual path needs the repository.** Several scripts referenced below (`failover.sh`, `follow_master.sh`, `reattach_nodes.sh`, `pgpool_role_signal.sh`, `patroni_self_heal.sh`, `cluster_health.sh`) are long and battle-tested; the complete working versions live **inline in the playbooks** (`04_Configure_Pgpool.yml`, `03_Configure_Patroni.yml`, `06_Configure_Cluster_Health.yml`) and in `files/pgpool_role_signal.sh`. This guide shows the config and the outline; **copy the full scripts from the repository** for production rather than retyping them. If you don't have the repo yet, clone it first (on your workstation, or on a node that can reach the internet):
+> 📄 **The manual path needs the repository.** Several scripts referenced below (`failover.sh`, `follow_master.sh`, `reattach_nodes.sh`, `pgpool_role_signal.sh`, `patroni_self_heal.sh`, `cluster_health.sh`) are long and battle-tested; the complete working versions live **inline in the playbooks** (`playbooks/04_Configure_Pgpool.yml`, `playbooks/03_Configure_Patroni.yml`, `playbooks/06_Configure_Cluster_Health.yml`) and in `files/pgpool_role_signal.sh`. This guide shows the config and the outline; **copy the full scripts from the repository** for production rather than retyping them. If you don't have the repo yet, clone it first (on your workstation, or on a node that can reach the internet):
 > ```bash
 > git clone https://github.com/marufmoinuddin/patroni-pgpool-ansible.git
 > cd patroni-pgpool-ansible
@@ -1550,7 +1550,7 @@ chmod +x /etc/pgpool-II/failover.sh /etc/pgpool-II/follow_master.sh
 chown postgres:postgres /etc/pgpool-II/failover.sh /etc/pgpool-II/follow_master.sh
 ```
 
-> 📄 **Optional hardening:** the repository's `04_Configure_Pgpool.yml` also ships a `reattach_nodes.sh` + `pgpool-reattach.timer` that periodically re-attach recovered backends and correct routing-role mismatches. It is optional — copy it from the playbook if you want it.
+> 📄 **Optional hardening:** the repository's `playbooks/04_Configure_Pgpool.yml` also ships a `reattach_nodes.sh` + `pgpool-reattach.timer` that periodically re-attach recovered backends and correct routing-role mismatches. It is optional — copy it from the playbook if you want it.
 
 #### systemd override (VIP capabilities + fast stop + self-heal)
 
@@ -1616,7 +1616,7 @@ ip addr show eth0 | grep 192.168.122.200    # RHEL (or your NIC)
 # ip addr show enp3s0 | grep 192.168.122.200  # Debian (predictable NIC name)
 ```
 
-> 🔁 **Auto-reattach (optional):** the playbooks also deploy a `pgpool-reattach.timer` that periodically re-attaches recovered backend nodes and corrects routing-role mismatches. It is optional — copy `reattach_nodes.sh` + the timer unit from `04_Configure_Pgpool.yml` if you want it.
+> 🔁 **Auto-reattach (optional):** the playbooks also deploy a `pgpool-reattach.timer` that periodically re-attaches recovered backend nodes and corrects routing-role mismatches. It is optional — copy `reattach_nodes.sh` + the timer unit from `playbooks/04_Configure_Pgpool.yml` if you want it.
 
 > ✅ **Done with pgpool?** Phase 8 steps 3–4 re-verify the watchdog/VIP and the connection through it — run them after Phase 7.
 
@@ -1795,7 +1795,7 @@ pmm-admin add postgresql --username=pmm --password=CHANGE_ME --skip-connection-c
 
 ### Phase 7 — Cluster health & self-healing (db1, db2, db3)
 
-> ⚠️ **These two scripts come from the repository** (`06_Configure_Cluster_Health.yml`). If you are following the manual path **without** the repo checked out, copy them from a machine that has it (or from the playbook file) before continuing — the timers below will fail without them. The cluster itself works fine without this phase; it only adds self-healing + monitoring.
+> ⚠️ **These two scripts come from the repository** (`playbooks/06_Configure_Cluster_Health.yml`). If you are following the manual path **without** the repo checked out, copy them from a machine that has it (or from the playbook file) before continuing — the timers below will fail without them. The cluster itself works fine without this phase; it only adds self-healing + monitoring.
 
 ```bash
 # 0. These commands must run from the REPO ROOT (the directory you cloned the
@@ -1804,8 +1804,8 @@ pmm-admin add postgresql --username=pmm --password=CHANGE_ME --skip-connection-c
 cd ~/patroni-pgpool-ansible   # or wherever you cloned the repo
 
 # 1. patroni_self_heal.sh — restart a crashed/stopped/failed LOCAL Patroni member
-#    (NEVER the leader). Copy from 06_Configure_Cluster_Health.yml.
-cp 06_Configure_Cluster_Health.yml /tmp/06.yml
+#    (NEVER the leader). Copy from playbooks/06_Configure_Cluster_Health.yml.
+cp playbooks/06_Configure_Cluster_Health.yml /tmp/06.yml
 #    Extract the script body from the playbook (between the copy task markers):
 sed -n '/patroni_self_heal.sh/,/^    - name: Deploy Patroni self-heal systemd service/p' /tmp/06.yml \
   | sed '1d;$d' > /usr/local/sbin/patroni_self_heal.sh
@@ -1824,7 +1824,7 @@ chmod 0755 /usr/local/sbin/cluster_health.sh
 #    produces an empty file and the timers fail silently):
 ls -l /usr/local/sbin/patroni_self_heal.sh /usr/local/sbin/cluster_health.sh
 #    Each should be several KB. If either is 0 bytes, the extraction failed —
-#    copy the script bodies from 06_Configure_Cluster_Health.yml by hand instead.
+#    copy the script bodies from playbooks/06_Configure_Cluster_Health.yml by hand instead.
 
 # 3. systemd timers
 cat > /etc/systemd/system/patroni-self-heal.service <<'EOF'
@@ -1877,7 +1877,7 @@ systemctl list-timers | grep -E 'patroni-self-heal|cluster-health'
 #    Both rows should show populated NEXT / LEFT / LAST columns (not "n/a").
 ```
 
-> 📄 The complete, working `patroni_self_heal.sh` and `cluster_health.sh` are inline in `06_Configure_Cluster_Health.yml` — copy them verbatim for production.
+> 📄 The complete, working `patroni_self_heal.sh` and `cluster_health.sh` are inline in `playbooks/06_Configure_Cluster_Health.yml` — copy them verbatim for production.
 
 ---
 
@@ -1966,14 +1966,14 @@ sudo -iu postgres pgbackrest --stanza=maruf info
 
 | # | Playbook | What it does |
 |---|----------|--------------|
-| 01 | `01_Install_Percona.yml` | Adds the Percona repository, enables EPEL + CRB (RHEL), installs PostgreSQL 16, Patroni, etcd, pgBackRest, jq — and **purges old/broken installs** so you start clean. **On RHEL** it also installs `percona-pgpool-II-pg16` (base). **On Debian** it purges any old `pgpool2`/`libpgpool2` packages and only adds the PGDG repo — pgpool-II 4.7 is installed later from PGDG in playbook 04. |
-| 02 | `02_Configure_Etcd.yml` | Writes the etcd config on all 3 nodes, starts etcd, verifies quorum. Only wipes etcd data when `etcd_force_reset: true` (fresh bootstrap / DR) — re-runs on a healthy cluster never wipe the DCS. |
-| 03 | `03_Configure_Patroni.yml` | Writes `patroni.yml` (full HA config, pgtune-calculated parameters, watchdog, callbacks), installs the systemd unit with an `ExecStartPre` that waits for etcd, **starts the primary first**, waits, then starts replicas — then verifies with `patronictl list`. Also deploys the `pgpool_role_signal.sh` `on_role_change` callback (fresh installs). |
-| 04 | `04_Configure_Pgpool.yml` | Adds the PGDG repo and installs pgpool-II 4.7 (Debian), writes `pgpool.conf` + **OS-conditional watchdog config** (CentOS: separate `pgpool_watchdog.conf`; Debian: inline params — both 4.7), `pool_hba.conf` + `pool_passwd` + `pcp.conf`, deploys Patroni-aware `failover.sh` / `follow_master.sh`, sets `pgpool_node_id`, and starts the watchdog cluster so the VIP is claimed. Also deploys the `pgpool-reattach.timer` (15 s) that re-attaches recovered backends. **Auto-detects the VIP interface.** |
-| 05 | `05_Configure_Pgbackrest.yml` | Installs/connects pgBackRest on the backup node, exchanges SSH keys with all PG nodes, writes `pgbackrest.conf` with stanza `maruf`, and **runs `stanza-create` + an initial `--type=full backup` automatically** (printing the equivalent manual commands as a fallback). |
-| 06 | `06_Configure_Cluster_Health.yml` | Deploys the self-healing timers (`patroni-self-heal.timer` every 30 s, `cluster-health.timer` every 60 s), the health log, Prometheus textfile metrics, an alert command hook, and the durable leader-event log. |
-| 07 | `07_Install_Pmm_Monitoring.yml` | Runs the PMM Server Docker container on the backup node (cleans stale `pmm-data` first), opens the firewall, installs PMM Client on all 3 PG nodes (skips `pg_stat_monitor` on Debian), registers them. **Disabled by policy — not imported by `site.yml`.** |
-| Optional | `Optional_Configure_Switchover_Signal.yml` | Deploys `pgpool_role_signal.sh` as Patroni's `on_role_change` callback — on promotion to primary, it confirms the node holds the DCS leader lease, maps the IP to a pgpool backend node_id, and runs `pcp_promote_node` on **all** pgpool nodes. This is the fix that eliminated the ~4-minute switchover detection gap (now ~3–4 s). **Baked into `03_Configure_Patroni.yml` for fresh installs; this playbook is only needed to retrofit an existing cluster. Not imported by `site.yml`.** |
+| 01 | `playbooks/01_Install_Percona.yml` | Adds the Percona repository, enables EPEL + CRB (RHEL), installs PostgreSQL 16, Patroni, etcd, pgBackRest, jq — and **purges old/broken installs** so you start clean. **On RHEL** it also installs `percona-pgpool-II-pg16` (base). **On Debian** it purges any old `pgpool2`/`libpgpool2` packages and only adds the PGDG repo — pgpool-II 4.7 is installed later from PGDG in playbook 04. |
+| 02 | `playbooks/02_Configure_Etcd.yml` | Writes the etcd config on all 3 nodes, starts etcd, verifies quorum. Only wipes etcd data when `etcd_force_reset: true` (fresh bootstrap / DR) — re-runs on a healthy cluster never wipe the DCS. |
+| 03 | `playbooks/03_Configure_Patroni.yml` | Writes `patroni.yml` (full HA config, pgtune-calculated parameters, watchdog, callbacks), installs the systemd unit with an `ExecStartPre` that waits for etcd, **starts the primary first**, waits, then starts replicas — then verifies with `patronictl list`. Also deploys the `pgpool_role_signal.sh` `on_role_change` callback (fresh installs). |
+| 04 | `playbooks/04_Configure_Pgpool.yml` | Adds the PGDG repo and installs pgpool-II 4.7 (Debian), writes `pgpool.conf` + **OS-conditional watchdog config** (CentOS: separate `pgpool_watchdog.conf`; Debian: inline params — both 4.7), `pool_hba.conf` + `pool_passwd` + `pcp.conf`, deploys Patroni-aware `failover.sh` / `follow_master.sh`, sets `pgpool_node_id`, and starts the watchdog cluster so the VIP is claimed. Also deploys the `pgpool-reattach.timer` (15 s) that re-attaches recovered backends. **Auto-detects the VIP interface.** |
+| 05 | `playbooks/05_Configure_Pgbackrest.yml` | Installs/connects pgBackRest on the backup node, exchanges SSH keys with all PG nodes, writes `pgbackrest.conf` with stanza `maruf`, and **runs `stanza-create` + an initial `--type=full backup` automatically** (printing the equivalent manual commands as a fallback). |
+| 06 | `playbooks/06_Configure_Cluster_Health.yml` | Deploys the self-healing timers (`patroni-self-heal.timer` every 30 s, `cluster-health.timer` every 60 s), the health log, Prometheus textfile metrics, an alert command hook, and the durable leader-event log. |
+| 07 | `playbooks/07_Install_Pmm_Monitoring.yml` | Runs the PMM Server Docker container on the backup node (cleans stale `pmm-data` first), opens the firewall, installs PMM Client on all 3 PG nodes (skips `pg_stat_monitor` on Debian), registers them. **Disabled by policy — not imported by `site.yml`.** |
+| Optional | `playbooks/Optional_Configure_Switchover_Signal.yml` | Deploys `pgpool_role_signal.sh` as Patroni's `on_role_change` callback — on promotion to primary, it confirms the node holds the DCS leader lease, maps the IP to a pgpool backend node_id, and runs `pcp_promote_node` on **all** pgpool nodes. This is the fix that eliminated the ~4-minute switchover detection gap (now ~3–4 s). **Baked into `playbooks/03_Configure_Patroni.yml` for fresh installs; this playbook is only needed to retrofit an existing cluster. Not imported by `site.yml`.** |
 
 > **What `site.yml` actually runs:** playbooks **01–06**. PMM (07) is **disabled by policy** (commented out in `site.yml` — see §16), and the switchover-signal playbook is **optional** (the fix is already baked into 03 for fresh installs).
 

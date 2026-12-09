@@ -645,7 +645,7 @@ chmod +x /etc/pgpool-II/failover.sh /etc/pgpool-II/follow_master.sh
 chown pgpool:pgpool /etc/pgpool-II/failover.sh /etc/pgpool-II/follow_master.sh
 ```
 
-> 📄 The repository's `04_Configure_Pgpool.yml` contains the **complete, working** versions of every file above, inline. For a manual deployment, copy them from there — they are battle-tested.
+> 📄 The repository's `playbooks/04_Configure_Pgpool.yml` contains the **complete, working** versions of every file above, inline. For a manual deployment, copy them from there — they are battle-tested.
 
 Start pgpool on **all three nodes**:
 
