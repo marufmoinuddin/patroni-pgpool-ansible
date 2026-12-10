@@ -20,7 +20,7 @@ This repository deploys a **production-grade, 3-node high-availability PostgreSQ
 
 You can deploy everything **automatically with Ansible** (recommended), or **step-by-step by hand** (great for learning exactly what is happening under the hood). Both paths are documented.
 
-> **This architecture has been stress-tested with real fault injection.** 5 consecutive power-loss failovers, an asymmetric network partition test that uncovered and fixed a Patroni `archive-get` hang, a cascading failure test that identified etcd as a write-availability SPOF, and a switchover detection gap (~4 min) that was **fixed and measured** (active `on_role_change` callback + `sr_check_period = 3` → **~3–4 s write-availability gap**, 999/999 confirmed writes survived, 0 lost, no split-brain). See [Validation](docs/operations/validation.md) and [Failure Testing](docs/troubleshooting/failover-testing.md) for the full evidence.
+> **This architecture has been stress-tested with real fault injection.** 5 consecutive power-loss failovers, an asymmetric network partition test that uncovered and fixed a Patroni `archive-get` hang, a cascading failure test that identified etcd as a write-availability SPOF, and a switchover detection gap (~4 min) that was **fixed and measured** — first with a pgpool `on_role_change` callback, and now, since R3 removed pgpool, by HAProxy's `inter 1s fall 2` health checks: **0.409 s** max client-visible write gap across 50 hard-crash failovers, 0 lost commits, 0 split-brain. See [Validation](docs/operations/validation.md) and [Failure Testing](docs/troubleshooting/failover-testing.md) for the full evidence.
 
 ---
 
@@ -30,6 +30,7 @@ The docs live in `docs/`, organized by topic and indexed in [docs/README.md](doc
 
 | Topic | Document |
 |-------|----------|
+| **For AI agents** | [AGENTS.md](AGENTS.md) — commands, conventions, boundaries, gotchas |
 | **Full index** | [Documentation Index](docs/README.md) |
 | **Getting started** | [Quick Start](docs/getting-started/quick-start.md) · [Server Planning](docs/deployment/server-planning.md) |
 | **Architecture & concepts** | [Architecture](docs/concepts/architecture.md) · [HA Concepts](docs/concepts/ha-fundamentals.md) · [Patroni Internals](docs/concepts/patroni-internals.md) |

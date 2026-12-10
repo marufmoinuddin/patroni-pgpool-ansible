@@ -1,0 +1,52 @@
+---
+description: Project rules for the patroni-pgpool-ansible repository
+globs:
+  - "**/*.yml"
+  - "**/*.yaml"
+  - "**/*.sh"
+  - "**/*.py"
+  - "**/*.md"
+---
+
+# patroni-pgpool-ansible
+
+**Canonical guide: [`AGENTS.md`](../../AGENTS.md).** Read it first — commands,
+conventions, boundaries and gotchas all live there. This rule file is a pointer plus
+the details that most often get violated.
+
+## Context
+
+Ansible playbooks for a 3-node PostgreSQL 16 HA cluster: Patroni + etcd (data plane),
+HAProxy + PgBouncer + keepalived (access plane: `:5000` writes / `:5001` reads /
+`:5002` session), pgBackRest (backup). pgpool-II was removed in roadmap R3 and CI
+enforces that it stays removed.
+
+## Rules
+
+- Use FQCN module names (`ansible.builtin.*`), never bare `copy:` / `shell:`.
+- Branch on distro with `when: ansible_os_family == "Debian"` or `"RedHat"`.
+- Task names: sentence case, outcome-oriented. Handlers: `Restart <service>`.
+- Never inline a password or key; secrets belong in `variables.yaml` (gitignored).
+- Comments must explain *why*, ideally citing the incident or measurement.
+- Shell scripts: `#!/bin/bash` + `set -euo pipefail`, banner header, and they must
+  **fail closed** (a gate that cannot fail is not a gate).
+- Re-running a playbook must be idempotent (`changed=0`).
+
+## Verify (same as CI)
+
+```bash
+for p in playbooks/*.yml site.yml; do ansible-playbook --syntax-check -i hosts.ini.example "$p"; done
+yamllint -c .config/.yamllint .
+shellcheck -S error $(find . -path ./.git -prune -o -name '*.sh' -print)
+ansible-playbook -i tests/sizing_test_inventory/hosts.yml tests/sizing_selftest.yml
+ansible-playbook -i tests/access_layer_test_inventory/hosts.yml tests/access_layer_selftest.yml
+ansible-playbook -i tests/r3_invariants_inventory/hosts.yml tests/r3_decommission_selftest.yml
+```
+
+## Never
+
+- Run `playbooks/03_Configure_Patroni.yml` against a live cluster (it destroys it).
+- Reorder `site.yml` (08 → 10 → 06 is required).
+- Edit `group_vars/all/sizing.yml` formulas, or committed evidence in `tests/results/**`.
+- Modify the port contract or CI without asking.
+- Commit `variables.yaml`, `hosts`, `tls/`.

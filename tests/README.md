@@ -12,9 +12,10 @@ ansible-playbook -i tests/sizing_test_inventory/hosts.yml tests/sizing_selftest.
 
 Feeds three fake hardware profiles (4c/8GB, 16c/64GB, 64c/512GB) through the
 sizing formulas in `group_vars/all/sizing.yml`, asserts every computed value,
-the guard rails, the rendered Patroni parameters, and the access-layer
-reconciliation (pgpool demand vs PostgreSQL max_connections). Runs entirely on
-local "hosts" with static facts - part of the CI workflow.
+the guard rails, the rendered Patroni parameters, the sysctl render, and the
+access-layer pool sizing (which now derives from the CPU budget, not pgpool's
+worst case). Runs entirely on local "hosts" with static facts - part of the CI
+workflow.
 
 ## Failover measurement tooling (needs a live cluster)
 

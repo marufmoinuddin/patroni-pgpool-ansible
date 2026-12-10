@@ -5,6 +5,15 @@ Start with the [Quick Start](getting-started/quick-start.md).
 The pgpool-era guides were removed with roadmap R3 — they documented a stack
 this repository no longer deploys.
 
+## For AI agents / new contributors
+
+| Document | Contents |
+|----------|----------|
+| [AGENTS.md](../AGENTS.md) | **Start here** — commands, conventions, boundaries, gotchas |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Compact architecture: Mermaid diagram, module responsibilities, decisions |
+| [DOMAIN.md](DOMAIN.md) | Glossary: Patroni, DCS, quorum commit, RPO/RTO, pool modes, R-phases |
+| [decisions/](decisions/) | ADRs: access layer choice, quorum commit |
+
 ## Getting started
 
 | Document | Contents |
