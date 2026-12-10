@@ -146,6 +146,45 @@
           {%- endfor -%}
           {{ instances }}
 
+    # PgBouncer must come from PGDG, not the distro archive: Debian 12 ships
+    # 1.18.0, which predates [peers] (1.19+) and fails the version gate below.
+    # Playbook 04 used to add PGDG for pgpool and R3 removed it, so this
+    # playbook has to be self-contained or a fresh build fails its own check.
+    - name: Ensure the PGDG apt keyring exists (Debian)
+      ansible.builtin.shell: |
+        wget --quiet -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+          | gpg --dearmor | tee /usr/share/keyrings/pgdg.gpg > /dev/null
+      args:
+        creates: /usr/share/keyrings/pgdg.gpg
+      when: ansible_os_family == "Debian"
+
+    - name: Verify the PGDG keyring is non-empty
+      ansible.builtin.stat:
+        path: /usr/share/keyrings/pgdg.gpg
+      register: pgb_pgdg_key
+      when: ansible_os_family == "Debian"
+
+    - name: Fail if the PGDG keyring is missing or empty
+      ansible.builtin.assert:
+        that:
+          - pgb_pgdg_key.stat.exists
+          - pgb_pgdg_key.stat.size | int > 0
+        fail_msg: "PGDG keyring could not be written; pgbouncer would install from the distro archive at an unsupported version."
+      when: ansible_os_family == "Debian"
+
+    - name: Add the PGDG apt repository
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt {{ ansible_distribution_release }}-pgdg main"
+        state: present
+        filename: pgdg
+      register: pgb_pgdg_repo
+      when: ansible_os_family == "Debian"
+
+    - name: Update the apt cache after adding PGDG
+      ansible.builtin.apt:
+        update_cache: true
+      when: ansible_os_family == "Debian" and pgb_pgdg_repo is changed
+
     - name: Install PgBouncer
       ansible.builtin.package:
         name: pgbouncer

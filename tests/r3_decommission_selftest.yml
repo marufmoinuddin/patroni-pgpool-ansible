@@ -141,6 +141,19 @@
           - "'haproxy_vip_address' in variables"
         fail_msg: "variables.yaml.example still ships pgpool settings, or lost the access-layer ones."
 
+    # ------------------------------------- PGDG provisioning coupling (R3)
+    # R3 deleted playbook 04, which was the only thing adding the PGDG apt
+    # repo. Playbook 10 gates on a PGDG-only PgBouncer version (Debian 12's
+    # native 1.18.0 predates [peers]), so if PGDG provisioning disappears
+    # again a fresh Debian build installs 1.18 and fails its own gate.
+    - name: The access layer provisions PGDG itself (R3 removed the only other source)
+      ansible.builtin.assert:
+        that:
+          - "'apt.postgresql.org' in (lookup('file', repo_root ~ '/playbooks/10_Deploy_HAProxy_PgBouncer.yml'))"
+        fail_msg: >-
+          playbook 10 gates on a PGDG-only PgBouncer version but no longer adds
+          the PGDG repo; a fresh Debian build would install 1.18.0 and fail.
+
     # -------------------------------------------------- the stack that remains
     - name: The access layer playbook keeps its hardening contract
       ansible.builtin.assert:
