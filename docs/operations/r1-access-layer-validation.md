@@ -369,7 +369,38 @@ cycle — a 24 h soak catches things a 20-minute window never sees (slow WAL
 growth, slot leaks, memory creep in the pooler, etcd compaction pauses).
 
 **The 24 h soak has been started** (2026-12-10 00:38 UTC) as systemd units on
-the leader, so it keeps running independently of any operator session:
+the leader:
+
+> ⚠️ **Interrupted at 5 h 38 m by a host reboot (06:18 UTC), restarted 09:54 UTC
+> as persistent units.** The original units were created with `systemd-run`,
+> which writes a *transient* unit — those do not survive a reboot, so the host
+> reboot silently killed both the soak and the canary. The log carries an
+> `# INTERRUPTED` marker at the gap; do not read across it as continuous data.
+>
+> The reboot also exposed two real defects, both now fixed and deployed:
+>
+> 1. **The access layer did not survive a reboot.** `/run` is tmpfs, so
+>    `/run/pgbouncer` vanished, and the unit's `ExecStartPre` runs as
+>    `User=postgres` — a non-root process cannot create `/run/pgbouncer`. All
+>    three nodes came back with the fleet stuck in `activating`, 3 of 5 ports
+>    listening, and the restart counter at **5832**. Fixed with
+>    `RuntimeDirectory=pgbouncer/%i` (systemd creates it as root before dropping
+>    privileges), verified by deleting `/run/pgbouncer` and starting the unit.
+> 2. **The canary could not write after any restart.** `canary_writer.sh` had
+>    `i=0` with no seeding, so it re-inserted ids that already existed and
+>    failed 100% of writes while still logging happily to `failed.log`. It now
+>    seeds from `SELECT max(id)`; the unit reads its password at runtime.
+>
+> **So the soak restarts from 09:54 UTC and must run 24 h from there.** The
+> interrupted attempt is evidence of the two bugs above, not of a soak.
+
+The units are now **persistent** (`/etc/systemd/system/*.service`, `enabled`),
+not transient, so a reboot restarts them instead of losing them:
+
+```bash
+systemctl status soak24 canary24          # both active, Restart=always
+tail -f /var/log/patroni/soak24.log       # one row per minute
+```
 
 ```bash
 systemctl status soak24 canary24          # both active, Restart=always
@@ -470,7 +501,7 @@ performance evidence; this run is the *correctness* evidence for a fresh build.
 | Pooler-kill client gap | ≤ budget (5 s) | 0.276–0.283 s across 3 kills (§4.3) | **PASS** |
 | Commit p50/p99 — FIRST-1 / quorum | informational | p99 64.3 vs **60.6 ms**; p99.9 158.2 vs **89.5 ms** | **PASS** (quorum wins the tail) |
 | etcd fsync p99 under load | < 10 ms | Bare metal NVMe **p99 8.223 ms** (etcd-like) / 6.598 ms; lab 12–13 ms is QEMU, not disk (§4.8) | **PASS** — re-verify on the production device |
-| 24 h soak at 1.5× peak | stable | 20-min sample 65/65 OK; **24 h run started 00:38 UTC** (§4.9) | **IN PROGRESS** |
+| 24 h soak at 1.5× peak | stable | 20-min sample 65/65 OK. First 24 h attempt **killed by a host reboot after 5 h 38 m** (0 CRITICAL in that window); restarted 09:54 UTC as persistent units (§4.9) | **IN PROGRESS — restarts from 09:54 UTC** |
 
 Seven of the eight gates are closed. The eighth is still running:
 
