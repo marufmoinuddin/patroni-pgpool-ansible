@@ -249,6 +249,17 @@ and shows no early instability, and it does **not** substitute for the gate:
 Results are recorded in §5 under the soak row. Do not mark the 24 h gate passed
 on the strength of a sample.
 
+**Sample result (2026-12-10, 20 min):** 65/65 samples `RESULT OK`, **0**
+CRITICAL, **0** non-zero monitor exits; canary writer accumulated 6,539
+acknowledged writes with 2 failures — both from the deliberate pooler kills in
+§4.3, none spontaneous. Raw log:
+[`tests/results/r1-2026-12-10/soak-sample-2026-12-10.log`](../../tests/results/r1-2026-12-10/soak-sample-2026-12-10.log).
+
+What this sample can and cannot say: it shows the monitor is stable and nothing
+degrades over 20 minutes of steady writes. It says nothing about a day-long
+cycle — a 24 h soak catches things a 20-minute window never sees (slow WAL
+growth, slot leaks, memory creep in the pooler, etcd compaction pauses).
+
 ## 5. Evidence table (fill in during the run)
 
 | Gate | Target (from Phase 0 sheet) | Measured | Pass? |
@@ -260,7 +271,7 @@ on the strength of a sample.
 | Pooler-kill client gap | ≤ budget (5 s) | 0.276–0.283 s across 3 kills (§4.3) | **PASS** |
 | Commit p50/p99 — FIRST-1 / quorum | informational | avg 10.3 ms vs 8.8 ms; **p99 not captured** | PARTIAL |
 | etcd fsync p99 under load | < 10 ms | 12.1–13.1 ms on the lab's virtio disk (§4.8) | **FAIL — lab hardware** |
-| 24 h soak at 1.5× peak | stable | 20-minute sample only (§4.9) | **NOT RUN** |
+| 24 h soak at 1.5× peak | stable | 20-min sample: 65/65 OK, 0 CRITICAL, 6,539 acks (§4.9) | **NOT RUN** (sample only) |
 
 Two cells are deliberately not "PASS":
 
