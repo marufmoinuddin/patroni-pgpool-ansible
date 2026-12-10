@@ -129,6 +129,36 @@ Record: commit p50/p99 in each mode, and the write-block behaviour when the
 sync standby is killed (FIRST-1 may fall to async; quorum should keep
 acknowledging via the second standby).
 
+**Measured 2026-12-10 (p99, the cell that was missing):** `pgbench -n -c 8 -j 4 -T 40`
+through the VIP write port with `--log`, percentiles computed from every
+per-transaction latency (9,644 quorum / 9,118 FIRST-1 samples):
+
+| | FIRST-1 (`true`) | **Quorum** | Delta |
+|---|---|---|---|
+| TPS | 228 | **241** | +6% |
+| Latency average | 35.1 ms | **33.2 ms** | −5% |
+| p50 | 33.1 ms | **31.4 ms** | −5% |
+| p95 | 51.2 ms | **48.5 ms** | −5% |
+| **p99** | 64.3 ms | **60.6 ms** | **−6%** |
+| **p99.9** | 158.2 ms | **89.5 ms** | **−43%** |
+| max | 181.9 ms | **103.8 ms** | **−43%** |
+
+This is the quorum-mode claim measured rather than argued: the *mean* barely
+moves, but the tail collapses — a slow standby stops setting the commit
+latency for everyone, because the other voter can acknowledge. For a telco
+workload the tail is the number that matters.
+
+Reproduce:
+```bash
+for mode in quorum true; do
+  patronictl -c /etc/patroni/patroni.yml edit-config -s synchronous_mode=$mode --force
+  pgbench -n -c 8 -j 4 -T 40 --log --log-prefix=/tmp/$mode \
+    -h $VIP -p 5000 -U $USER $DB
+done
+# percentiles: cat /tmp/$mode* | awk '{print $3}' | sort -n | awk ...
+```
+Restore `synchronous_mode=quorum` afterwards — it is the shipped default.
+
 ### 4.5 Pooler-instance kill under load, etcd-outage VIP behaviour
 
 Record what the VIP does when etcd quorum is lost (chaos scenario 5) and when
@@ -260,6 +290,28 @@ degrades over 20 minutes of steady writes. It says nothing about a day-long
 cycle — a 24 h soak catches things a 20-minute window never sees (slow WAL
 growth, slot leaks, memory creep in the pooler, etcd compaction pauses).
 
+**The 24 h soak has been started** (2026-12-10 00:38 UTC) as systemd units on
+the leader, so it keeps running independently of any operator session:
+
+```bash
+systemctl status soak24 canary24          # both active, Restart=always
+tail -f /var/log/patroni/soak24.log       # one row per minute
+```
+
+Each row carries the health verdict, current leader, canary acked/failed
+counters and the `pg_wal` size, so WAL creep shows up as a trend without any
+post-processing. Read it with:
+
+```bash
+grep -c "RESULT CRITICAL" /var/log/patroni/soak24.log   # must be 0
+awk '{print $NF}' /var/log/patroni/soak24.log | sort -u  # WAL trend
+tail -1 /var/log/patroni/soak24.log                      # progress
+```
+
+Completion marker: `# 24h soak complete <timestamp>`. **Until that line exists,
+the gate is still NOT RUN** — the units running is not the result. Stop early
+with `systemctl stop soak24 canary24`.
+
 ## 5. Evidence table (fill in during the run)
 
 | Gate | Target (from Phase 0 sheet) | Measured | Pass? |
@@ -269,9 +321,9 @@ growth, slot leaks, memory creep in the pooler, etcd compaction pauses).
 | Split-brain samples | 0 | 0 across all campaigns | **PASS** |
 | Reads on all 3 nodes | all non-zero | 6.3 / 14.0 / 13.2 MB per backend | **PASS** |
 | Pooler-kill client gap | ≤ budget (5 s) | 0.276–0.283 s across 3 kills (§4.3) | **PASS** |
-| Commit p50/p99 — FIRST-1 / quorum | informational | avg 10.3 ms vs 8.8 ms; **p99 not captured** | PARTIAL |
+| Commit p50/p99 — FIRST-1 / quorum | informational | p99 64.3 vs **60.6 ms**; p99.9 158.2 vs **89.5 ms** | **PASS** (quorum wins the tail) |
 | etcd fsync p99 under load | < 10 ms | 12.1–13.1 ms on the lab's virtio disk (§4.8) | **FAIL — lab hardware** |
-| 24 h soak at 1.5× peak | stable | 20-min sample: 65/65 OK, 0 CRITICAL, 6,539 acks (§4.9) | **NOT RUN** (sample only) |
+| 24 h soak at 1.5× peak | stable | 20-min sample 65/65 OK; **24 h run started 00:38 UTC** (§4.9) | **IN PROGRESS** |
 
 Two cells are deliberately not "PASS":
 
