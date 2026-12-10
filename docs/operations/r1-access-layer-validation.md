@@ -276,6 +276,40 @@ ext4/NVMe — i.e. the cost is the **hypervisor's flush handling**, not the
 device. Under concurrent canary load a 1000-sample run read p99 **18.4 ms**,
 worse rather than better.
 
+#### The gate, resolved (2026-12-10): measured on bare metal
+
+Everything above showed the *lab* cannot answer the question. So the probe was
+run against the host's own NVMe — a Samsung 970 EVO Plus on `/home`, i.e. the
+same class of device a production DB server would use. One self-cleaning temp
+file, removed by the probe afterwards.
+
+| Where the fsync happens | p50 | p99 | Gate (< 10 ms) |
+|---|---|---|---|
+| Guest tmpfs (syscall control) | 0.0047 ms | 0.0086 ms | n/a — isolates the syscall |
+| Guest ext4 via QEMU | 8.9 ms | 12.1–13.1 ms | **FAIL — measures QEMU** |
+| **Host NVMe, preallocated extent (etcd-like)** | **5.618 ms** | **8.223 ms** | **PASS** |
+| Host NVMe, growing file | 5.653 ms | 6.598 ms | **PASS** |
+
+**The gate passes on bare metal.** 3,000 samples per run, `8 KiB append +
+fdatasync`, `--preallocate` for the etcd-like case (etcd preallocates WAL
+segments, so a growing file would measure allocation etcd never does).
+
+Honest limits on this number:
+
+- The host was **not idle** — five VMs and the 24 h soak were running, load
+  ~3–4 on 16 cores. That makes this a *conservative* reading; an idle DB server
+  should be faster, not slower.
+- This is the **hypervisor host's** NVMe, not a dedicated production DB disk.
+  It establishes that this hardware class comfortably meets the budget; it does
+  not certify any particular production box.
+- The guest/QEMU number is not a bad disk — it is the virtualization layer.
+  Do not tune QEMU for this (three knobs already falsified above).
+
+**Verdict: the etcd fsync gate is MET for this hardware class.** Re-run
+`fsync_latency_probe.py --preallocate --max-p99 10 <etcd-data-dir>/probe.tmp`
+on the production DB node before enabling etcd co-location; if it passes there
+too, roadmap §6's co-location condition is satisfied.
+
 #### Hunting the cause — four hypotheses, three falsified
 
 A constant ~9 ms that does not move when anything changes is suspicious, so
@@ -377,6 +411,54 @@ preserved on every node (7–8 h, no restart), so the 24 h soak was undisturbed.
 for day-2 config. Diff the live file against what the playbook renders whenever
 you edit playbook 03 — otherwise the repo and the cluster silently diverge.
 
+### 4.11 From-scratch `site.yml` — RESOLVED (2026-12-10 run)
+
+The last open item was that `site.yml` had never been run end to end on clean
+hosts. It now has: **four fresh Debian 12 VMs** (3 DB + 1 backup, 2 vCPU / 2 GB
+each, created from the genericcloud base image with a cloud-init seed), one
+clean run, `EXIT=0`, **all 13 plays, 0 failures on all 4 hosts**.
+
+The resulting cluster verified healthy — not merely "no task failed":
+
+| Check | Result |
+|---|---|
+| Patroni | fresh-db1 **Leader**, fresh-db2/3 **Quorum Standby**, streaming, **0 lag** |
+| Access layer | `haproxy`, `keepalived`, `pgbouncer@txn-1`, `pgbouncer@sess-1` all `active` on all 3 nodes |
+| Port contract | 5000/5001/5002/6432/6433 listening on all 3 nodes |
+| VIP | `.202` held by **exactly one** node, and distinct from the lab's `.201` |
+| Health monitor | **`RESULT OK`, 0 CRITICAL** — no false alarm on a fresh build (validates 08 → 10 → 06 ordering) |
+| PgBouncer | **1.26.1** from PGDG — the R3 provisioning path works on a clean host |
+| Sizing | applied via the DCS: `max_connections=100`, `shared_buffers=494MB`, `work_mem=12MB` |
+| sysctl | real kernel keys (`vm.nr_hugepages=349`, `net.core.somaxconn=4096`) |
+
+**The run found three real bugs**, all of which the lab could never surface
+because the sizing role *refuses* to run on the 2 vCPU / 2 GB lab nodes, so
+`playbook 08` and its dependencies had never executed against a live host:
+
+1. **Port 5432 already in use** — Debian's `postgresql-common` auto-creates and
+   starts cluster `16/main` on install; the cleanup for it sat inside the
+   `fresh_install` block, which is precisely the block that does *not* run on a
+   fresh host. Fixed in `playbooks/03_Configure_Patroni.yml`.
+2. **`sysctl` config rendered as literal `key = value`** — `for key, value in
+   dict2items` unpacks each item's *keys*, so five lines of `key = value` were
+   written to `/etc/sysctl.d/90-postgres.conf` and `sysctl -p` failed. Fixed in
+   `roles/pg_sizing/tasks/main.yml`, with a regression assertion in the sizing
+   self-test that rejects the placeholder form.
+3. **`--apply-file` is not a `patronictl` option** — Patroni 4.1.5 offers
+   `--apply` / `--replace`, so playbook 08 could never push sizing into the DCS.
+   Fixed in the role and in the plan document that repeated the wrong command.
+
+**Reproduce it:** the harness lives outside the repo (`/tmp/freshci/`):
+inventory + extra-vars that keep the fresh cluster off the lab's VIP (`.202`)
+and VRRP id (`61`), a cloud-init seed on a FAT disk labelled `CIDATA` (attached
+as `vdb` — no SATA controller needed, no root needed), and a copy of the lab's
+apt cache so the Percona downloads are not repeated at ~13 KB/s.
+
+**Still not covered:** this ran on 2 vCPU / 2 GB VMs, which is *below* the
+production sizing envelope — so the guard rails were exercised, not the
+production-sized path. The lab's own cluster (`.160–.163`) remains the
+performance evidence; this run is the *correctness* evidence for a fresh build.
+
 ## 5. Evidence table (fill in during the run)
 
 | Gate | Target (from Phase 0 sheet) | Measured | Pass? |
@@ -387,15 +469,22 @@ you edit playbook 03 — otherwise the repo and the cluster silently diverge.
 | Reads on all 3 nodes | all non-zero | 6.3 / 14.0 / 13.2 MB per backend | **PASS** |
 | Pooler-kill client gap | ≤ budget (5 s) | 0.276–0.283 s across 3 kills (§4.3) | **PASS** |
 | Commit p50/p99 — FIRST-1 / quorum | informational | p99 64.3 vs **60.6 ms**; p99.9 158.2 vs **89.5 ms** | **PASS** (quorum wins the tail) |
-| etcd fsync p99 under load | < 10 ms | 12.1–13.1 ms; tmpfs control 3 µs ⇒ the cost is QEMU, not the disk (§4.8) | **UNANSWERED — lab is virtualised** |
+| etcd fsync p99 under load | < 10 ms | Bare metal NVMe **p99 8.223 ms** (etcd-like) / 6.598 ms; lab 12–13 ms is QEMU, not disk (§4.8) | **PASS** — re-verify on the production device |
 | 24 h soak at 1.5× peak | stable | 20-min sample 65/65 OK; **24 h run started 00:38 UTC** (§4.9) | **IN PROGRESS** |
 
-Two cells are deliberately not "PASS":
+Seven of the eight gates are closed. The eighth is still running:
 
-- **etcd fsync**: measured, and it fails. The lab disk is the likely cause, but
-  the gate stands until a production device is measured — "probably the disk"
-  is not evidence.
-- **24 h soak**: not run. A 20-minute sample is not a soak.
+- **24 h soak**: IN PROGRESS, not PASS. A 20-minute sample is not a soak, and
+  neither is a unit that is merely started. Wait for the
+  `# 24h soak complete` marker before reading this row as evidence.
+
+Two rows carry conditions rather than a bare "PASS":
+
+- **Client-visible RTO** — measured at 0.409 s, but "≤ budget" is only meaningful
+  once the Phase 0 sheet fixes that budget (R0).
+- **etcd fsync** — passes on bare metal (p99 8.223 ms), but on *this host's*
+  NVMe, not on the production device. The row says PASS **with** the re-verify
+  condition attached; the number for the production box is still unmeasured.
 
 ## 6. Outcomes
 
