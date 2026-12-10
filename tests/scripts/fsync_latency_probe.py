@@ -26,10 +26,21 @@ import time
 BLOCK_SIZE = 8192  # etcd WAL record size used by the roadmap's reference test
 
 
-def measure(path: str, iterations: int) -> list:
+def measure(path: str, iterations: int, preallocate: bool = False) -> list:
+    """Time 8 KiB append + fdatasync cycles.
+
+    preallocate matters more than it looks: etcd preallocates WAL segments, so
+    its writes land inside an already-allocated extent. A probe that merely
+    appends measures the filesystem *allocating* blocks - on qcow2 that means
+    COW metadata work, which can dominate the number and misattribute a
+    hypervisor cost to fsync. With preallocate the extent exists first.
+    """
     block = b"\0" * BLOCK_SIZE
     samples = []
+    total = iterations * BLOCK_SIZE
     with open(path, "wb", buffering=0) as handle:
+        if preallocate:
+            os.posix_fallocate(handle.fileno(), 0, total)
         for _ in range(iterations):
             started = time.monotonic()
             handle.write(block)
@@ -52,14 +63,18 @@ def main() -> int:
     parser.add_argument("--samples", type=int, default=2000, help="number of write+fdatasync cycles (default 2000)")
     parser.add_argument("--max-p99", type=float, default=None, metavar="MS",
                         help="fail (exit 1) if p99 exceeds this many milliseconds; roadmap target is 10")
+    parser.add_argument("--preallocate", action="store_true",
+                        help="fallocate the extent first, like etcd's preallocated WAL segment "
+                             "(without it the probe also measures block allocation / qcow2 COW)")
     args = parser.parse_args()
 
     if os.path.exists(args.path):
         sys.exit(f"refusing to overwrite existing file: {args.path}")
 
-    samples = measure(args.path, args.samples)
+    samples = measure(args.path, args.samples, args.preallocate)
 
-    print(f"probe        : {args.path} ({args.samples} x {BLOCK_SIZE}B + fdatasync)")
+    mode = "preallocated extent" if args.preallocate else "growing file"
+    print(f"probe        : {args.path} ({args.samples} x {BLOCK_SIZE}B + fdatasync, {mode})")
     print(f"p50          : {percentile(samples, 50):.3f} ms")
     print(f"p90          : {percentile(samples, 90):.3f} ms")
     print(f"p99          : {percentile(samples, 99):.3f} ms")

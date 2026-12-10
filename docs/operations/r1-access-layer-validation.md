@@ -276,14 +276,39 @@ ext4/NVMe — i.e. the cost is the **hypervisor's flush handling**, not the
 device. Under concurrent canary load a 1000-sample run read p99 **18.4 ms**,
 worse rather than better.
 
+#### Hunting the cause — four hypotheses, three falsified
+
+A constant ~9 ms that does not move when anything changes is suspicious, so
+each plausible cause was **tested** rather than assumed. All runs: 2000
+samples, same 8 KiB + `fdatasync` path, on `debian-br1` (same qcow2 backing,
+no cluster role) so the measurement cluster stayed untouched.
+
+| Hypothesis | Change made | p50 | Verdict |
+|---|---|---|---|
+| Baseline (db nodes / br1) | `cache=writeback`, `io=threads` | 8.66 ms | — |
+| QEMU write cache | `cache=none` (`O_DIRECT`) | **8.96 ms** | **falsified** |
+| qcow2 COW allocation | `posix_fallocate` first (etcd-like preallocated WAL segment) | **8.99 ms** | **falsified** |
+| Guest writeback throttling | `/sys/block/vda/queue/wbt_lat_usec` 75000 → 0 | **8.96 ms** | **falsified** |
+| Is it even fsync? | write-only vs write+fsync | **0.004 ms** vs **8.75 ms** | flush is the whole cost |
+
+The last row settles it: the write lands in 4 µs, so **the entire ~9 ms is the
+flush request**, and it survives every knob that a guest operator can turn.
+That makes it the *host's* `fsync` latency presented to the guest — this host
+runs 4 VMs at load ~2.3 with `wbt_lat_usec=2000` on its NVMe.
+
 **Conclusion:** this probe cannot evaluate the etcd fsync gate on a
-virtualised lab, because it measures QEMU. The gate stays **UNANSWERED for
-production** — not "passed with a caveat" — and must be re-run on the real
-device before etcd is declared fit. That is a stronger requirement than the
-earlier wording ("the lab disk is probably the cause"), and it points at
-remediation the operator controls: `cache=none`/`io=native`, or a raw LVM
-volume instead of qcow2, may bring the guest within budget — worth testing
-before blaming hardware.
+virtualised lab, because it measures the host's flush path, not the target
+device. The gate stays **UNANSWERED for production** — not "passed with a
+caveat" — and must be re-run on bare metal before etcd is declared fit.
+
+Two consequences worth keeping:
+
+1. **Do not try to fix this by tuning QEMU.** `cache=none`, preallocation and
+   disabling WBT were all measured and none of them moved the number. Chasing
+   those would burn a day and change nothing.
+2. **The probe takes `--preallocate`** because etcd preallocates WAL segments;
+   measuring on a growing file adds allocation work that etcd never does. It
+   changed nothing here, but on a differently-backed store it would.
 
 ### 4.9 Soak (the 24 h gate, as a bounded sample)
 
