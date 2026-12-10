@@ -165,7 +165,7 @@ The [production-focused audit](docs/audits/patroni-pgpool-ansible-audit-2026-12-
 | **Roadmap R3** — pgpool decommissioned | Playbook 04, `pgpool_role_signal.sh` + its `on_role_change` callback, the pgpool superuser, the watchdog/PCP health checks and every `pgpool_*` / `pcp_*` / `wd_*` variable are gone; `site.yml` deploys 10 instead, and the sizing algorithm no longer reconciles `max_connections` with pgpool's worst case (so `max_connections` drops to the plan's 100/100/242 and `work_mem` rises). |
 | **Roadmap R4** — CI that deploys | `tests/integration/` renders the **real** configs out of playbook 10 and runs them in containers (`psql -> haproxy -> pgbouncer -> postgres`), asserting auth_query/userlist wiring, pool modes, the 6432/6433 port contract, the `max_packet_size` ceiling and peer parsing — 17 checks, mutation-tested, one CI job. |
 
-Still open (tracked for the next pass): the ansible-lint backlog itself (~300 findings, visible in the advisory CI job), runtime validation of the TLS paths on a staging cluster, and the R4 scheduled 3-node lab run with the canary writer (the container integration test covers deploy-level wiring on every PR; the lab gates for failover timing stay manual).
+Still open (tracked for the next pass): the ansible-lint backlog (measured 293 findings: 117 `fqcn`, 49 `yaml[truthy]`, 31 `yaml[line-length]` — two thirds are mechanical, the rest are `ignore-errors`/`no-changed-when` decisions that need care), runtime validation of the TLS paths on a staging cluster, and the R4 scheduled 3-node lab run with the canary writer (the container integration test covers deploy-level wiring on every PR; the lab gates for failover timing stay manual).
 
 ---
 

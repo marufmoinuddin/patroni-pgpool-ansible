@@ -59,8 +59,16 @@ echo "kill at      : $(date -Is -d @$KILL_TS 2>/dev/null || echo "$KILL_TS")"
 echo "resumed at   : $(date -Is -d @$RESUME_TS 2>/dev/null || echo "$RESUME_TS")"
 echo "client-visible write gap: ${GAP}s (budget: ${MAX_GAP}s)"
 
-if [ "$(echo "$GAP > $MAX_GAP" | bc)" -eq 1 ]; then
-  echo "FAIL: pooler-instance kill exceeded the availability budget"
+# Fail closed: bc is not installed on a minimal Debian host, and the old
+# `[ "$(echo ... | bc)" -eq 1 ]` form silently evaluated to nothing there -
+# so the gate printed PASS no matter what the gap was.
+if [ -z "$GAP" ]; then
+  echo "FAIL: no acknowledged writes inside the kill window - cannot measure the gap"
   exit 2
 fi
-echo "PASS: the fleet absorbed the instance kill within budget"
+if ! awk -v g="$GAP" -v m="$MAX_GAP" 'BEGIN { exit !(g > m) }'; then
+  echo "PASS: the fleet absorbed the instance kill within budget (${GAP}s <= ${MAX_GAP}s)"
+  exit 0
+fi
+echo "FAIL: pooler-instance kill exceeded the availability budget (${GAP}s > ${MAX_GAP}s)"
+exit 2

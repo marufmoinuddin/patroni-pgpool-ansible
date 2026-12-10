@@ -93,6 +93,27 @@ SSH_USER=root tests/scripts/pooler_kill_test.sh 192.168.122.160 txn-1 tests/resu
 Records the client-visible gap when one fleet instance dies. Pass within the
 agreed budget; the number goes in the evidence table either way.
 
+**Measured 2026-12-10** (canary writer at 0.2 s cadence through `:5000`, budget 5 s):
+
+| Kill | Client-visible write gap |
+|---|---|
+| `pgbouncer@txn-1` on db1 (the VIP holder) | **0.283 s** |
+| `pgbouncer@sess-1` on db1 | **0.280 s** |
+| `pgbouncer@txn-1` on db2 (not the VIP holder) | **0.276 s** |
+
+Read these against the measurement floor: the canary writes every 0.2 s, so a
+gap near 0.28 s means **no stall beyond sampling granularity**. Killing a fleet
+instance cost the write path nothing measurable, which is the fleet doing its
+job — the other nodes' poolers absorb the connections while systemd restarts
+the dead one.
+
+> **The harness had a verdict bug, now fixed.** It compared the gap with
+> `[ "$(echo "$GAP > $MAX_GAP" | bc)" -eq 1 ]`, and `bc` is not installed on a
+> minimal Debian host. The empty substitution made the test non-zero exit
+> silently impossible: **it printed PASS for any gap**. It now fails closed —
+> no measurable window ⇒ FAIL, and the comparison is `awk`, not `bc`. Verified
+> by running with a 0.1 s budget: `FAIL ... (0.279s > 0.1s)`, exit 2.
+
 ### 4.4 Quorum-commit A/B (roadmap §4)
 
 ```bash
@@ -189,18 +210,64 @@ converted in place, so the new play order (08 → 10 → 06) has been verified b
 syntax check and by 06 running against the live access layer, not by a fresh
 provision.
 
+### 4.8 etcd WAL fsync latency (roadmap §6 gate: p99 < 10 ms)
+
+```bash
+tests/scripts/fsync_latency_probe.py --samples 2000 --max-p99 10 /var/lib/etcd/wal_probe.tmp
+```
+
+Measures the syscall path etcd's WAL uses (8 KiB append + `fdatasync`) on the
+data directory's filesystem, and exits 1 when p99 exceeds the budget.
+
+**Measured 2026-12-10 on the lab, 2000 samples per node:**
+
+| Node | p50 | p99 | p99.9 | max |
+|---|---|---|---|---|
+| db1 | 8.98 ms | **12.13 ms** | 21.83 ms | 28.75 ms |
+| db2 | 8.95 ms | **12.76 ms** | 19.93 ms | 22.05 ms |
+| db3 | 8.93 ms | **13.10 ms** | 19.55 ms | 20.70 ms |
+
+**This gate FAILS on the lab and the gate is right to fail.** The VMs sit on a
+shared virtio disk (`lsblk` reports `ROTA=1`, `SCHED=none`), which is exactly
+the configuration the roadmap warns against. The measurement does not
+extrapolate to production: it says *this* disk cannot hold the etcd fsync
+budget, so a production build must re-run this probe on the dedicated
+NVMe/SSD device before etcd is declared fit. Under concurrent canary load a
+1000-sample run measured p99 **18.4 ms**, i.e. the margin is worse, not better,
+when the cluster is busy.
+
+### 4.9 Soak (the 24 h gate, as a bounded sample)
+
+The 24 h soak at 1.5× peak needs a day of lab time; what was run here is a
+**20-minute sample**, labelled as such — it proves the instrumentation works
+and shows no early instability, and it does **not** substitute for the gate:
+
+```bash
+# health monitor every 30 s + canary acked/failed counters, for 20 minutes
+```
+
+Results are recorded in §5 under the soak row. Do not mark the 24 h gate passed
+on the strength of a sample.
+
 ## 5. Evidence table (fill in during the run)
 
 | Gate | Target (from Phase 0 sheet) | Measured | Pass? |
 |---|---|---|---|
-| Hard-crash failovers, zero lost commits | 50/50 | | |
-| Client-visible RTO | ≤ budget | | |
-| Split-brain samples | 0 | | |
-| Reads on all 3 nodes | all non-zero | | |
-| Pooler-kill client gap | ≤ budget | | |
-| Commit p50/p99 — FIRST-1 / quorum | | | |
-| etcd fsync p99 under load | < 10 ms | | |
-| 24 h soak at 1.5× peak | stable | | |
+| Hard-crash failovers, zero lost commits | 50/50 | 50/50, 0 lost, 7,994 acknowledged writes | **PASS** |
+| Client-visible RTO | ≤ budget | max 0.409 s (50-run campaign) | PASS, pending the R0 budget |
+| Split-brain samples | 0 | 0 across all campaigns | **PASS** |
+| Reads on all 3 nodes | all non-zero | 6.3 / 14.0 / 13.2 MB per backend | **PASS** |
+| Pooler-kill client gap | ≤ budget (5 s) | 0.276–0.283 s across 3 kills (§4.3) | **PASS** |
+| Commit p50/p99 — FIRST-1 / quorum | informational | avg 10.3 ms vs 8.8 ms; **p99 not captured** | PARTIAL |
+| etcd fsync p99 under load | < 10 ms | 12.1–13.1 ms on the lab's virtio disk (§4.8) | **FAIL — lab hardware** |
+| 24 h soak at 1.5× peak | stable | 20-minute sample only (§4.9) | **NOT RUN** |
+
+Two cells are deliberately not "PASS":
+
+- **etcd fsync**: measured, and it fails. The lab disk is the likely cause, but
+  the gate stands until a production device is measured — "probably the disk"
+  is not evidence.
+- **24 h soak**: not run. A 20-minute sample is not a soak.
 
 ## 6. Outcomes
 

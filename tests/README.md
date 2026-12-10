@@ -26,7 +26,8 @@ Run these from a separate host during every failover test:
 | `scripts/canary_analyze.sh` | Compares the canary log against the table: lost acknowledged commits (RPO evidence) and the max client-visible write gap (RTO evidence) |
 | `scripts/splitbrain_probe.sh` | Connects directly to every DB node once per second; flags any moment with more than one writable node |
 | `scripts/read_distribution.sh` | **Roadmap R1 gate:** samples HAProxy's admin socket on every node and proves reads are served by all 3 backends on the `:5001` listener |
-| `scripts/pooler_kill_test.sh` | **Roadmap §3.2 chaos test:** kills one PgBouncer fleet instance under canary load and measures the client-visible write gap against a budget |
+| `scripts/pooler_kill_test.sh` | **Roadmap §3.2 chaos test:** kills one PgBouncer fleet instance under canary load and measures the client-visible write gap against a budget. Fails closed: no measurable window ⇒ FAIL (a missing `bc` used to make it print PASS unconditionally) |
+| `scripts/fsync_latency_probe.py` | **Roadmap §6 gate:** measures WAL `fdatasync` latency percentiles on the etcd data directory's filesystem; `--max-p99 10` makes it exit 1 over budget |
 | `scripts/r1_gate_campaign.sh` | **Roadmap R1 gate:** drives N consecutive hard-crash failovers and fails on any lost acknowledged commit, split-brain sample, or RTO overrun. Runbook: [docs/operations/r1-access-layer-validation.md](../docs/operations/r1-access-layer-validation.md) |
 
 One-time setup for the canary (against the write endpoint):
