@@ -34,8 +34,15 @@ touch "$ACKED" "$FAILED"
 stop() { echo "$(date -Is) canary writer stopped at id=$i" >> "$ACKED"; exit 0; }
 trap stop INT TERM
 
-i=0
-echo "$(date -Is) canary writer started (host=$PGHOST port=$PGPORT interval=${INTERVAL}s)"
+# Seed from the table. Without this the counter restarts at 0 on every
+# process start, so after the first run EVERY subsequent insert is a
+# duplicate-key failure - the writer looks alive (it logs to failed.log)
+# while producing no evidence at all. Seen live: the host reboot killed the
+# soak's writer, and on restart it failed 100% of writes because ids 1..1200
+# already existed.
+i=$(psql -qAt -c 'SELECT COALESCE(max(id),0) FROM canary' 2>/dev/null || echo 0)
+case "$i" in ''|*[!0-9]*) i=0 ;; esac
+echo "$(date -Is) canary writer started (host=$PGHOST port=$PGPORT interval=${INTERVAL}s, seeded at id=$i)"
 while true; do
   i=$((i + 1))
   if printf 'INSERT INTO canary(id, ts) VALUES (%s, now());' "$i" | psql -qAt >/dev/null 2>&1; then

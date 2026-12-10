@@ -303,6 +303,12 @@
           Type=simple
           User=postgres
           Group=postgres
+          # systemd creates this as root BEFORE dropping to User=, which is the
+          # whole point: /run is tmpfs, so after any reboot /run/pgbouncer is
+          # gone, and a non-root ExecStartPre cannot recreate it. Without this
+          # line the fleet fails forever after a reboot (observed live: the
+          # restart counter reached 5832 while the access layer was down).
+          RuntimeDirectory=pgbouncer/%i
           ExecStartPre=/usr/bin/install -d -o postgres -g postgres -m 700 {{ pgbouncer_run_dir }}/%i
           ExecStart={{ pgbouncer_bin }} {{ pgbouncer_conf_dir }}/pgbouncer-%i.ini
           ExecReload=/bin/kill -s HUP $MAINPID
