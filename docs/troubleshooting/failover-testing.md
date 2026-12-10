@@ -2,8 +2,26 @@
 
 > 🧪 Do this in a test environment first. It is the only way to trust your HA cluster.
 
+> ## ⚠️ Tests 3 and 4 are pgpool-era — do not follow them
+>
+> **Test 3** (kill the pgpool watchdog leader) and **Test 4** (planned
+> switchover detection gap) exercise pgpool-II, which roadmap **R3 removed**.
+> Their `pcp_watchdog_info` / `pcp_node_info` / `pcppass` commands will not run
+> on this stack, and the callback they describe (`pgpool_role_signal.sh`) is
+> gone — HAProxy's `inter 1s fall 2` health checks replaced it.
+>
+> **Tests 1, 2 and 5 are still valid** (kill a primary, kill a replica, the
+> automated harness) and are stack-agnostic. For current procedure and measured
+> numbers use:
+> - [`tests/scripts/r1_gate_campaign.sh`](../../tests/scripts/r1_gate_campaign.sh) —
+>   the 50-run hard-crash gate
+> - [`tests/scripts/splitbrain_probe.sh`](../../tests/scripts/splitbrain_probe.sh) —
+>   per-node writability observer
+> - [R1 Access-Layer Validation](../operations/r1-access-layer-validation.md) —
+>   the runbook and the gate table
+
 This document is the canonical home for all **failover-testing procedure and
-methodology** for the Patroni + pgpool-II cluster. For the actual validation
+methodology** for this cluster. For the actual validation
 results — 5 consecutive power-loss failover iterations, zero lost commits,
 zero split-brain, per-iteration timelines and durability tables — see
 **[Step 6 Failover Validation Report](../solutions/failover-test-report.md)**.
@@ -49,7 +67,7 @@ systemctl start patroni       # on db3
 patronictl -c /etc/patroni/patroni.yml list
 ```
 
-## Test 3 — Kill the pgpool Watchdog Leader
+## Test 3 — Kill the pgpool Watchdog Leader *(removed with R3 — historical)*
 
 ```bash
 # 1. Find which pgpool node owns the VIP
@@ -64,7 +82,7 @@ ip addr show eth0 | grep 192.168.122.200   # run on other nodes
 # 4. Applications keep connecting to the SAME VIP — nothing changed for them
 ```
 
-## Test 4 — Planned Switchover (NOT zero-downtime — detection gap)
+## Test 4 — Planned Switchover *(pgpool-era — superseded, historical)*
 
 > ⚠️ **Correction (2026-08-12):** this test was previously labeled
 > "Zero Downtime". That is **not true today**. A clean `patronictl switchover`

@@ -11,12 +11,11 @@
 | **Patroni won't start after reboot** | Patroni raced etcd at boot | `ExecStartPre=/usr/local/sbin/wait_for_etcd.sh` waits for DCS; check `journalctl -u patroni` and `/var/log/patroni/cluster_health.log` |
 | **etcd member fails GPG validation** | Fresh OS missing Percona keys | The RPM installs its own key; the playbook uses `disable_gpg_check: true` for the release RPM |
 | **Replicas stuck with lag** | Replication slot missing / WAL removed | `patronictl -c /etc/patroni/patroni.yml list`; check `pg_replication_slots`; a full `pg_basebackup` may be needed |
-| **VIP not moving** | sudoers / capability issues | `sudoers.d/pgpool-vip` entry present? `journalctl -u pgpool` for vip_up/down errors |
-| **Watchdog not forming** | Firewall 9000, auth key mismatch, heartbeat port collision | Open UDP/TCP 9000 (wd_port) and 9694 (heartbeat_port) between nodes; `wd_authkey` identical everywhere; heartbeat_port MUST differ from wd_port; nodes reachable |
-| **pgpool rejects config** | Unindexed `wd_*` params | Pgpool 4.5+ requires `wd_port0/1/2` (indexed); remove bare `wd_port`, `wd_authkey`, etc. |
-| **Debian pgpool2 missing / wrong version** | PGDG repo not added, or an old native 4.3.5 pin left over | Debian uses PGDG pgpool-II 4.7: ensure `/usr/share/keyrings/pgdg.gpg` + the `apt.postgresql.org` repo exist, remove any `/etc/apt/preferences.d/pgpool2` pin, then `apt install pgpool2=4.7.2-1.pgdg* libpgpoolpcp3=4.7.2-1.pgdg* postgresql-16-pgpool2=4.7.2-1.pgdg*` |
-| **Cannot connect via VIP** | VIP on wrong node / pgpool not started | `ip addr` (who owns .200?), `pcp_watchdog_info`, `systemctl status pgpool` |
-| **pool_passwd auth fails** | MD5 vs SCRAM mismatch | This repo uses a plaintext `pool_passwd` + `pool_hba.conf` (SCRAM-safe); keep file perms 0640 |
+| **VIP not moving** | keepalived lost quorum or HAProxy is down | `systemctl status keepalived haproxy`; `journalctl -u keepalived`; check the `vrrp_script` in `/etc/keepalived/keepalived.conf` — the VIP follows HAProxy health, not DB leadership |
+| **PgBouncer version gate fails at deploy** | Distro archive too old, or a vulnerable release | Debian 12's own pgbouncer is 1.18.0 (predates `[peers]`); ensure the PGDG repo exists (`/usr/share/keyrings/pgdg.gpg` + `apt.postgresql.org`), then `apt install pgbouncer`. Playbook 10 refuses <1.19 and 1.21.0–1.26.0 (CVE-2026-107348) |
+| **Cannot connect via VIP** | Access layer down, or wrong port | `ip -4 addr show \| grep 192.168.122.201` (who owns it?), `systemctl status haproxy pgbouncer@txn-1`, then try `:5000` (writes) / `:5001` (reads) / `:5002` (session) — each is a different listener |
+| **Logins fail with a wrong password** | `auth_query` chain broken | PgBouncer asks PostgreSQL for the password (`auth_user`/`auth_dbname=postgres`), so check `pgbouncer.get_auth()` exists, `auth_file` is readable by the pgbouncer user, and the role exists |
+| **Health monitor reports CRITICAL on access_ports** | A fleet instance or a port is down | `bash /usr/local/sbin/cluster_health.sh`; `systemctl is-active haproxy keepalived pgbouncer@txn-1 pgbouncer@sess-1`; `ss -lnt \| grep -E ':(5000\|5001\|5002\|6432\|6433) '` |
 | **pgBackRest fails** | SSH keys / stanza missing | Run `stanza-create` first; `sudo -iu postgres pgbackrest --stanza=maruf info`; check `repo1-host` |
 | **PMM not reachable** | Docker port mapping / firewall (only if PMM re-enabled — play 07 is disabled by policy) | Image listens on 8443 internally → map `-p 443:8443`; open 443 on backup node; iptables FORWARD ACCEPT for 443 |
 | **`patronictl restart` hangs** | Interactive prompt | Use `patronictl restart maruf --no-wait` (or `-w` to wait) — never run bare in automation |
@@ -27,5 +26,5 @@
 ## Further Reading
 
 - [Operations Guide](../operations/operations.md) — the command reference used above
-- [Manual Deployment](../deployment/manual.md) — dual-distro path differences (especially the Debian pgpool trap)
+- [Manual Deployment](../deployment/manual.md) — dual-distro path differences (especially the PGDG/PgBouncer version trap)
 - [Security](../operations/security.md) — password/auth-related failure modes

@@ -1,8 +1,9 @@
 # Documentation Index
 
-Reference documentation for the Patroni + PostgreSQL + HAProxy + PgBouncer HA cluster (pgpool-II was removed in roadmap R3; the pgpool pages below remain as reference for the earlier design).
-Start with the [Quick Start](getting-started/quick-start.md); the complete
-narrative guide is [postgresql-ha-patroni-pgpool-complete-guide.md](postgresql-ha-patroni-pgpool-complete-guide.md).
+Reference documentation for the Patroni + PostgreSQL + HAProxy + PgBouncer HA cluster.
+Start with the [Quick Start](getting-started/quick-start.md).
+The pgpool-era guides were removed with roadmap R3 — they documented a stack
+this repository no longer deploys.
 
 ## Getting started
 
@@ -18,7 +19,6 @@ narrative guide is [postgresql-ha-patroni-pgpool-complete-guide.md](postgresql-h
 | [Architecture](concepts/architecture.md) | Component overview and data/access plane split |
 | [HA Fundamentals](concepts/ha-fundamentals.md) | Quorum, leader lock, fencing, RPO/RTO |
 | [Patroni Internals](concepts/patroni-internals.md) | Leader election, DCS keys, failover mechanics |
-| [pgpool-II](concepts/pgpool.md) | Pooling, routing, watchdog, VIP |
 | [Resilience](concepts/resilience.md) | Self-healing, watchdog hardening, rejoin behavior |
 
 ## Deployment
@@ -44,7 +44,6 @@ narrative guide is [postgresql-ha-patroni-pgpool-complete-guide.md](postgresql-h
 
 | Document | When to read it |
 |----------|-----------------|
-| [Patroni + pgpool-II vs Standalone pgpool-II](solutions/patroni-pgpool-vs-standalone-pgpool.md) | Do you need Patroni at all? |
 | [Patroni + pgpool-II vs HAProxy + PgBouncer](solutions/patroni-pgpool-vs-haproxy-pgbouncer.md) | Choosing the access layer |
 | [Preferred Primary Node](solutions/preferred-primary-node.md) | Pinning the primary with failover_priority |
 | [Patroni Promotion Mechanism](solutions/patroni-promotion-mechanism.md) | Deep dive on failover internals |

@@ -1,6 +1,8 @@
 # Architecture Overview
 
-> **Scope:** High-level view of the components, data flow, and network topology for this 3-node Patroni + pgpool-II cluster.
+> **Scope:** High-level view of the components, data flow, and network topology
+> for this 3-node Patroni + HAProxy + PgBouncer cluster. (pgpool-II was removed
+> in roadmap R3; see [Architecture Roadmap](../architecture-roadmap.md).)
 
 ---
 
@@ -9,23 +11,22 @@
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                           APPLICATION LAYER                                 │
-│  Your application connects to: pgpool-II VIP (192.168.122.200:9999)        │
+│  Connect to: HAProxy VIP 192.168.122.201                                   │
+│    :5000 writes   :5001 reads (all 3 nodes)   :5002 session-pinned traffic │
 └─────────────────────────────────────────────────────────────────────────────┘
                                     │
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                         pgpool-II CLUSTER (Watchdog)                        │
-│  ┌─────────────┐    ┌─────────────┐    ┌─────────────┐                      │
-│  │  pgpool-II  │    │  pgpool-II  │    │  pgpool-II  │   ← VIP floats here  │
-│  │   (db1)     │◄───│   (db2)     │◄───│   (db3)     │   ← quorum = 2/3     │
-│  └──────┬──────┘    └──────┬──────┘    └──────┬──────┘                      │
-│         │                  │                  │                             │
-│         └──────────────────┼──────────────────┘                             │
-│                            ▼                                                │
-│              ┌─────────────────────────────────┐                            │
-│              │   Health Checks (pg_isready)    │                            │
-│              │   Streaming Replication Checks  │                            │
-│              └─────────────────────────────────┘                            │
+│  ACCESS LAYER (same three services on every node)                          │
+│                                                                             │
+│  keepalived ── floats the VIP, tracked against HAProxy health (VRRP)       │
+│  HAProxy ───── :5000 / :5001 / :5002                                       │
+│                 health check: GET /primary (or /read-only) on :8008        │
+│                 inter 1s fall 2 rise 2, on-marked-down shutdown-sessions    │
+│  PgBouncer ─── peered so_reuseport fleet                                   │
+│                 pgbouncer@txn-1  :6432  transaction pooling                 │
+│                 pgbouncer@sess-1 :6433  session pooling                     │
+│                 auth_query → PostgreSQL (no plaintext pool_passwd)          │
 └─────────────────────────────────────────────────────────────────────────────┘
                                     │
               ┌─────────────────────┼─────────────────────┐
@@ -66,7 +67,9 @@ Plus a **backup/monitoring node** (db-backup: 192.168.122.153):
 | **PostgreSQL 16** | Database engine — stores data, processes queries, streams WAL | Does not decide who is primary; does not fail over automatically |
 | **Patroni** | Cluster manager — leader election, failover, replication orchestration, config management | Does not route client connections; does not pool connections |
 | **etcd** | Distributed consensus store — holds leader lock, cluster state, configuration | Does not manage PostgreSQL; does not understand SQL |
-| **pgpool-II** | Connection middleware — routing, pooling, read balancing, VIP management | Does not manage PostgreSQL replication; does not elect leaders |
+| **HAProxy** | TCP load balancer — the port contract (`:5000`/`:5001`/`:5002`), health checks, connection cut-off on role change | Does not pool connections; does not decide who is primary |
+| **PgBouncer** | Connection pooler — transaction pool (`:6432`) and session pool (`:6433`), multiplexing clients onto a bounded server pool | Does not route to a specific node; does not know about replication |
+| **keepalived** | VIP manager — floats `192.168.122.201` via VRRP, tracked against **HAProxy** health | Does not follow database leadership — by design |
 | **pgBackRest** | Backup & restore engine — full/incremental backups, archiving, PITR | Does not manage HA; does not route traffic |
 | **PMM** | Monitoring — dashboards, alerting, query analytics (pg_stat_monitor) — **optional, disabled by policy** | Does not manage HA; is not required for failover |
 
@@ -74,14 +77,23 @@ Plus a **backup/monitoring node** (db-backup: 192.168.122.153):
 
 ## Data Flow Summary
 
-1. **Application connects to the pgpool-II VIP** (`192.168.122.200:9999`) — it never talks to individual nodes
-2. pgpool-II **routes writes** to the current PostgreSQL primary (detected via streaming replication checks)
-3. pgpool-II **load-balances reads** across replicas (optional, `load_balance_mode = on`)
-4. **Patroni** on each PostgreSQL node watches etcd for leadership changes
-5. **etcd** holds the leader lock — only one Patroni can hold it at a time
-6. When the primary fails, Patroni on a replica **acquires the lock and promotes** PostgreSQL
-7. pgpool-II detects the new primary via health checks and **routes traffic there**
-8. The **VIP moves** to the pgpool-II node that is currently the watchdog leader (independent of the PostgreSQL primary)
+1. **Application connects to the HAProxy VIP** (`192.168.122.201`) on the port
+   that matches what it is doing — `:5000` writes, `:5001` reads, `:5002`
+   session-pinned work. It never talks to individual nodes.
+2. **HAProxy** opens a connection to a PgBouncer instance (`:6432` or `:6433`).
+3. **PgBouncer** multiplexes many clients onto a bounded pool of server
+   connections, authenticating via `auth_query` against PostgreSQL.
+4. **Patroni** on each PostgreSQL node watches etcd for leadership changes.
+5. **etcd** holds the leader lock — only one Patroni can hold it at a time.
+6. When the primary fails, Patroni on a replica **acquires the lock and promotes**
+   PostgreSQL (quorum commit, so the remaining voters acknowledge).
+7. **HAProxy notices via its health checks** — `GET /primary` against the
+   Patroni REST API on `:8008`, `inter 1s fall 2` — and stops sending writes
+   to the old primary. `on-marked-down shutdown-sessions` closes established
+   connections so clients fail fast instead of hanging.
+8. **keepalived moves the VIP only if HAProxy on that node is unhealthy.** The
+   VIP deliberately does **not** follow database leadership: a DB failover does
+   not move client traffic, and a hung HAProxy *is* detected.
 9. **pgBackRest** keeps archiving WAL; **PMM** keeps graphing everything (where enabled).
 
 ---
@@ -91,34 +103,56 @@ Plus a **backup/monitoring node** (db-backup: 192.168.122.153):
 | Service | Port | Source → Destination | Purpose |
 |---------|------|----------------------|---------|
 | SSH | 22 | Admin → All nodes | Remote administration |
-| **pgpool-II (VIP)** | **9999** | App servers → VIP | **Client connection endpoint** |
-| PCP (pgpool control) | 9898 | Admin → All nodes | pcp_* admin commands |
-| Watchdog control (wd_port) | 9000 | All nodes ↔ All nodes | pgpool-II watchdog inter-node control |
-| Watchdog heartbeat | 9694 | All nodes ↔ All nodes | pgpool-II watchdog heartbeat lifecheck (must differ from wd_port 9000) |
-| PostgreSQL | 5432 | All nodes ↔ All nodes | Replication + pgpool health checks |
-| Patroni REST API | 8008 | All nodes ↔ All nodes | Health checks, `patronictl` |
+| **HAProxy writes (VIP)** | **5000** | App servers → VIP | **Write path** (`GET /primary` health check) |
+| **HAProxy reads (VIP)** | **5001** | App servers → VIP | **Read path**, `balance roundrobin` across all 3 nodes (`GET /read-only`) |
+| **HAProxy session (VIP)** | **5002** | App servers → VIP | Session-pool path (`SET`, advisory locks) |
+| PgBouncer transaction | 6432 | HAProxy → local node | Transaction pooling |
+| PgBouncer session | 6433 | HAProxy → local node | Session pooling |
+| PostgreSQL | 5432 | Access layer → DB, node ↔ node | Queries + replication |
+| Patroni REST API | 8008 | HAProxy → all nodes; admin → all nodes | Health checks (`/primary`, `/read-only`), `patronictl` |
 | etcd client | 2379 | All nodes ↔ All nodes | Patroni ↔ etcd communication |
 | etcd peer | 2380 | All nodes ↔ All nodes | etcd Raft (cluster) communication |
+| VRRP | 112 (IP proto) | All nodes ↔ All nodes | keepalived VIP election |
 | pgBackRest | 22 (SSH) | PG nodes → backup node | WAL archiving / backups |
 | PMM Server | 443 | Admin / PG nodes → backup node | Monitoring web UI (HTTPS) — **optional, disabled by policy** |
 
-> 🔥 **Firewall rule:** Allow these ports **only between cluster nodes** (source = cluster subnet). Do not expose etcd, the Patroni REST API, or PostgreSQL directly to application networks — **only the pgpool-II VIP**.
+> 🔥 **Firewall rule:** Allow the internal ports (5432, 8008, 2379, 2380, 112)
+> **only between cluster nodes** (source = cluster subnet). Do not expose
+> etcd, the Patroni REST API, or PostgreSQL directly to application networks —
+> only the **HAProxy VIP ports (5000/5001/5002)**. PgBouncer's 6432/6433 is
+> reached by HAProxy on the same host and needs no external exposure.
 
 ---
 
 ## Why This Separation Matters
 
-**Patroni owns the data plane** (which PostgreSQL node is primary, replication, failover, slots, config).
-**pgpool-II owns the access plane** (where clients connect, connection pooling, query routing, VIP).
+**Patroni owns the data plane** (which PostgreSQL node is primary, replication,
+failover, slots, config).
+**HAProxy + PgBouncer own the access plane** (where clients connect, connection
+multiplexing, the port contract, and the VIP).
 
-They do not fight over leadership. Patroni is the single source of truth for PostgreSQL; pgpool-II follows Patroni's lead via streaming replication checks and an active `on_role_change` callback.
+They do not fight over leadership. Patroni is the single source of truth for
+PostgreSQL; HAProxy does not need to know — it only needs to know *whether each
+backend will accept a write*, which it asks the Patroni REST API every second.
+That is why a DB failover does not move the VIP, and why the two planes can be
+changed independently.
+
+The two planes fail differently, which is the point:
+
+| Failure | Data plane (Patroni/etcd) | Access plane (HAProxy/PgBouncer/keepalived) |
+|---|---|---|
+| Primary dies | new leader elected, quorum commit continues | health checks pull the dead backend in ~2 s |
+| One pooler instance dies | unaffected | that node's clients reconnect via the fleet |
+| HAProxy on the VIP node dies | unaffected | keepalived moves the VIP to a healthy node |
+| etcd quorum lost | writes stop (no leader) | VIP keeps serving — reads only until a leader returns |
 
 ---
 
 ## Further Reading
 
-- [Patroni + pgpool-II vs Standalone pgpool-II](../solutions/patroni-pgpool-vs-standalone-pgpool.md) — decision guide
-- [Patroni + pgpool-II vs Patroni + HAProxy + PgBouncer](../solutions/patroni-pgpool-vs-haproxy-pgbouncer.md) — access layer comparison
+- [Architecture Roadmap](../architecture-roadmap.md) — the access-layer decision, migration plan and gates
+- [Patroni + pgpool-II vs HAProxy + PgBouncer](../solutions/patroni-pgpool-vs-haproxy-pgbouncer.md) — why pgpool was rejected (ADR)
 - [Patroni Promotion Mechanism](../solutions/patroni-promotion-mechanism.md) — how failover works internally
 - [Preferred Primary Node](../solutions/preferred-primary-node.md) — configuring failover_priority
 - [Resilience & Self-Healing](resilience.md) — architectural hardening
+- [R1 Access-Layer Validation](../operations/r1-access-layer-validation.md) — the measured evidence for this design

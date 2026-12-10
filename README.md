@@ -32,7 +32,7 @@ The docs live in `docs/`, organized by topic and indexed in [docs/README.md](doc
 |-------|----------|
 | **Full index** | [Documentation Index](docs/README.md) |
 | **Getting started** | [Quick Start](docs/getting-started/quick-start.md) · [Server Planning](docs/deployment/server-planning.md) |
-| **Architecture & concepts** | [Architecture](docs/concepts/architecture.md) · [HA Concepts](docs/concepts/ha-fundamentals.md) · [Patroni Internals](docs/concepts/patroni-internals.md) · [pgpool-II](docs/concepts/pgpool.md) |
+| **Architecture & concepts** | [Architecture](docs/concepts/architecture.md) · [HA Concepts](docs/concepts/ha-fundamentals.md) · [Patroni Internals](docs/concepts/patroni-internals.md) |
 | **Deployment** | [Ansible (auto)](docs/deployment/ansible.md) · [Manual (by hand)](docs/deployment/manual.md) · [Repository Contents](docs/deployment/repository-contents.md) |
 | **Operations** | [Daily Commands](docs/operations/operations.md) · [Validation](docs/operations/validation.md) · [Resilience](docs/concepts/resilience.md) · [Security](docs/operations/security.md) · [Production Recommendations](docs/operations/production-recommendations.md) |
 | **Troubleshooting** | [Common Issues](docs/troubleshooting/troubleshooting.md) · [Failure Testing](docs/troubleshooting/failover-testing.md) · [Step 6 Report](docs/solutions/failover-test-report.md) |
@@ -45,7 +45,6 @@ The docs live in `docs/`, organized by topic and indexed in [docs/README.md](doc
 
 | Document | When to read it |
 |----------|-----------------|
-| [Patroni + pgpool-II vs Standalone pgpool-II](docs/solutions/patroni-pgpool-vs-standalone-pgpool.md) | Evaluating whether you need Patroni or can run pgpool alone |
 | [Patroni + pgpool-II vs Patroni + HAProxy + PgBouncer](docs/solutions/patroni-pgpool-vs-haproxy-pgbouncer.md) | Choosing your access layer (pgpool all-in-one vs HAProxy + PgBouncer) |
 | [Preferred Primary Node](docs/solutions/preferred-primary-node.md) | Configuring `failover_priority` so db1 is always preferred |
 | [Patroni Promotion Mechanism](docs/solutions/patroni-promotion-mechanism.md) | Deep dive on how failover actually works (leader lock, timeline, lag) |

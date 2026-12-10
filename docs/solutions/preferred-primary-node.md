@@ -15,22 +15,25 @@
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                           APPLICATION LAYER                                 │
-│  App connects to pgpool-II VIP: 192.168.122.200:9999                        │
+│  App connects to HAProxy VIP: 192.168.122.201                              │
+│    :5000 writes   :5001 reads   :5002 session                              │
 └─────────────────────────────────────────────────────────────────────────────┘
                                     │
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                         pgpool-II CLUSTER (Watchdog)                        │
+│              ACCESS LAYER (HAProxy + PgBouncer, on every node)              │
 │  ┌─────────────┐    ┌─────────────┐    ┌─────────────┐                      │
-│  │  pgpool-II  │    │  pgpool-II  │    │  pgpool-II  │   ← VIP floats here  │
-│  │   (db1)     │◄───│   (db2)     │◄───│   (db3)     │   ← quorum = 2/3     │
+│  │   HAProxy   │    │   HAProxy   │    │   HAProxy   │   ← VIP floats here  │
+│  │   (db1)     │◄───│   (db2)     │◄───│   (db3)     │   ← keepalived/VRRP  │
 │  └──────┬──────┘    └──────┬──────┘    └──────┬──────┘                      │
 │         │                  │                  │                             │
 │         └──────────────────┼──────────────────┘                             │
 │                            ▼                                                │
 │              ┌─────────────────────────────────┐                            │
-│              │   Health Checks (pg_isready)    │                            │
-│              │   Streaming Replication Checks  │                            │
+│              │  PgBouncer fleet (:6432 txn,    │                            │
+│              │  :6433 session, so_reuseport)   │                            │
+│              │  HAProxy checks: GET /primary   │                            │
+│              │  on :8008, inter 1s fall 2      │                            │
 │              └─────────────────────────────────┘                            │
 └─────────────────────────────────────────────────────────────────────────────┘
                                     │
@@ -62,7 +65,7 @@
 - **db1** = `192.168.122.150` (in this repo, the first node in `[pg_nodes]`)
 - **db2** = `192.168.122.151`
 - **db3** = `192.168.122.152`
-- **VIP** = `192.168.122.200:9999` (pgpool-II watchdog)
+- **VIP** = `192.168.122.201` (keepalived, tracked against HAProxy health — independent of database leadership)
 
 ---
 
@@ -194,20 +197,20 @@ You should see `db1` with the highest `failover_priority`.
 
 ---
 
-## 5. What About pgpool-II? (It Follows Patroni)
+## 5. What About the Access Layer? (It Follows Patroni Too)
 
-pgpool-II does **not** need to know about `failover_priority`. It simply routes
-writes to whatever node Patroni says is primary (via `sr_check` + the `on_role_change`
-callback in this repo). So once Patroni steers leadership back to `db1`, pgpool
-automatically follows — the VIP keeps serving, and the app sees no change.
+HAProxy does **not** need to know about `failover_priority`. It only asks each
+backend one question every second — `GET /primary` against the Patroni REST API
+on `:8008` — and sends writes wherever the answer is "yes". So once Patroni
+steers leadership back to `db1`, HAProxy follows automatically: the VIP keeps
+serving, and the app sees no change.
 
-> **Tip:** If you want the **pgpool watchdog leader** (the node that owns the VIP) to
-> also prefer `db1`, raise its `wd_priority`. In this repo that is controlled by
-> `wd_priority_base` in `variables.yaml` (higher = more likely to be watchdog leader).
-> This is independent of the PostgreSQL primary, but keeping both on the same node can
-> reduce cross-node hops.
-
----
+> **Note on VIP placement:** keepalived floats the VIP based on **HAProxy**
+> health, not on which node is preferred or which node is primary. That is
+> deliberate (roadmap §6.3): a DB failover should not move client traffic, and
+> a hung HAProxy should. There is no `wd_priority`-style knob to co-locate the
+> VIP with the preferred primary — if you need that, move the app's endpoint
+> instead of the VIP.
 
 ## 6. Caveats and Honest Expectations
 
@@ -241,6 +244,6 @@ automatically follows — the VIP keeps serving, and the app sees no change.
 | How? | Give `db1` the highest `failover_priority` (e.g. 100), lower on db2/db3 |
 | Automatic failback? | Yes — Patroni hands leadership back when the preferred node rejoins healthy |
 | Manual alternative? | `patronictl switchover` to force leadership back |
-| Does pgpool need changes? | No — it follows Patroni automatically |
+| Does the access layer need changes? | No — HAProxy follows Patroni automatically |
 | Is it a hard guarantee? | No — preference only; honored when the node is healthy and in sync |
 | Where to configure in this repo? | `playbooks/03_Configure_Patroni.yml` → `tags.failover_priority` (or via `patronictl edit-config`) |

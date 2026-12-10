@@ -18,7 +18,7 @@ cp hosts.ini.example hosts.ini
 vim hosts.ini
 ```
 
-The inventory has 4 hosts: 3 PostgreSQL/Patroni/etcd/pgpool nodes (`pg_nodes`) and 1 backup node (`pg_backrest`). Replace the IPs with your own and make sure your SSH key is authorized on every node:
+The inventory has 4 hosts: 3 PostgreSQL/Patroni/etcd nodes (`pg_nodes`) and 1 backup node (`pg_backrest`). Replace the IPs with your own and make sure your SSH key is authorized on every node:
 
 ```bash
 ssh-copy-id root@192.168.122.150
@@ -51,7 +51,7 @@ ansible-playbook -i hosts site.yml --syntax-check
 ansible-playbook -i hosts site.yml --ask-vault-pass
 ```
 
-> ⏳ Play 01 installs packages (slowest), play 02 forms the etcd quorum, play 03 bootstraps PostgreSQL + Patroni, play 04 starts the pgpool watchdog cluster + VIP, play 05 wires pgBackRest, play 06 deploys the cluster self-heal + health monitoring. **Green = done.** (PMM, play 07, is **disabled by policy** — commented out in `site.yml`; the switchover-signal callback is baked into play 03 for fresh installs.)
+> ⏳ Play 01 installs packages (slowest), play 02 forms the etcd quorum, play 03 bootstraps PostgreSQL + Patroni, play 05 wires pgBackRest, play 08 applies hardware-derived sizing, play 10 brings up the HAProxy + PgBouncer access layer, and play 06 deploys the cluster self-heal + health monitoring **last** (it checks the access layer, so it must not start before it exists). **Green = done.** (PMM, play 07, is **disabled by policy** — commented out in `site.yml`.)
 
 ## 5. Post-Deployment Checklist
 
@@ -66,10 +66,11 @@ ansible-playbook -i hosts site.yml --ask-vault-pass
    ETCDCTL_API=3 etcdctl --endpoints=http://192.168.122.150:2379 endpoint health
    ```
 
-3. **pgpool watchdog owns the VIP:**
+3. **The access layer is up and owns the VIP:**
    ```bash
-   pcp_watchdog_info -h localhost -p 9898 -U pgpool_pcp -w
-   ip addr show eth0 | grep 192.168.122.200
+   systemctl is-active haproxy keepalived pgbouncer@txn-1 pgbouncer@sess-1
+   ss -lnt | grep -E ':(5000|5001|5002|6432|6433) '   # all five listen
+   ip -4 addr show | grep 192.168.122.201              # exactly one node holds it
    ```
 
 4. **Connect through the VIP:**

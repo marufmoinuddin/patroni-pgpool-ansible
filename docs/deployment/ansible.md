@@ -80,12 +80,11 @@ ansible-vault encrypt variables.yaml
 | `replicator_password` | Replication user password | **strong random** |
 | `patroni_admin_password` | Patroni REST API admin | **strong random** |
 | `percona_password` | Percona monitoring user | **strong random** |
-| `pgpool_password` | pgpool monitoring user | **strong random** |
-| `pcp_password` | Pgpool PCP admin user | **strong random** |
+| `pgbouncer_auth_password` | PgBouncer `auth_query` user | **strong random** |
 | `pmm_admin_password` | PMM web UI admin | **strong random** |
 | `pg_pmm_user_password` | PMM PostgreSQL monitor user | **strong random** |
-| `vip_address` | Floating Virtual IP | `192.168.122.200` |
-| `vip_interface` | NIC for VIP (check `ip link`) | `eth0` |
+| `haproxy_vip_address` | Floating Virtual IP (HAProxy + keepalived) | `192.168.122.201` |
+| `vip_interface_override` | NIC for the VIP (omit to auto-detect) | `eth0` |
 
 > ⚠️ **Never commit `variables.yaml` to git** — it's in `.gitignore`. Only commit `variables.yaml.example`. Full details in [Security](../operations/security.md).
 
@@ -103,7 +102,7 @@ ansible-playbook -i hosts site.yml --ask-vault-pass
 ansible-playbook -i hosts site.yml
 ```
 
-> ⏳ What you'll see: play 01 installs packages on all nodes (slowest), play 02 forms the etcd quorum, play 03 bootstraps PostgreSQL with Patroni (primary first, then replicas), play 04 starts the pgpool watchdog cluster, play 05 wires up pgBackRest, play 06 deploys the cluster self-heal + health monitoring. **Green = done.** (PMM, play 07, is **disabled by policy** — commented out in `site.yml`.)
+> ⏳ What you'll see: play 01 installs packages on all nodes (slowest), play 02 forms the etcd quorum, play 03 bootstraps PostgreSQL with Patroni (primary first, then replicas), play 05 wires up pgBackRest, play 08 applies hardware-derived sizing, play 10 brings up the HAProxy + PgBouncer access layer, and play 06 deploys the cluster self-heal + health monitoring **last** (it checks the access layer, so it must not start before it exists). **Green = done.** (PMM, play 07, is **disabled by policy** — commented out in `site.yml`.)
 
 ## Step 5 — Post-Deployment Checklist
 
@@ -119,9 +118,10 @@ ansible-playbook -i hosts site.yml
    ETCDCTL_API=3 etcdctl --endpoints=http://192.168.122.150:2379 member list
    ```
 
-3. **pgpool watchdog elected a leader and owns the VIP:**
+3. **The access layer owns the VIP:**
    ```bash
-   pcp_watchdog_info -h localhost -p 9898 -U pgpool_pcp -w
+   systemctl is-active haproxy keepalived pgbouncer@txn-1 pgbouncer@sess-1
+   ss -lnt | grep -E ':(5000|5001|5002|6432|6433) '
    ip addr show eth0 | grep 192.168.122.200
    ```
 

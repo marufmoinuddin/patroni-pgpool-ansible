@@ -49,25 +49,25 @@ ETCDCTL_API=3 etcdctl --endpoints=http://192.168.122.150:2379 \
   get /percona_lab/maruf/leader
 ```
 
-## pgpool-II
+## Access layer (HAProxy + PgBouncer)
 
 ```bash
-# Watchdog cluster status (who is leader, who owns the VIP)
-pcp_watchdog_info -h localhost -p 9898 -U pgpool_pcp -w
+# Are all five contract ports listening on this node?
+ss -lnt | grep -E ':(5000|5001|5002|6432|6433) '
 
-# Node status (backend list)
-pcp_node_info -h localhost -p 9898 -U pgpool_pcp -w
+# Fleet and pool status (the admin console is a real database, lowercase)
+PGPASSWORD=<postgres> psql -h 127.0.0.1 -p 6432 -U postgres pgbouncer -c 'SHOW POOLS;'
+PGPASSWORD=<postgres> psql -h 127.0.0.1 -p 6432 -U postgres pgbouncer -c 'SHOW CONFIG;'
 
-# Pool status per database
-pcp_pool_status -h localhost -p 9898 -U pgpool_pcp -w
+# Which node holds the VIP? (keepalived, independent of DB leadership)
+ip -4 addr show | grep 192.168.122.201
 
-# Attach / detach a backend manually (node id is positional)
-pcp_attach_node -h localhost -p 9898 -U pgpool_pcp -w 1
-pcp_detach_node -h localhost -p 9898 -U pgpool_pcp -w 1
-
-# pgpool logs
-journalctl -u pgpool -f
+# Service logs
+journalctl -u haproxy -u pgbouncer@txn-1 -u keepalived -f
 ```
+
+The health monitor (`cluster_health.sh`) checks the same things every 60 s
+and logs `access_ports=5/5 access_svc_down=none` on a healthy node.
 
 ## Backups (pgBackRest — backup node)
 
@@ -119,6 +119,6 @@ tail -f /var/log/patroni/leader_events.log
 ## Further Reading
 
 - [Patroni Internals](../concepts/patroni-internals.md) — what these commands actually drive
-- [pgpool-II](../concepts/pgpool.md) — watchdog and VIP under the hood
+- [Resilience](../concepts/resilience.md) — self-healing and rejoin behaviour
 - [Troubleshooting](../troubleshooting/troubleshooting.md) — when things go wrong
 - [Validation](validation.md) — measured failover/recovery numbers

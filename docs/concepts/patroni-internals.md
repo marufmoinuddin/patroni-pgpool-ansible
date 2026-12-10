@@ -29,7 +29,7 @@ When `systemctl start patroni` runs:
    - Creates the data directory with encoding UTF8
    - Enables **data checksums** (detects corruption)
    - Sets auth method to `scram-sha-256`
-   - Creates users: `postgres` (superuser), `replicator` (replication), `pgpool` (monitoring), `admin` (management)
+   - Creates users: `postgres` (superuser), `replicator` (replication), `pgbouncer_auth` (the PgBouncer `auth_query` user), `admin` (management)
 5. Patroni writes the initial cluster state to etcd (`/percona_lab/maruf/leader`, `.../members/db1`, `.../config`, `.../history`)
 6. Patroni starts PostgreSQL as **PRIMARY**
 7. Patroni begins heartbeating the leader lock (renews TTL every `loop_wait` seconds)
@@ -122,10 +122,11 @@ RECONCILIATION:
 13. db3 updates local state: role=replica, follows db2
 14. db3 ensures the replication connection points to db2
 
-CLIENT ROUTING (pgpool-II):
-15. pgpool-II health check detects db1 down, db2 up as primary
-16. pgpool-II routes writes to db2
-17. The VIP may move independently (pgpool-II watchdog leader election)
+CLIENT ROUTING (HAProxy + PgBouncer):
+15. HAProxy's `GET /primary` health check on :8008 sees db1 stop accepting writes
+16. after `inter 1s fall 2` it marks db1 down, `shutdown-sessions` closes the
+    established connections, and new writes go to db2 via its PgBouncer fleet
+17. The VIP may move independently — keepalived tracks HAProxy health, not database leadership
 ```
 
 ---

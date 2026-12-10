@@ -1,23 +1,21 @@
 # Deployment Method B — Manual (No Ansible)
 
-> ## ⚠️ Partially superseded — the pgpool steps no longer apply
+> ## ⚠️ pgpool steps removed — this is the post-R3 manual path
 >
-> Roadmap **R3** removed pgpool-II from the repository. Steps below that
-> install or configure pgpool (`pgpool.conf`, `pool_hba.conf`, `pool_passwd`,
-> `pcp.conf`, the watchdog, `failover.sh`/`reattach_nodes.sh`) describe the
-> **earlier** architecture and will not match playbook 10.
+> Roadmap **R3** removed pgpool-II from the repository, so the old
+> "Phase 4 — pgpool-II + Watchdog + VIP" has been **replaced** by the access
+> layer this repository actually deploys: HAProxy `:5000`/`:5001`/`:5002` +
+> a peered PgBouncer fleet `:6432`/`:6433` + a keepalived VIP.
 >
-> For the current access layer, follow
+> The rendered configs are long and are the playbook's job — this phase gives
+> the manual path the commands to install, start and verify them, and points at
 > [`playbooks/10_Deploy_HAProxy_PgBouncer.yml`](../../playbooks/10_Deploy_HAProxy_PgBouncer.yml)
-> (or the Runbook in
-> [r1-access-layer-validation.md](../operations/r1-access-layer-validation.md)):
-> HAProxy `:5000`/`:5001`/`:5002` + a peered PgBouncer fleet
-> `:6432`/`:6433` + keepalived VIP. Everything else here (etcd, Patroni,
-> pgBackRest, TLS, OS tuning) is still accurate.
+> for the exact contents. Everything else here (OS prep, etcd, Patroni,
+> pgBackRest, PMM) is unchanged.
 
 > **Scope:** The hand-by-hand path, for learning exactly what the playbooks automate. Run these on **all nodes** unless stated otherwise.
 
-**Pick your distro family** — commands differ only in package management and a few paths. The logic (etcd → Patroni → pgpool → pgBackRest → PMM) is identical.
+**Pick your distro family** — commands differ only in package management and a few paths. The logic (etcd → Patroni → access layer → pgBackRest → PMM) is identical.
 
 | Area | RHEL / CentOS / Stream 9 | Debian / Ubuntu (12, 22.04, 24.04) |
 |------|-------------------------|-----------------------------------|
@@ -27,9 +25,9 @@
 | PostgreSQL bin dir | `/usr/pgsql-16/bin` | `/usr/lib/postgresql/16/bin` |
 | PostgreSQL service | `postgresql-16` (systemd) | `postgresql` (via `pg_ctlcluster`) |
 | Patroni binary | `/usr/bin/patroni` | `/bin/patroni` |
-| **Pgpool config dir** | `/etc/pgpool-II` | `/etc/pgpool2` |
-| **Pgpool service name** | `pgpool` | `pgpool2` |
-| **Pgpool package** | `percona-pgpool-II-pg16` (4.7) | **PGDG `pgpool2` 4.7.2** + `postgresql-16-pgpool2` |
+| **Access-layer config** | `/etc/haproxy/haproxy.cfg`, `/etc/pgbouncer/`, `/etc/keepalived/keepalived.conf` | same |
+| **Access-layer services** | `haproxy`, `keepalived`, `pgbouncer@txn-1`, `pgbouncer@sess-1` | same |
+| **PgBouncer package** | `pgbouncer` (PGDG) | `pgbouncer` (PGDG — Debian's own 1.18 is too old) |
 | Postgres user home | `/var/lib/pgsql` | `/var/lib/postgresql` |
 
 ---
@@ -46,7 +44,7 @@ cat >> /etc/hosts <<'EOF'
 192.168.122.151  db2
 192.168.122.152  db3
 192.168.122.153  db-backup
-192.168.122.200  pgpool-vip
+192.168.122.201  haproxy-vip
 EOF
 
 # 3. Firewall: open cluster ports (between nodes)
@@ -91,7 +89,6 @@ dnf install -y \
   percona-postgresql16-server percona-postgresql16-contrib \
   percona-patroni etcd jq \
   percona-pgbackrest
-# pgpool-II 4.7 + extensions are installed in Phase 4 (playbook 04)
 ```
 
 #### Debian / Ubuntu
@@ -107,12 +104,13 @@ apt install -y ./percona-release_latest.generic_all.deb
 # 3. Enable the PostgreSQL 16 Percona repository
 percona-release setup ppg-16
 
-# 4. Add the PGDG repo + key, then install pgpool2 4.7.2 (pinned)
-#    pgpool-II comes from PGDG (apt.postgresql.org), NOT Percona
+# 4. Add the PGDG repo + key — needed for pgbouncer, NOT for pgpool.
+#    Debian 12 ships pgbouncer 1.18.0, which predates [peers] (1.19+), so the
+#    access layer must come from PGDG (apt.postgresql.org).
 wget -qO - https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor | tee /usr/share/keyrings/pgdg.gpg > /dev/null
 echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list
 apt update
-apt install -y pgpool2=4.7.2-1.pgdg* libpgpoolpcp3=4.7.2-1.pgdg* postgresql-16-pgpool2=4.7.2-1.pgdg*
+apt install -y pgbouncer haproxy keepalived
 
 # 5. Install the rest from Percona
 apt install -y \
@@ -121,7 +119,7 @@ apt install -y \
   percona-pgbackrest
 ```
 
-> ⚠️ **Debian pgpool2 note:** pgpool-II is installed from **PGDG** (`apt.postgresql.org`) at **4.7.2**, not from the Percona repo (which ships no pgpool-II daemon for Debian). The playbooks add the PGDG repo, remove any old apt pin, and install `pgpool2` + `libpgpoolpcp3` + `postgresql-16-pgpool2` (the extension module) pinned to `4.7.2-1.pgdg*`. Do **not** install the native Debian `pgpool2` 4.3.5 — the playbooks expect 4.7.
+> ⚠️ **Why PGDG for PgBouncer:** Debian 12's own `pgbouncer` is `1.18.0`, which predates `[peers]` (1.19+) and fails playbook 10's version gate. PGDG also carries releases patched for CVE-2026-107348 (1.21.0–1.26.0), so install `pgbouncer` from `apt.postgresql.org`, not from `bookworm/main`.
 
 ---
 
@@ -267,11 +265,6 @@ bootstrap:
       options:
         - createrole
         - createdb
-    pgpool:
-      password: CHANGE_ME_PGPOOL
-      options:
-        - createrole
-        - createdb
 
 postgresql:
   cluster_name: cluster_1
@@ -294,12 +287,9 @@ postgresql:
   basebackup:
     checkpoint: 'fast'
 
-  # Active switchover signal: on promotion, immediately tell pgpool
-  # (pcp_promote_node on every pgpool node) instead of waiting for sr_check
-  # polling to notice the role change. Patroni reads callbacks from the
-  # postgresql: subsection.
-  callbacks:
-    on_role_change: /usr/local/sbin/pgpool_role_signal.sh
+  # No callbacks: R3 removed the pgpool on_role_change script. Role changes
+  # are handled by HAProxy's health checks (inter 1s fall 2), which is what
+  # the old callback existed to accelerate.
 
 tags:
   nofailover: false
@@ -414,268 +404,52 @@ patronictl -c /etc/patroni/patroni.yml list
 
 ---
 
-## Phase 4 — pgpool-II + Watchdog + VIP (db1, db2, db3)
+## Phase 4 — Access layer: HAProxy + PgBouncer + VIP (all 3 DB nodes)
 
-The full `pgpool.conf` is long — here is the **watchdog-relevant essence** (per node; the `pgpool_node_id` file differs: `0`, `1`, `2`).
+This is the client entry point. Every node runs the same three services:
 
-> 📋 **Config directory and package version differences:**
-> - **RHEL/CentOS:** `/etc/pgpool-II`, pgpool-II 4.7 (Percona package), watchdog in **separate `pgpool_watchdog.conf`**
-> - **Debian/Ubuntu:** `/etc/pgpool2`, pgpool-II 4.7 (PGDG repo), watchdog **inline in `pgpool.conf`**
+| Service | Config | Purpose |
+|---|---|---|
+| PgBouncer `pgbouncer@txn-1` | `/etc/pgbouncer/pgbouncer.ini` | transaction pool, port `6432` |
+| PgBouncer `pgbouncer@sess-1` | `/etc/pgbouncer/pgbouncer.ini` | session pool, port `6433` |
+| HAProxy | `/etc/haproxy/haproxy.cfg` | `:5000` writes, `:5001` reads, `:5002` session |
+| keepalived | `/etc/keepalived/keepalived.conf` | floats the VIP, tracks HAProxy |
 
-#### RHEL/CentOS (pgpool-II 4.7) — Separate Watchdog Config
-
-```ini
-# pgpool.conf  (db1 example — key lines)
-listen_addresses = '*'
-port = 9999
-socket_dir = '/var/run/postgresql'
-
-backend_hostname0 = '192.168.122.150'
-backend_port0 = 5432
-backend_weight0 = 1
-backend_data_directory0 = '/var/lib/pgsql/16/data/maruf'   # RHEL PATH
-backend_flag0 = 'ALLOW_TO_FAILOVER'
-
-backend_hostname1 = '192.168.122.151'
-backend_port1 = 5432
-backend_weight1 = 1
-backend_data_directory1 = '/var/lib/pgsql/16/data/maruf'   # RHEL PATH
-backend_flag1 = 'ALLOW_TO_FAILOVER'
-
-backend_hostname2 = '192.168.122.152'
-backend_port2 = 5432
-backend_weight2 = 1
-backend_data_directory2 = '/var/lib/pgsql/16/data/maruf'   # RHEL PATH
-backend_flag2 = 'ALLOW_TO_FAILOVER'
-
-# Health checks
-health_check_period = 5
-health_check_timeout = 10
-health_check_user = 'pgpool'
-health_check_password = 'CHANGE_ME_HEALTH'
-
-# Streaming replication check
-sr_check_period = 3
-sr_check_user = 'pgpool'
-sr_check_password = 'CHANGE_ME_HEALTH'
-delay_threshold = 10000000
-
-# PCP
-pcp_listen_addresses = '*'
-pcp_port = 9898
-pcp_socket_dir = '/var/run/postgresql'
-```
-
-And the watchdog section in **separate `pgpool_watchdog.conf`** (4.7 parameter names):
-
-```ini
-# pgpool_watchdog.conf (db1 example)
-use_watchdog = on
-wd_lifecheck_method = heartbeat
-wd_monitoring_interfaces_list = 'eth0'
-
-# Watchdog nodes — indexed tuples, ALL 3 on EVERY node (Pgpool 4.7 format)
-hostname0 = '192.168.122.150'
-wd_port0 = 9000
-pgpool_port0 = 9999
-hostname1 = '192.168.122.151'
-wd_port1 = 9000
-pgpool_port1 = 9999
-hostname2 = '192.168.122.152'
-wd_port2 = 9000
-pgpool_port2 = 9999
-
-# Local node priority + auth key (unindexed in 4.7)
-# wd_priority is computed per node as wd_priority_base + (3 - node_index):
-# db1=3, db2=2, db3=1 (this is the db1 example)
-wd_priority = 3
-wd_authkey = 'CHANGE_ME_WD_AUTH'
-
-# Exit pgpool if the watchdog loses quorum (prevents split-brain VIP)
-# (wd_quorum_exit removed - not a pgpool-II 4.7 parameter; the watchdog
-# leader resigns the delegate_ip when it loses quorum)
-
-# Heartbeat (4.7 names: heartbeat_hostname, heartbeat_port, heartbeat_device)
-heartbeat_hostname0 = '192.168.122.151'
-heartbeat_port0 = 9694
-heartbeat_device0 = 'eth0'
-heartbeat_hostname1 = '192.168.122.152'
-heartbeat_port1 = 9694
-heartbeat_device1 = 'eth0'
-
-# Virtual IP — only active on the watchdog leader
-delegate_ip = '192.168.122.200'
-if_cmd_path = '/usr/sbin'
-if_up_cmd = '/usr/sbin/ip addr add 192.168.122.200/24 dev eth0 label eth0:pgpool'
-if_down_cmd = '/usr/sbin/ip addr del 192.168.122.200/24 dev eth0'
-arping_path = '/usr/sbin'
-arping_cmd = '/usr/sbin/arping -U 192.168.122.200 -w 1 -I eth0'
-```
-
-#### Debian/Ubuntu (pgpool-II 4.7) — Inline Watchdog Config
-
-```ini
-# pgpool.conf  (db1 example — key lines, watchdog INLINE)
-listen_addresses = '*'
-port = 9999
-socket_dir = '/var/run/postgresql'
-
-backend_hostname0 = '192.168.122.150'
-backend_port0 = 5432
-backend_weight0 = 1
-backend_data_directory0 = '/postgres/data/16/maruf'   # DEBIAN PATH
-backend_flag0 = 'ALLOW_TO_FAILOVER'
-
-backend_hostname1 = '192.168.122.151'
-backend_port1 = 5432
-backend_weight1 = 1
-backend_data_directory1 = '/postgres/data/16/maruf'   # DEBIAN PATH
-backend_flag1 = 'ALLOW_TO_FAILOVER'
-
-backend_hostname2 = '192.168.122.152'
-backend_port2 = 5432
-backend_weight2 = 1
-backend_data_directory2 = '/postgres/data/16/maruf'   # DEBIAN PATH
-backend_flag2 = 'ALLOW_TO_FAILOVER'
-
-# Health checks
-health_check_period = 5
-health_check_timeout = 10
-health_check_user = 'pgpool'
-health_check_password = 'CHANGE_ME_HEALTH'
-
-# Streaming replication check
-sr_check_period = 3
-sr_check_user = 'pgpool'
-sr_check_password = 'CHANGE_ME_HEALTH'
-delay_threshold = 10000000
-
-# PCP
-pcp_listen_addresses = '*'
-pcp_port = 9898
-pcp_socket_dir = '/var/run/postgresql'
-
-# Watchdog (INLINE in pgpool.conf — 4.7 parameter names)
-use_watchdog = on
-wd_lifecheck_method = 'heartbeat'
-
-# Watchdog nodes (indexed: 0,1,2 — must list ALL nodes)
-hostname0 = '192.168.122.150'
-wd_port0 = 9000
-pgpool_port0 = 9999
-hostname1 = '192.168.122.151'
-wd_port1 = 9000
-pgpool_port1 = 9999
-hostname2 = '192.168.122.152'
-wd_port2 = 9000
-pgpool_port2 = 9999
-
-# Local node priority + auth key (unindexed in 4.7)
-# wd_priority is computed per node as wd_priority_base + (3 - node_index):
-# db1=3, db2=2, db3=1 (this is the db1 example)
-wd_priority = 3
-wd_authkey = 'CHANGE_ME_WD_AUTH'
-
-# Heartbeat (4.7 names: heartbeat_hostname, heartbeat_port, heartbeat_device)
-heartbeat_hostname0 = '192.168.122.151'
-heartbeat_port0 = 9694
-heartbeat_device0 = 'enp3s0'
-heartbeat_hostname1 = '192.168.122.152'
-heartbeat_port1 = 9694
-heartbeat_device1 = 'enp3s0'
-
-# Virtual IP — only active on the watchdog leader
-delegate_IP = '192.168.122.200'
-if_cmd_path = '/usr/sbin'
-if_up_cmd = '/usr/sbin/ip addr add 192.168.122.200/24 dev enp3s0 label enp3s0:pgpool'
-if_down_cmd = '/usr/sbin/ip addr del 192.168.122.200/24 dev enp3s0'
-arping_path = '/usr/sbin'
-arping_cmd = '/usr/sbin/arping -U 192.168.122.200 -w 1 -I enp3s0'
-```
-
-> 🔑 **Debian vs RHEL parameter differences (both 4.7):**
-> | 4.7 (CentOS, separate file) | 4.7 (Debian, inline) |
-> |-----------------------------|------------------------|
-> | `delegate_ip` | `delegate_IP` (uppercase) |
-> | `pgpool_watchdog.conf` | inline in `pgpool.conf` |
-> | (all other watchdog params identical) | |
-
-Per-node files (identical on both distros except config dir):
+**Install** (see Phase 1 step 4 for the PGDG repo):
 
 ```bash
-# db1 → 0, db2 → 1, db3 → 2
-echo -n "0" > /etc/pgpool-II/pgpool_node_id    # RHEL path
-# echo -n "0" > /etc/pgpool2/pgpool_node_id    # Debian path
-
-# postgres needs to raise the VIP → sudoers entry
-cat > /etc/sudoers.d/pgpool-vip <<'EOF'
-postgres ALL=(ALL) NOPASSWD: /usr/sbin/ip, /usr/sbin/arping
-EOF
-chmod 440 /etc/sudoers.d/pgpool-vip
+apt install -y pgbouncer haproxy keepalived      # Debian
+dnf install -y pgbouncer haproxy keepalived      # RHEL
 ```
 
-> 📋 **Config dir for these files:**
-> - **RHEL/CentOS:** `/etc/pgpool-II/`
-> - **Debian/Ubuntu:** `/etc/pgpool2/`
+**Config:** the rendered files are long and are generated by the playbook —
+copy them from a node that has it applied, or render them with
+`playbooks/10_Deploy_HAProxy_PgBouncer.yml`. Do not hand-type a PgBouncer
+config: `auth_query`, `auth_dbname`, the `[peers]` block and the per-instance
+budgets are all load-bearing, and a typo there fails closed at login.
 
-Create the PCP passfile and pool password file:
+**Enable:**
 
 ```bash
-# PCP user (pgpool_pcp / your password) — MD5 hash
-# NOTE: the playbook computes this via Ansible's hash('md5') filter (not pg_md5)
-# so passwords containing shell metacharacters like '$' are hashed correctly.
-pg_md5 -p -u pgpool_pcp   # manual alternative → /etc/pgpool-II/pcp.conf
-
-# PostgreSQL user passwords for pgpool (plaintext file works with SCRAM)
-# The playbook writes pgpool_admin, health_check_user (pgpool), and postgres entries
-echo "pgpool_admin:CHANGE_ME_PGPOOL_ADMIN" > /etc/pgpool-II/pool_passwd
-echo "pgpool:CHANGE_ME_PGPOOL"            >> /etc/pgpool-II/pool_passwd
-echo "postgres:CHANGE_ME_POSTGRES"        >> /etc/pgpool-II/pool_passwd
-chown postgres:postgres /etc/pgpool-II/pool_passwd /etc/pgpool-II/pcp.conf
-chmod 0640 /etc/pgpool-II/pool_passwd /etc/pgpool-II/pcp.conf
+systemctl enable --now pgbouncer@txn-1 pgbouncer@sess-1 haproxy keepalived
 ```
 
-> 📋 **Config dir for these files:**
-> - **RHEL/CentOS:** `/etc/pgpool-II/`
-> - **Debian/Ubuntu:** `/etc/pgpool2/`
-
-Deploy the Patroni-aware failover scripts (simplified):
+**Verify** (every node):
 
 ```bash
-# /etc/pgpool-II/failover.sh — on backend failover, query Patroni for the new primary
-cat > /etc/pgpool-II/failover.sh <<'EOF'
-#!/bin/bash
-# pgpool calls this when a backend goes down
-# ... query each Patroni REST API :8008 for the leader ...
-# ... update pgpool backend list to point at the new primary ...
-EOF
+systemctl is-active haproxy keepalived pgbouncer@txn-1 pgbouncer@sess-1
+ss -lnt | grep -E ':(5000|5001|5002|6432|6433) '   # all five must listen
 
-# /etc/pgpool-II/follow_master.sh — on primary change, tell replicas to re-follow
-cat > /etc/pgpool-II/follow_master.sh <<'EOF'
-#!/bin/bash
-# Patroni already handles re-following; this script logs the event
-EOF
-
-chmod +x /etc/pgpool-II/failover.sh /etc/pgpool-II/follow_master.sh
-chown pgpool:pgpool /etc/pgpool-II/failover.sh /etc/pgpool-II/follow_master.sh
+# through the VIP, from any host that can reach it
+psql -h 192.168.122.201 -p 5000 -U <app> -d <db> -c 'SELECT 1;'   # writes
+psql -h 192.168.122.201 -p 5001 -U <app> -d <db> -c 'SELECT 1;'   # reads
 ```
 
-> 📄 The repository's `playbooks/04_Configure_Pgpool.yml` contains the **complete, working** versions of every file above, inline. For a manual deployment, copy them from there — they are battle-tested.
-
-Start pgpool on **all three nodes**:
+**The version matters:** PgBouncer must be ≥1.19 for `[peers]` and outside
+the CVE-2026-107348 range (1.21.0–1.26.0). Playbook 10 enforces both:
 
 ```bash
-# RHEL/CentOS:
-systemctl enable --now pgpool
-
-# Debian/Ubuntu:
-systemctl enable --now pgpool2
-
-# Verify watchdog + VIP from any node
-pcp_watchdog_info -h localhost -p 9898 -U pgpool_pcp -w
-# One node is "LEADER" and owns 192.168.122.200
-ip addr show eth0 | grep 192.168.122.200    # RHEL (or your NIC)
-# ip addr show enp3s0 | grep 192.168.122.200  # Debian (predictable NIC name)
+pgbouncer --version    # expect 1.26.1 or newer
 ```
 
 ---

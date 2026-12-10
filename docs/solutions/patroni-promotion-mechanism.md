@@ -16,22 +16,25 @@
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                           APPLICATION LAYER                                 │
-│  App connects to pgpool-II VIP: 192.168.122.200:9999                        │
+│  App connects to HAProxy VIP: 192.168.122.201                              │
+│    :5000 writes   :5001 reads   :5002 session                              │
 └─────────────────────────────────────────────────────────────────────────────┘
                                     │
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                         pgpool-II CLUSTER (Watchdog)                        │
+│              ACCESS LAYER (HAProxy + PgBouncer, on every node)              │
 │  ┌─────────────┐    ┌─────────────┐    ┌─────────────┐                      │
-│  │  pgpool-II  │    │  pgpool-II  │    │  pgpool-II  │   ← VIP floats here  │
-│  │   (db1)     │◄───│   (db2)     │◄───│   (db3)     │   ← quorum = 2/3     │
+│  │   HAProxy   │    │   HAProxy   │    │   HAProxy   │   ← VIP floats here  │
+│  │   (db1)     │◄───│   (db2)     │◄───│   (db3)     │   ← keepalived/VRRP  │
 │  └──────┬──────┘    └──────┬──────┘    └──────┬──────┘                      │
 │         │                  │                  │                             │
 │         └──────────────────┼──────────────────┘                             │
 │                            ▼                                                │
 │              ┌─────────────────────────────────┐                            │
-│              │   Health Checks (pg_isready)    │                            │
-│              │   Streaming Replication Checks  │                            │
+│              │  PgBouncer fleet (:6432 txn,    │                            │
+│              │  :6433 session, so_reuseport)   │                            │
+│              │  HAProxy checks: GET /primary   │                            │
+│              │  on :8008, inter 1s fall 2      │                            │
 │              └─────────────────────────────────┘                            │
 └─────────────────────────────────────────────────────────────────────────────┘
                                     │
@@ -61,7 +64,7 @@
 ```
 
 - **db1** = `192.168.122.150`, **db2** = `.151`, **db3** = `.152`
-- **VIP** = `192.168.122.200:9999` (pgpool-II watchdog)
+- **VIP** = `192.168.122.201` (keepalived, tracked against HAProxy health — independent of database leadership)
 - **etcd** co-located on all 3 nodes (quorum = 2/3)
 
 ---
@@ -125,8 +128,11 @@ When a replica wins the election, Patroni:
 2. PostgreSQL ends recovery and becomes read-write (PRIMARY).
 3. Patroni writes the new leader key + updates member state in etcd.
 4. Patroni updates the **timeline** (see §4).
-5. pgpool-II detects the new primary (via `sr_check` + the `on_role_change` callback
-   in this repo) and routes writes there. The VIP keeps serving.
+5. HAProxy notices (its `GET /primary` health check on `:8008` fails against
+   the old primary, `inter 1s fall 2`), marks it down, closes the established
+   connections with `shutdown-sessions`, and routes writes to the new primary's
+   PgBouncer fleet. The VIP keeps serving — keepalived does not move it, because
+   it tracks HAProxy health rather than database leadership.
 
 ---
 

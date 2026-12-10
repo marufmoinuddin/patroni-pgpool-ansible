@@ -35,7 +35,6 @@ patroni-pgpool-ansible/
 │   └── results/                    ← Recorded lab-campaign evidence (committed on purpose)
 ├── docs/                           ← All documentation (see docs/README.md for the index)
 │   ├── README.md                   ← Documentation index/TOC
-│   ├── postgresql-ha-patroni-pgpool-complete-guide.md ← Full narrative guide
 │   ├── telco-grade-improvement-plan.md ← The phased roadmap this repo implements
 │   ├── audits/                     ← Point-in-time audits and their remediation status
 │   ├── assets/charts/              ← AntV G2 v5 visualizations of validation results
