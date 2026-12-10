@@ -395,7 +395,7 @@ os_sysctl:
 - name: Apply them to the Patroni DCS when they changed
   ansible.builtin.command: >
     patronictl -c /etc/patroni/patroni.yml edit-config
-    --apply-file /etc/patroni/dynamic_params.yml --force
+    --apply /etc/patroni/dynamic_params.yml --force
   become: true
   become_user: postgres
   when: sz_params.changed

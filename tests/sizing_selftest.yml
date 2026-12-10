@@ -154,6 +154,26 @@
           - (sz_pg_shared_buffers_mb | int) + (sz_conn_budget | int) * (sz_pg_work_mem_mb | int) * 3 + (sz_pg_autovacuum_workers | int) * (sz_pg_maintenance_work_mem_mb | int) <= (sz_ram_mb | int) * 0.8
         success_msg: "guard rails OK on the 16-core reference profile"
 
+    # Regression: the role used to unpack dict2items as `for key, value in ...`,
+    # which iterates each item's *keys* and rendered `key = value` literally -
+    # five times - into /etc/sysctl.d/90-postgres.conf, making `sysctl -p`
+    # fail on every host. Only a from-scratch run of playbook 08 exposed it,
+    # because the sizing role refuses to run on the small lab VMs.
+    - name: Render the sysctl block the way the pg_sizing role does
+      ansible.builtin.set_fact:
+        sz_sysctl_render: "{% for item in sz_os_sysctl | dict2items %}{{ item.key }} = {{ item.value }}
+{% endfor %}"
+
+    - name: Assert the sysctl render contains real kernel keys
+      ansible.builtin.assert:
+        that:
+          - "'vm.nr_hugepages =' in sz_sysctl_render"
+          - "'net.core.somaxconn =' in sz_sysctl_render"
+          - "'vm.swappiness =' in sz_sysctl_render"
+          - "'key = value' not in sz_sysctl_render"
+        fail_msg: "sysctl render is broken: {{ sz_sysctl_render }}"
+        success_msg: "sysctl render has real kernel keys, not placeholders"
+
     - name: Render the role's patroni_dynamic.yml.j2 and verify it is valid YAML
       ansible.builtin.copy:
         dest: "{{ lookup('env', 'TMPDIR', default='/tmp') }}/sizing_selftest_dynamic.yml"

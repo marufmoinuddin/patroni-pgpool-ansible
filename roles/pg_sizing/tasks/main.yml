@@ -66,8 +66,8 @@
     mode: "0644"
     content: |
       # Managed by the pg_sizing role (Telco-Grade plan, Phase 4).
-      {% for key, value in sz_os_sysctl | dict2items %}
-      {{ key }} = {{ value }}
+      {% for item in sz_os_sysctl | dict2items %}
+      {{ item.key }} = {{ item.value }}
       {% endfor %}
   register: sz_sysctl_file
 
@@ -101,7 +101,7 @@
 - name: Apply the rendered parameters to the Patroni DCS
   ansible.builtin.command: >
     patronictl -c /etc/patroni/patroni.yml edit-config
-    --apply-file /etc/patroni/dynamic_params.yml --force
+    --apply /etc/patroni/dynamic_params.yml --force
   become: true
   become_user: postgres
   when: sz_params.changed

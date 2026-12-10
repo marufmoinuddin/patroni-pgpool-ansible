@@ -662,6 +662,36 @@
               clonefrom: false
               nosync: false
 
+    # Debian's postgresql-common auto-creates AND STARTS a "main" cluster the
+    # moment the PostgreSQL packages install. Patroni must own port 5432, so
+    # that cluster has to be stopped before Patroni is validated or started.
+    #
+    # This deliberately does NOT live in the fresh_install block: a genuinely
+    # fresh VM is exactly where the package-created cluster appears, and
+    # fresh_install is false there. (Found by the from-scratch site.yml run -
+    # all three nodes failed `patroni --validate-config` with
+    # "Port 5432 is already in use".)
+    - name: Detect package-created clusters holding port 5432
+      ansible.builtin.shell: |
+        pg_lsclusters -h 2>/dev/null \
+          | awk -v scope="{{ patroni_scope }}" '$3 == 5432 && $4 == "online" && $2 != scope {print $1"-"$2}'
+      register: pg_conflicting_clusters
+      changed_when: false
+      failed_when: false
+      when: ansible_os_family == "Debian"
+
+    # Only ONLINE clusters are listed, so reaching this task means something
+    # really is holding 5432 - stopping it is by definition a change. Do not
+    # reference item.rc here: inside a loop `item` is the loop string, not the
+    # task result (that mistake failed the first attempt of this fix).
+    - name: Stop package-created clusters so Patroni can own port 5432
+      ansible.builtin.command: "/usr/bin/pg_ctlcluster {{ item }} stop"
+      loop: "{{ pg_conflicting_clusters.stdout_lines | default([]) }}"
+      changed_when: true
+      when:
+        - ansible_os_family == "Debian"
+        - (pg_conflicting_clusters.stdout_lines | default([]) | length) > 0
+
     - name: Pause for Patroni to settle
       ansible.builtin.pause:
         seconds: 10
