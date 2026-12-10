@@ -38,6 +38,7 @@ narrative guide is [postgresql-ha-patroni-pgpool-complete-guide.md](postgresql-h
 | [Security](operations/security.md) | Secrets, TLS, pg_hba |
 | [Production Recommendations](operations/production-recommendations.md) | Hardening checklist for real deployments |
 | [R1 Access-Layer Validation](operations/r1-access-layer-validation.md) | Execution runbook for the roadmap R1 gates (campaign, read distribution, chaos tests) |
+| [R2 Cutover](operations/r2-cutover.md) | Shadow traffic, per-app cutover, and the rollback options that remain after pgpool was removed |
 
 ## Solutions & decision guides
 

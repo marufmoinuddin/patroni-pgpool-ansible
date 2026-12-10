@@ -290,6 +290,12 @@ read/write ratio. The track decision checklist:
 **Gate:** the Phase 0 RTO/RPO sheet signed off — these numbers become the R1
 gates, never "better than pgpool".
 
+> **R0 status: partially blocked on organisational inputs** — peak
+> connections, read/write ratio and stale-read tolerance per data class come
+> from the operator's own workload, and the PgDog track additionally needs an
+> AGPL legal verdict and a vendor-support decision. Nothing in the repo can
+> answer those.
+
 ### R1 — Build the default track beside pgpool, harden it, measure it (1–2 weeks)
 
 > **Implementation:** the build itself is automated —
@@ -342,7 +348,13 @@ only if it beats the default track on the same gates.**
 ### R2 — Shadow and cutover (1 week)
 
 Mirror traffic, compare latency/errors, move one non-critical app, then the
-rest. Rollback = repoint.
+rest. **Runbook:** [r2-cutover.md](operations/r2-cutover.md).
+
+**"Rollback = repoint" no longer holds.** That assumed pgpool was still serving
+clients to repoint *to*. R3 removed it, so the rollback must be chosen before
+the cutover — the runbook §0 lays out the three real options and what each
+costs. The honest summary: a rollback is now minutes, not seconds, and that is
+the price of having removed the second access layer.
 
 ### R3 — Decommission pgpool (1 day) — **DONE**
 
