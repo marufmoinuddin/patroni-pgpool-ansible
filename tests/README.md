@@ -38,6 +38,12 @@ CREATE DATABASE canary OWNER canary;
 CREATE TABLE canary (id bigint PRIMARY KEY, ts timestamptz DEFAULT now());
 ```
 
+## Repository invariants (no cluster needed)
+
+| Test | Purpose |
+|---|---|
+| `r3_decommission_selftest.yml` | **Roadmap R3 regression guard:** fails if pgpool returns — a re-added `import_playbook`, a re-added package *install* (purging a converted host is still allowed), a resurrected PCP/watchdog call in the health monitor, or a re-added `sz_pgpool_*` / `pgpool_*` variable. Also pins the play order (access layer before the health monitor) and the access layer's hardening contract. Mutation-tested against all three re-introduction paths. |
+
 ## Workload and fault-injection harness (needs a live cluster)
 
 | Script | Purpose |

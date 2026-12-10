@@ -104,6 +104,19 @@ jobs:
         if: always()
         run: docker compose -f tests/integration/docker-compose.yml down -v
 
+  r3-invariants:
+    # Keeps the R3 decommission done. A one-off manual deploy proves pgpool is
+    # gone once; this fails the build if it comes back - a re-added import, a
+    # re-added package install (purging is still allowed), a resurrected
+    # watchdog check or a re-added sizing variable.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ansible-core
+        run: pip install ansible-core
+      - name: Assert pgpool stays decommissioned
+        run: ansible-playbook -i tests/r3_invariants_inventory/hosts.yml tests/r3_decommission_selftest.yml
+
   ansible-lint:
     # ADVISORY for now: fails on the existing lint debt instead of hiding
     # it. Remove the step's continue-on-error once the backlog is cleared.

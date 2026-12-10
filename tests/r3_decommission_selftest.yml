@@ -1,0 +1,157 @@
+---
+# =============================================================================
+# R3 decommission invariants (roadmap §7 R3)
+#
+# pgpool-II was removed in R3. A one-off manual deploy proves it once; this
+# test keeps it true. It fails CI if pgpool comes back - a re-added import,
+# a re-added package install, a resurrected watchdog check or a re-added
+# variable all break it.
+#
+# The distinction that matters: *purging* pgpool is correct (it cleans up a
+# host converted from the old stack), *installing* it is a regression. The
+# assertions below encode that asymmetry.
+#
+#   ansible-playbook -i tests/r3_invariants_inventory/hosts.yml \
+#     tests/r3_decommission_selftest.yml
+# =============================================================================
+- name: R3 invariants - pgpool stays decommissioned
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    repo_root: "{{ playbook_dir }}/.."
+
+  tasks:
+    - name: Load the files the invariants are asserted against
+      ansible.builtin.set_fact:
+        site: "{{ lookup('file', repo_root ~ '/site.yml') }}"
+        play_01: "{{ lookup('file', repo_root ~ '/playbooks/01_Install_Percona.yml') }}"
+        play_03: "{{ lookup('file', repo_root ~ '/playbooks/03_Configure_Patroni.yml') }}"
+        play_06: "{{ lookup('file', repo_root ~ '/playbooks/06_Configure_Cluster_Health.yml') }}"
+        sizing: "{{ lookup('file', repo_root ~ '/group_vars/all/sizing.yml') }}"
+        variables: "{{ lookup('file', repo_root ~ '/variables.yaml.example') }}"
+
+    # ---------------------------------------------------------------- files
+    - name: The pgpool playbooks and callback script are gone
+      ansible.builtin.assert:
+        that:
+          - not (repo_root ~ '/playbooks/04_Configure_Pgpool.yml') is exists
+          - not (repo_root ~ '/playbooks/Optional_Configure_Switchover_Signal.yml') is exists
+          - not (repo_root ~ '/files/pgpool_role_signal.sh') is exists
+        fail_msg: "An R3-deleted pgpool file is back. R3 removed it deliberately - see the roadmap."
+
+    # ------------------------------------------------------------- site.yml
+    - name: Collect the playbooks site.yml actually imports
+      ansible.builtin.set_fact:
+        # Comments in site.yml legitimately say "pgpool is no longer part of
+        # the stack", so scan the import lines, not the whole file.
+        imports: "{{ site.split('\n') | select('match', '^\\s*-?\\s*import_playbook:') | map('regex_replace', '^.*import_playbook:\\s*', '') | map('trim') | list }}"
+
+    - name: site.yml deploys the access layer and imports nothing pgpool
+      ansible.builtin.assert:
+        that:
+          - "'playbooks/10_Deploy_HAProxy_PgBouncer.yml' in imports"
+          - imports | select('search', 'pgpool|Pgpool') | list | length == 0
+        fail_msg: "site.yml must import playbook 10 and must not import any pgpool playbook (imports: {{ imports }})."
+
+    - name: The access layer is deployed before the health monitor
+      ansible.builtin.assert:
+        # 06 checks access-layer units and ports; running it first would alarm
+        # on a fresh build where those units do not exist yet.
+        that:
+          - site.index('10_Deploy_HAProxy_PgBouncer') < site.index('06_Configure_Cluster_Health')
+        fail_msg: "playbook 10 must be imported before 06, or a fresh build goes CRITICAL immediately."
+
+    # --------------------------------------------------- no re-installation
+    - name: No playbook installs a pgpool package
+      ansible.builtin.shell: |
+        set -e
+        # Tasks that *purge* pgpool are allowed; tasks that install it are not.
+        # Look for pgpool package names in state: present blocks only.
+        python3 - <<'PY'
+        import glob, sys, yaml
+
+        offenders = []
+        for path in sorted(glob.glob('playbooks/*.yml')):
+            doc = yaml.safe_load(open(path)) or []
+            for play in (doc if isinstance(doc, list) else []):
+                for task in (play.get('tasks') or []):
+                    blob = yaml.safe_dump(task)
+                    if 'pgpool' not in blob.lower() and 'pgpool' not in blob:
+                        continue
+                    # Only package modules matter, and only when installing.
+                    for mod in ('ansible.builtin.apt', 'ansible.builtin.dnf',
+                                'ansible.builtin.package', 'ansible.builtin.yum'):
+                        spec = task.get(mod)
+                        if not isinstance(spec, dict):
+                            continue
+                        names = spec.get('name')
+                        names = names if isinstance(names, list) else [names]
+                        state = str(spec.get('state', 'present'))
+                        if state in ('absent', 'removed'):
+                            continue
+                        if any(n and 'pgpool' in str(n) for n in names):
+                            offenders.append(f"{path}: {task.get('name')}")
+        if offenders:
+            print('pgpool is being installed again:')
+            print('\n'.join(offenders))
+            sys.exit(1)
+        print('no pgpool package installs')
+        PY
+      args:
+        chdir: "{{ repo_root }}"
+      become: false          # local read-only scan; ansible.cfg sets become=true globally
+      register: pgpool_install_scan
+      changed_when: false
+      failed_when: pgpool_install_scan.rc != 0
+
+    # --------------------------------------------------------- stale surface
+    - name: The Patroni config no longer carries the pgpool superuser or callback
+      ansible.builtin.assert:
+        that:
+          - "'pgpool_role_signal' not in play_03"
+          - "'pgpool_password' not in play_03"
+          - "'pgpool:' not in play_03"
+        fail_msg: "playbook 03 still references the removed pgpool superuser/callback."
+
+    - name: The health monitor watches the access layer, not the pgpool watchdog
+      ansible.builtin.assert:
+        that:
+          - "'pcp_watchdog_info' not in play_06"
+          - "'pcp_node_info' not in play_06"
+          - "'access_layer_ports' in play_06"
+          - "'access_layer_services' in play_06"
+        fail_msg: "playbook 06 still uses PCP/watchdog calls, or lost the access-layer checks."
+
+    - name: The sizing algorithm has no pgpool inputs
+      ansible.builtin.assert:
+        that:
+          - "'sz_pgpool' not in sizing"
+          - "'sz_conn_budget_cpu' in sizing"
+        fail_msg: >-
+          sizing.yml still reconciles with pgpool's worst case, or the CPU
+          budget that replaced it is missing.
+
+    - name: The example variables expose no pgpool settings
+      ansible.builtin.assert:
+        that:
+          - "'pgpool_' not in variables"
+          - "'pcp_' not in variables"
+          - "'watchdog_authkey' not in variables"
+          - "'haproxy_vip_address' in variables"
+        fail_msg: "variables.yaml.example still ships pgpool settings, or lost the access-layer ones."
+
+    # -------------------------------------------------- the stack that remains
+    - name: The access layer playbook keeps its hardening contract
+      ansible.builtin.assert:
+        that:
+          - "'max_packet_size' in (lookup('file', repo_root ~ '/playbooks/10_Deploy_HAProxy_PgBouncer.yml'))"
+          - "'CVE-2026-107348' in (lookup('file', repo_root ~ '/playbooks/10_Deploy_HAProxy_PgBouncer.yml'))"
+          - "'kind: transaction' not in (lookup('file', repo_root ~ '/playbooks/10_Deploy_HAProxy_PgBouncer.yml'))"
+        fail_msg: "playbook 10 lost the packet cap or the CVE version gate."
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "R3 invariants hold: pgpool is not installed, imported, configured or sized."
+          - "Access layer is imported before the health monitor, and its hardening is intact."
