@@ -46,7 +46,8 @@
       - { name: sess, port: 6433, pool_mode: session }
     # REST API scheme + TLS args for HAProxy health checks
     patroni_rest_scheme: "{{ 'https' if (patroni_restapi_tls | default(false) | bool) else 'http' }}"
-    haproxy_check_tls: "{{ 'check-ssl ca-file ' ~ (patroni_restapi_cafile | default('/etc/patroni/tls/ca.crt')) ~ ' ' if (patroni_restapi_tls | default(false) | bool) else '' }}"
+    haproxy_check_tls: "{{ 'check-ssl ca-file ' ~ (patroni_restapi_cafile | default('/etc/patroni/tls/ca.crt')) ~ ' ' if (patroni_restapi_tls | default(false) | bool)
+      else '' }}"
 
   tasks:
     # ============================================================
@@ -86,7 +87,7 @@
         dest: /tmp/pgbouncer_auth.sql
         owner: postgres
         group: postgres
-        mode: '0600'   # contains a password
+        mode: "0600" # contains a password
         content: |
           DO $body$
           BEGIN
@@ -156,7 +157,7 @@
         state: directory
         owner: postgres
         group: postgres
-        mode: '0750'
+        mode: "0750"
       loop:
         - "{{ pgbouncer_conf_dir }}"
         - "{{ pgbouncer_run_dir }}"
@@ -167,7 +168,7 @@
         state: directory
         owner: postgres
         group: postgres
-        mode: '0700'
+        mode: "0700"
       loop: "{{ pgbouncer_instances }}"
 
     - name: Deploy the PgBouncer userlist (auth-query bootstrap credentials)
@@ -175,17 +176,17 @@
         dest: "{{ pgbouncer_conf_dir }}/userlist.txt"
         owner: postgres
         group: postgres
-        mode: '0600'
+        mode: "0600"
         content: |
           "{{ pgbouncer_auth_user }}" "{{ pgbouncer_auth_password }}"
-      notify: restart pgbouncer fleet
+      notify: Restart pgbouncer fleet
 
     - name: Render the per-instance PgBouncer configs
       ansible.builtin.copy:
         dest: "{{ pgbouncer_conf_dir }}/pgbouncer-{{ item.fleet }}-{{ item.id }}.ini"
         owner: postgres
         group: postgres
-        mode: '0640'
+        mode: "0640"
         content: |
           # PgBouncer instance {{ item.fleet }}-{{ item.id }} (roadmap R1 build).
           # Every budget below is PER INSTANCE - the sizing guard rails multiply
@@ -247,12 +248,12 @@
           {{ sibling.id }} = host={{ pgbouncer_run_dir }}/{{ item.fleet }}-{{ sibling.id }}
           {% endfor %}
       loop: "{{ pgbouncer_instances }}"
-      notify: restart pgbouncer fleet
+      notify: Restart pgbouncer fleet
 
     - name: Deploy the PgBouncer systemd template unit (hardened)
       ansible.builtin.copy:
         dest: /etc/systemd/system/pgbouncer@.service
-        mode: '0644'
+        mode: "0644"
         content: |
           [Unit]
           Description=PgBouncer pooler instance %i (roadmap R1)
@@ -283,18 +284,18 @@
     - name: Disable the distro's default PgBouncer service (the fleet replaces it)
       ansible.builtin.systemd:
         name: pgbouncer
-        enabled: no
+        enabled: false
         state: stopped
       failed_when: false
 
     - name: Reload systemd
       ansible.builtin.systemd:
-        daemon_reload: yes
+        daemon_reload: true
 
     - name: Enable and start the PgBouncer fleet instances
       ansible.builtin.systemd:
         name: "pgbouncer@{{ item.fleet }}-{{ item.id }}"
-        enabled: yes
+        enabled: true
         state: started
       loop: "{{ pgbouncer_instances }}"
 
@@ -310,12 +311,12 @@
       ansible.builtin.file:
         path: /etc/haproxy
         state: directory
-        mode: '0755'
+        mode: "0755"
 
     - name: Render haproxy.cfg (roadmap §3.1 port contract)
       ansible.builtin.copy:
         dest: /etc/haproxy/haproxy.cfg
-        mode: '0640'
+        mode: "0640"
         owner: haproxy
         group: haproxy
         # restart is handled by the flush_handlers below
@@ -370,18 +371,18 @@
           {% for host in groups['pg_nodes'] %}
             server {{ host }} {{ hostvars[host]['ansible_host'] }}:6433 check
           {% endfor %}
-      notify: restart haproxy
+      notify: Restart haproxy
 
     - name: Create the HAProxy systemd override directory
       ansible.builtin.file:
         path: /etc/systemd/system/haproxy.service.d
         state: directory
-        mode: '0755'
+        mode: "0755"
 
     - name: Deploy the HAProxy systemd override (hardened)
       ansible.builtin.copy:
         dest: /etc/systemd/system/haproxy.service.d/override.conf
-        mode: '0644'
+        mode: "0644"
         content: |
           [Service]
           # Roadmap §3.2: poolers/LBs are untrusted-network components.
@@ -394,9 +395,9 @@
     - name: Enable and start HAProxy
       ansible.builtin.systemd:
         name: haproxy
-        enabled: yes
+        enabled: true
         state: started
-        daemon_reload: yes
+        daemon_reload: true
 
     # ============================================================
     # 3. KEEPALIVED (the HAProxy VIP - independent of DB leadership)
@@ -424,12 +425,13 @@
 
     - name: Distribute the resolved VRRP auth pass
       ansible.builtin.set_fact:
-        keepalived_auth_pass_resolved: "{{ (keepalived_auth_pass | default('')) if (keepalived_auth_pass | default('') | length > 0) else (hostvars[groups['pg_nodes'][0]]['vrrp_pass_lookup'].stdout | trim) }}"
+        keepalived_auth_pass_resolved: "{{ (keepalived_auth_pass | default('')) if (keepalived_auth_pass | default('') | length > 0) else (hostvars[groups['pg_nodes'][0]]['vrrp_pass_lookup'].stdout
+          | trim) }}"
 
     - name: Render keepalived.conf (tracks HAProxy, not the DB leader)
       ansible.builtin.copy:
         dest: /etc/keepalived/keepalived.conf
-        mode: '0640'
+        mode: "0640"
         content: |
           # Roadmap §6.3: the VIP follows HAProxy health, NOT database
           # leadership - a DB failover does not move the VIP, and a hung
@@ -458,14 +460,14 @@
                   chk_haproxy
               }
           }
-      notify: restart keepalived
+      notify: Restart keepalived
 
     - name: Enable and start keepalived
       ansible.builtin.systemd:
         name: keepalived
-        enabled: yes
+        enabled: true
         state: started
-        daemon_reload: yes
+        daemon_reload: true
 
     # Apply any rendered config changes before verification.
     - name: Flush handlers (apply config changes)
@@ -529,17 +531,17 @@
       run_once: true
 
   handlers:
-    - name: restart haproxy
+    - name: Restart haproxy
       ansible.builtin.systemd:
         name: haproxy
         state: restarted
 
-    - name: restart keepalived
+    - name: Restart keepalived
       ansible.builtin.systemd:
         name: keepalived
         state: restarted
 
-    - name: restart pgbouncer fleet
+    - name: Restart pgbouncer fleet
       ansible.builtin.systemd:
         name: "pgbouncer@{{ item.fleet }}-{{ item.id }}"
         state: restarted

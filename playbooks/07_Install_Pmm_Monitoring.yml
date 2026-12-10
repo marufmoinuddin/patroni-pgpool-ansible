@@ -15,7 +15,7 @@
 
   tasks:
     - name: Install Docker prerequisites (Debian/Ubuntu)
-      package:
+      ansible.builtin.package:
         name:
           - apt-transport-https
           - ca-certificates
@@ -26,7 +26,7 @@
       when: ansible_os_family == "Debian"
 
     - name: Install Docker prerequisites (RHEL/CentOS)
-      package:
+      ansible.builtin.package:
         name:
           - yum-utils
           - curl
@@ -53,26 +53,26 @@
       become: true
 
     - name: Add Docker GPG key (Debian)
-      apt_key:
+      ansible.builtin.apt_key:
         url: https://download.docker.com/linux/ubuntu/gpg
         state: present
       when: ansible_os_family == "Debian"
 
     - name: Add Docker repository (Debian)
-      apt_repository:
+      ansible.builtin.apt_repository:
         repo: "deb [arch=amd64] https://download.docker.com/linux/{{ ansible_distribution | lower }} {{ ansible_distribution_release }} stable"
         state: present
       when: ansible_os_family == "Debian"
 
     - name: Add Docker repository (RHEL/CentOS)
-      shell: |
+      ansible.builtin.shell: |
         yum-config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo
       args:
         creates: /etc/yum.repos.d/docker-ce.repo
       when: ansible_os_family == "RedHat"
 
     - name: Install Docker (Debian)
-      package:
+      ansible.builtin.package:
         name:
           - docker-ce
           - docker-ce-cli
@@ -81,77 +81,77 @@
       when: ansible_os_family == "Debian"
 
     - name: Remove podman-docker (conflicts with docker-ce on RHEL/CentOS)
-      package:
+      ansible.builtin.package:
         name: podman-docker
         state: absent
       when: ansible_os_family == "RedHat"
       ignore_errors: true
 
     - name: Install Docker (RHEL/CentOS)
-      package:
+      ansible.builtin.package:
         name:
           - docker-ce
           - docker-ce-cli
           - containerd.io
         state: present
-        update_cache: yes
+        update_cache: true
       when: ansible_os_family == "RedHat"
 
     - name: Start Docker service
-      systemd:
+      ansible.builtin.systemd:
         name: docker
         state: started
         enabled: true
 
     - name: Pull PMM Server Docker image
-      shell: |
+      ansible.builtin.shell: |
         docker pull perconalab/pmm-server:{{ pmm_server_version }}
       args:
         creates: /var/lib/docker/images/perconalab/pmm-server:{{ pmm_server_version }}
 
     - name: Remove existing PMM Server container if present
-      shell: |
+      ansible.builtin.shell: |
         docker rm -f pmm-server || true
       changed_when: false
       ignore_errors: true
 
     - name: Remove stale PMM data volume (prevents internal PostgreSQL startup failure)
-      shell: |
+      ansible.builtin.shell: |
         docker volume rm pmm-data || true
       changed_when: false
       ignore_errors: true
 
     - name: Run PMM Server container
-      shell: |
+      ansible.builtin.shell: |
         docker run -d --name pmm-server --restart always -p 443:8443 -v pmm-data:/srv perconalab/pmm-server:{{ pmm_server_version }}
       register: pmm_run
       changed_when: pmm_run.rc == 0
       ignore_errors: true
 
     - name: Wait for PMM Server to become available
-      uri:
+      ansible.builtin.uri:
         url: "https://localhost:{{ pmm_server_port }}"
-        validate_certs: no
+        validate_certs: false
         status_code: 200
       register: result
       until: result.status == 200
       retries: 30
       delay: 10
-      ignore_errors: yes
+      ignore_errors: true
 
     - name: Change default admin password
-      command: |
+      ansible.builtin.command: |
         docker exec pmm-server change-admin-password {{ pmm_admin_password }}
       register: pmm_pw_change
-      ignore_errors: yes
+      ignore_errors: true
       changed_when: pmm_pw_change.rc == 0
 
     - name: Get PMM server IP
-      set_fact:
+      ansible.builtin.set_fact:
         pmm_server_ip: "{{ ansible_default_ipv4.address }}"
 
     - name: Display PMM Server access information
-      debug:
+      ansible.builtin.debug:
         msg:
           - "PMM Server is installed and running"
           - "Access PMM Web Interface at: https://{{ pmm_server_ip }}:{{ pmm_server_port }}"
@@ -166,17 +166,17 @@
     scope: "{{ patroni_scope }}"
   tasks:
     - name: Get Patroni cluster status
-      shell: |
+      ansible.builtin.shell: |
         patronictl -c /etc/patroni/patroni.yml list -f json
       register: patroni_status
       changed_when: false
 
     - name: Set facts about primary node
-      set_fact:
+      ansible.builtin.set_fact:
         is_primary: "{{ (patroni_status.stdout | from_json) | selectattr('Role', 'eq', 'Leader') | map(attribute='Member') | list | first == inventory_hostname }}"
 
     - name: Add primary node to group
-      add_host:
+      ansible.builtin.add_host:
         name: "{{ inventory_hostname }}"
         groups: pg_primary
       when: is_primary | bool
@@ -191,7 +191,7 @@
     pgversion: "{{ pg_version }}"
   tasks:
     - name: Install percona-pg_stat_monitor{{ pg_version }} package (RHEL/CentOS only)
-      package:
+      ansible.builtin.package:
         name: percona-pg_stat_monitor{{ pg_version }}
         state: present
       when: ansible_os_family == "RedHat"
@@ -199,31 +199,31 @@
     # Debian: pg_stat_monitor may not be available or have a different package name
     # Skip for now - PMM client still works without it
     - name: Skip pg_stat_monitor on Debian
-      debug:
+      ansible.builtin.debug:
         msg: "Skipping percona-pg_stat_monitor{{ pg_version }} on Debian (package may not exist)"
       when: ansible_os_family == "Debian"
 
     - name: Enable PMM client repository (Debian/Ubuntu)
-      command: percona-release enable pmm3-client release
+      ansible.builtin.command: percona-release enable pmm3-client release
       args:
         creates: /etc/apt/sources.list.d/percona-pmm3-client-release.list
       when: ansible_os_family == "Debian"
 
     - name: Enable PMM client repository (RHEL/CentOS)
-      command: percona-release enable pmm3-client release
+      ansible.builtin.command: percona-release enable pmm3-client release
       args:
         creates: /etc/yum.repos.d/percona-pmm3-client-release.repo
       when: ansible_os_family == "RedHat"
 
     - name: Install PMM Client (Debian)
-      apt:
+      ansible.builtin.apt:
         name: pmm-client
         state: present
-        update_cache: yes
+        update_cache: true
       when: ansible_os_family == "Debian"
 
     - name: Install PMM Client (RHEL/CentOS)
-      dnf:
+      ansible.builtin.dnf:
         name: pmm-client
         state: present
       when: ansible_os_family == "RedHat"
@@ -244,37 +244,37 @@
 
   tasks:
     - name: Enable PMM client repository (Debian)
-      command: percona-release enable pmm3-client release
+      ansible.builtin.command: percona-release enable pmm3-client release
       when: ansible_os_family == "Debian"
 
     - name: Enable PMM client repository (RHEL/CentOS)
-      command: percona-release enable pmm3-client release
+      ansible.builtin.command: percona-release enable pmm3-client release
       args:
         creates: /etc/yum.repos.d/percona-pmm3-client-release.repo
       when: ansible_os_family == "RedHat"
 
     - name: Install PMM Client (Debian)
-      apt:
+      ansible.builtin.apt:
         name: pmm-client
         state: present
-        update_cache: yes
+        update_cache: true
       when: ansible_os_family == "Debian"
 
     - name: Install PMM Client (RHEL/CentOS)
-      dnf:
+      ansible.builtin.dnf:
         name: pmm-client
         state: present
       when: ansible_os_family == "RedHat"
 
     - name: Create PostgreSQL monitoring user using shell
-      shell: |
+      ansible.builtin.shell: |
         su - postgres -c "psql -c \"CREATE USER pmm WITH SUPERUSER PASSWORD '{{ pg_pmm_user_password }}';\" || psql -c \"ALTER USER pmm WITH SUPERUSER PASSWORD '{{ pg_pmm_user_password }}';\""
       register: create_user_result
       changed_when: create_user_result.rc == 0
       failed_when: false
 
     - name: Update pg_hba.conf to allow PMM user local access
-      lineinfile:
+      ansible.builtin.lineinfile:
         path: "{{ pg_data_dir }}/pg_hba.conf"
         line: "local   all             pmm                                     md5"
         insertafter: "^# TYPE\\s+DATABASE\\s+USER\\s+ADDRESS\\s+METHOD"
@@ -282,7 +282,7 @@
       register: pg_hba_updated
 
     - name: Ensure pg_stat_monitor is in shared_preload_libraries
-      lineinfile:
+      ansible.builtin.lineinfile:
         path: "{{ pg_data_dir }}/postgresql.conf"
         regexp: "^#?shared_preload_libraries\\s*="
         line: "shared_preload_libraries = 'pg_stat_monitor'"
@@ -290,7 +290,7 @@
       register: shared_libs_updated
 
     - name: Set pg_stat_monitor configuration
-      lineinfile:
+      ansible.builtin.lineinfile:
         path: "{{ pg_data_dir }}/postgresql.conf"
         line: "pg_stat_monitor.pgsm_query_max_len = 2048"
         state: present
@@ -298,7 +298,7 @@
 
     # Replace the PostgreSQL restart task with a shell command
     - name: Restart PostgreSQL if configuration was updated
-      shell: |
+      ansible.builtin.shell: |
         su - postgres -c "patronictl -c /etc/patroni/patroni.yml restart {{ scope }} --no-wait"
       when: pg_hba_updated.changed or shared_libs_updated.changed or pg_stat_monitor_updated.changed
       register: restart_result
@@ -307,7 +307,7 @@
 
     # Replace the extension creation task with a shell command
     - name: Create pg_stat_monitor extension
-      shell: |
+      ansible.builtin.shell: |
         su - postgres -c "psql -d postgres -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_monitor;'"
       register: create_ext_result
       changed_when: create_ext_result.rc == 0
@@ -326,7 +326,7 @@
 
   tasks:
     - name: Configure PMM Client
-      shell: |
+      ansible.builtin.shell: |
         pmm-admin config --server-insecure-tls --server-url=https://admin:'{{ pmm_admin_password }}'@{{ pmm_server_host }}:{{ pmm_server_port }} --force
       register: pmm_config
       changed_when: "'OK' in pmm_config.stdout"
@@ -336,7 +336,7 @@
       until: pmm_config.rc == 0 or 'already configured' in pmm_config.stdout
 
     - name: Add PostgreSQL monitoring
-      shell: |
+      ansible.builtin.shell: |
         pmm-admin remove postgresql || true
         pmm-admin add postgresql --username=pmm --password='{{ pg_pmm_user_password }}' --skip-connection-check
       register: pmm_add
@@ -344,10 +344,10 @@
       failed_when: "pmm_add.rc != 0 and 'already exists' not in pmm_add.stderr and 'not found' not in pmm_add.stderr"
 
     - name: Display PMM Client status
-      command: pmm-admin status
+      ansible.builtin.command: pmm-admin status
       register: pmm_status
       changed_when: false
 
     - name: Show PMM Client status
-      debug:
+      ansible.builtin.debug:
         msg: "{{ pmm_status.stdout_lines }}"

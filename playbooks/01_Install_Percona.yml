@@ -8,8 +8,8 @@
     - name: Ensure en_US.UTF-8 is uncommented in /etc/locale.gen
       ansible.builtin.lineinfile:
         path: /etc/locale.gen
-        regexp: '^#\s*en_US\.UTF-8'
-        line: 'en_US.UTF-8 UTF-8'
+        regexp: "^#\\s*en_US\\.UTF-8"
+        line: "en_US.UTF-8 UTF-8"
         state: present
       when: ansible_os_family == "Debian"
 
@@ -30,14 +30,14 @@
       when: ansible_os_family == "Debian"
 
     - name: Update locale environment
-      ansible.builtin.shell: update-locale LANG=en_US.UTF-8 LANGUAGE=en_US:en LC_ALL=en_US.UTF-8
+      ansible.builtin.command: update-locale LANG=en_US.UTF-8 LANGUAGE=en_US:en LC_ALL=en_US.UTF-8
       when: ansible_os_family == "Debian"
 
     - name: Set locale on RHEL/CentOS
       ansible.builtin.lineinfile:
         path: /etc/locale.conf
         line: "{{ item }}"
-        create: yes
+        create: true
       loop:
         - "LANG=en_US.UTF-8"
         - "LC_ALL=en_US.UTF-8"
@@ -76,7 +76,7 @@
             name:
               - percona-release
             state: absent
-            purge: yes
+            purge: true
           ignore_errors: true
           when: ansible_os_family == "Debian"
 
@@ -114,7 +114,7 @@
               - percona-postgresql-{{ pg_version }}
               - percona-postgresql-client-{{ pg_version }}
             state: absent
-            purge: yes
+            purge: true
           ignore_errors: true
           when: ansible_os_family == "Debian"
 
@@ -123,7 +123,7 @@
             name:
               - pgpool2
             state: absent
-            purge: yes
+            purge: true
           ignore_errors: true
           when: ansible_os_family == "Debian"
 
@@ -219,7 +219,7 @@
           - gnupg2
           - ca-certificates
         state: present
-        update_cache: yes
+        update_cache: true
       when: ansible_os_family == "Debian"
 
     # IMPORTANT: Install PGDG pgpool2 4.7 (handled in playbooks/04_Configure_Pgpool.yml)
@@ -241,7 +241,7 @@
       ansible.builtin.get_url:
         url: "{{ percona_repo_deb_url }}"
         dest: /tmp/percona-release_latest.deb
-        mode: '0644'
+        mode: "0644"
       when: ansible_os_family == "Debian"
 
     - name: Install the percona-release repository package (Debian)
@@ -250,7 +250,7 @@
       when: ansible_os_family == "Debian"
 
     - name: Enable Percona PostgreSQL {{ pg_version }} repository (Debian)
-      ansible.builtin.shell: percona-release setup ppg-{{ pg_version }}
+      ansible.builtin.command: percona-release setup ppg-{{ pg_version }}
       when: ansible_os_family == "Debian"
       changed_when: true
 
@@ -258,7 +258,7 @@
       ansible.builtin.get_url:
         url: "{{ percona_repo_rpm_url }}"
         dest: /tmp/percona-release-latest.noarch.rpm
-        mode: '0644'
+        mode: "0644"
       when: ansible_os_family == "RedHat"
 
     - name: Install the percona-release repository package (RHEL/CentOS)
@@ -268,13 +268,13 @@
       when: ansible_os_family == "RedHat"
 
     - name: Enable Percona PostgreSQL {{ pg_version }} repository (RHEL/CentOS)
-      ansible.builtin.shell: percona-release setup ppg-{{ pg_version }}
+      ansible.builtin.command: percona-release setup ppg-{{ pg_version }}
       when: ansible_os_family == "RedHat"
       changed_when: true
 
     - name: Refresh the local apt cache
       ansible.builtin.apt:
-        update_cache: yes
+        update_cache: true
       when: ansible_os_family == "Debian"
 
     - name: Install Percona PostgreSQL {{ pg_version }} packages (Debian/Ubuntu)
@@ -327,7 +327,7 @@
       when: ansible_os_family == "Debian"
 
     - name: Enable CRB (CodeReady Builder) repo (RHEL/CentOS)
-      ansible.builtin.shell: dnf config-manager --set-enabled crb
+      ansible.builtin.command: dnf config-manager --set-enabled crb
       when: ansible_os_family == "RedHat"
       changed_when: false
       register: enable_crb
@@ -351,7 +351,7 @@
 
     - name: Refresh the dnf cache after enabling repos (RHEL/CentOS)
       ansible.builtin.dnf:
-        update_cache: yes
+        update_cache: true
       when: ansible_os_family == "RedHat"
 
     - name: Install ETCD, Patroni, and pgBackRest packages (RHEL/CentOS)
@@ -378,7 +378,7 @@
     # Debian: pg_stat_monitor may not be available or have a different package name
     # Skip for now - PMM client still works without it
     - name: Skip pg_stat_monitor on Debian
-      debug:
+      ansible.builtin.debug:
         msg: "Skipping percona-pg-stat-monitor{{ pg_version }} on Debian (package may not exist)"
       when: ansible_os_family == "Debian"
 

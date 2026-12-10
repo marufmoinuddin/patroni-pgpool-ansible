@@ -23,9 +23,11 @@
     dcs_namespace: "{{ dcs_namespace | default(patroni_namespace) }}"
     scope: "{{ patroni_scope }}"
     etcd_member_hosts: "{{ groups[etcd_group] if (etcd_group is defined and etcd_group | length > 0) else groups['pg_nodes'] }}"
-    etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', ('https' if (etcd_tls | default(false) | bool) else 'http') ~ '://\\1:2379') | join(',') }}"
+    etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', ('https' if (etcd_tls | default(false)
+      | bool) else 'http') ~ '://\\1:2379') | join(',') }}"
     # etcdctl client-cert flags for the health monitor when etcd_tls is on
-    etcdctl_tls_args: "{{ '--cacert=' ~ (etcd_ca_cert | default('/etc/etcd/tls/ca.crt')) ~ ' --cert=' ~ (etcd_client_cert | default('/etc/etcd/tls/client.crt')) ~ ' --key=' ~ (etcd_client_key | default('/etc/etcd/tls/client.key')) if (etcd_tls | default(false) | bool) else '' }}"
+    etcdctl_tls_args: "{{ '--cacert=' ~ (etcd_ca_cert | default('/etc/etcd/tls/ca.crt')) ~ ' --cert=' ~ (etcd_client_cert | default('/etc/etcd/tls/client.crt')) ~
+      ' --key=' ~ (etcd_client_key | default('/etc/etcd/tls/client.key')) if (etcd_tls | default(false) | bool) else '' }}"
     # Access layer (HAProxy + PgBouncer): the health monitor verifies the
     # local services and the published port contract on every node.
     access_layer_ports: [5000, 5001, 5002, 6432, 6433]
@@ -35,14 +37,15 @@
       - pgbouncer@txn-1
       - pgbouncer@sess-1
     access_layer_vip: "{{ haproxy_vip_address | default('') }}"
-    data_dir: "{{ '/postgres/data/' ~ pg_version ~ '/' ~ patroni_scope if ansible_os_family == 'Debian' else '/var/lib/pgsql/' ~ pg_version ~ '/data/' ~ patroni_scope }}"
+    data_dir: "{{ '/postgres/data/' ~ pg_version ~ '/' ~ patroni_scope if ansible_os_family == 'Debian' else '/var/lib/pgsql/' ~ pg_version ~ '/data/' ~ patroni_scope
+      }}"
 
   tasks:
     - name: Ensure log directory exists
       ansible.builtin.file:
         path: /var/log/patroni
         state: directory
-        mode: '0755'
+        mode: "0755"
 
     # ================================================================
     # AUDIT E.53: the self-heal / health-monitor logs append forever with no
@@ -51,7 +54,7 @@
     - name: Deploy log rotation for Patroni and access-layer logs
       ansible.builtin.copy:
         dest: /etc/logrotate.d/patroni-access
-        mode: '0644'
+        mode: "0644"
         content: |
           /var/log/patroni/*.log {
               weekly
@@ -77,7 +80,7 @@
     - name: Deploy Patroni self-heal script
       ansible.builtin.copy:
         dest: /usr/local/sbin/patroni_self_heal.sh
-        mode: '0755'
+        mode: "0755"
         content: |
           #!/bin/bash
           # =============================================================================
@@ -164,9 +167,9 @@
     - name: Enable and start Patroni self-heal timer
       ansible.builtin.systemd:
         name: patroni-self-heal.timer
-        enabled: yes
+        enabled: true
         state: started
-        daemon_reload: yes
+        daemon_reload: true
 
     # ================================================================
     # 2. CLUSTER HEALTH MONITOR (etcd quorum / leader / watchdog / VIP)
@@ -174,7 +177,7 @@
     - name: Deploy cluster health monitor script
       ansible.builtin.copy:
         dest: /usr/local/sbin/cluster_health.sh
-        mode: '0755'
+        mode: "0755"
         content: |
           #!/bin/bash
           # =============================================================================
@@ -451,9 +454,9 @@
     - name: Enable and start cluster health timer
       ansible.builtin.systemd:
         name: cluster-health.timer
-        enabled: yes
+        enabled: true
         state: started
-        daemon_reload: yes
+        daemon_reload: true
 
     # ================================================================
     # 3. INITIAL HEALTH CHECK

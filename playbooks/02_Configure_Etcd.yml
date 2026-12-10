@@ -72,7 +72,7 @@
       ansible.builtin.file:
         path: "{{ etcd_data_dir }}"
         state: directory
-        mode: '0755'
+        mode: "0755"
 
     # ----------------------------------------------------------------------
     # PERSISTENCE GUARD: etcd state MUST survive reboots. Refuse tmpfs/ramfs.
@@ -128,11 +128,13 @@
 
     - name: Build ETCD initial cluster string (name=scheme://ip:2380, ...)
       ansible.builtin.set_fact:
-        etcd_initial_cluster: "{% for h in etcd_member_hosts %}{{ hostvars[h]['inventory_hostname'] }}={{ etcd_scheme }}://{{ hostvars[h]['ansible_host'] }}:2380{% if not loop.last %},{% endif %}{% endfor %}"
+        etcd_initial_cluster: "{% for h in etcd_member_hosts %}{{ hostvars[h]['inventory_hostname'] }}={{ etcd_scheme }}://{{ hostvars[h]['ansible_host'] }}:2380{%
+          if not loop.last %},{% endif %}{% endfor %}"
 
     - name: Build ETCD client endpoint list (scheme://ip:2379, ...)
       ansible.builtin.set_fact:
-        etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', etcd_scheme ~ '://\\1:2379') | join(',') }}"
+        etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', etcd_scheme ~ '://\\1:2379') |
+          join(',') }}"
 
     - name: Display ETCD cluster plan
       ansible.builtin.debug:
@@ -179,7 +181,7 @@
     - name: Create systemd service file
       ansible.builtin.copy:
         dest: /etc/systemd/system/etcd.service
-        mode: '0644'
+        mode: "0644"
         content: |
           [Unit]
           Description=etcd key-value store
@@ -223,12 +225,12 @@
 
     - name: Reload systemd configuration
       ansible.builtin.systemd:
-        daemon_reload: yes
+        daemon_reload: true
 
     - name: Enable ETCD service
       ansible.builtin.systemd:
         name: etcd
-        enabled: yes
+        enabled: true
 
     - name: Start ETCD service
       ansible.builtin.systemd:
@@ -255,7 +257,8 @@
     - name: Verify cluster member list
       ansible.builtin.command: >
         etcdctl --endpoints={{ etcd_client_endpoints }}
-        {{ '--cacert=' ~ (etcd_ca_cert | default('/etc/etcd/tls/ca.crt')) ~ ' --cert=' ~ (etcd_client_cert | default('/etc/etcd/tls/client.crt')) ~ ' --key=' ~ (etcd_client_key | default('/etc/etcd/tls/client.key')) if (etcd_tls | default(false) | bool) else '' }}
+        {{ '--cacert=' ~ (etcd_ca_cert | default('/etc/etcd/tls/ca.crt')) ~ ' --cert=' ~ (etcd_client_cert | default('/etc/etcd/tls/client.crt')) ~ ' --key=' ~ (etcd_client_key
+        | default('/etc/etcd/tls/client.key')) if (etcd_tls | default(false) | bool) else '' }}
         member list
       environment:
         ETCDCTL_API: "3"
@@ -272,7 +275,8 @@
     - name: Check cluster health
       ansible.builtin.command: >
         etcdctl --endpoints={{ etcd_client_endpoints }}
-        {{ '--cacert=' ~ (etcd_ca_cert | default('/etc/etcd/tls/ca.crt')) ~ ' --cert=' ~ (etcd_client_cert | default('/etc/etcd/tls/client.crt')) ~ ' --key=' ~ (etcd_client_key | default('/etc/etcd/tls/client.key')) if (etcd_tls | default(false) | bool) else '' }}
+        {{ '--cacert=' ~ (etcd_ca_cert | default('/etc/etcd/tls/ca.crt')) ~ ' --cert=' ~ (etcd_client_cert | default('/etc/etcd/tls/client.crt')) ~ ' --key=' ~ (etcd_client_key
+        | default('/etc/etcd/tls/client.key')) if (etcd_tls | default(false) | bool) else '' }}
         endpoint health --cluster
       environment:
         ETCDCTL_API: "3"

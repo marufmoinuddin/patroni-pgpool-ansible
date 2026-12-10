@@ -257,14 +257,33 @@ data directory's filesystem, and exits 1 when p99 exceeds the budget.
 | db2 | 8.95 ms | **12.76 ms** | 19.93 ms | 22.05 ms |
 | db3 | 8.93 ms | **13.10 ms** | 19.55 ms | 20.70 ms |
 
-**This gate FAILS on the lab and the gate is right to fail.** The VMs sit on a
-shared virtio disk (`lsblk` reports `ROTA=1`, `SCHED=none`), which is exactly
-the configuration the roadmap warns against. The measurement does not
-extrapolate to production: it says *this* disk cannot hold the etcd fsync
-budget, so a production build must re-run this probe on the dedicated
-NVMe/SSD device before etcd is declared fit. Under concurrent canary load a
-1000-sample run measured p99 **18.4 ms**, i.e. the margin is worse, not better,
-when the cluster is busy.
+**This gate FAILS on the lab — but the lab is not able to answer the question,
+and saying which is the whole point.**
+
+The first reading of this result was "slow lab disk". That was wrong, and it
+was worth checking: the VM images sit on `/dev/nvme0n1p4` (Samsung 970 EVO
+Plus, **NVMe**), not the host's spinning disk. So an 8.9 ms *p50* on NVMe
+needed a different explanation. Two follow-up measurements separate the layers:
+
+| Where the fsync happens | p50 | p99 |
+|---|---|---|
+| Guest tmpfs (`/dev/shm`) — syscall path only | **0.003 ms** | 0.010 ms |
+| Guest ext4 on virtio-blk — the real path | **8.9 ms** | 12–13 ms |
+
+The syscall costs 3 µs, so ~9 ms is added between the guest's `fdatasync` and
+the host. The disk stack is `qcow2` with `cache=writeback`, `io=threads`, on
+ext4/NVMe — i.e. the cost is the **hypervisor's flush handling**, not the
+device. Under concurrent canary load a 1000-sample run read p99 **18.4 ms**,
+worse rather than better.
+
+**Conclusion:** this probe cannot evaluate the etcd fsync gate on a
+virtualised lab, because it measures QEMU. The gate stays **UNANSWERED for
+production** — not "passed with a caveat" — and must be re-run on the real
+device before etcd is declared fit. That is a stronger requirement than the
+earlier wording ("the lab disk is probably the cause"), and it points at
+remediation the operator controls: `cache=none`/`io=native`, or a raw LVM
+volume instead of qcow2, may bring the guest within budget — worth testing
+before blaming hardware.
 
 ### 4.9 Soak (the 24 h gate, as a bounded sample)
 
@@ -322,7 +341,7 @@ with `systemctl stop soak24 canary24`.
 | Reads on all 3 nodes | all non-zero | 6.3 / 14.0 / 13.2 MB per backend | **PASS** |
 | Pooler-kill client gap | ≤ budget (5 s) | 0.276–0.283 s across 3 kills (§4.3) | **PASS** |
 | Commit p50/p99 — FIRST-1 / quorum | informational | p99 64.3 vs **60.6 ms**; p99.9 158.2 vs **89.5 ms** | **PASS** (quorum wins the tail) |
-| etcd fsync p99 under load | < 10 ms | 12.1–13.1 ms on the lab's virtio disk (§4.8) | **FAIL — lab hardware** |
+| etcd fsync p99 under load | < 10 ms | 12.1–13.1 ms; tmpfs control 3 µs ⇒ the cost is QEMU, not the disk (§4.8) | **UNANSWERED — lab is virtualised** |
 | 24 h soak at 1.5× peak | stable | 20-min sample 65/65 OK; **24 h run started 00:38 UTC** (§4.9) | **IN PROGRESS** |
 
 Two cells are deliberately not "PASS":

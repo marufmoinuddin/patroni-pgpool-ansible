@@ -41,7 +41,8 @@
 - name: Refuse pooler pools that could exceed max_connections
   ansible.builtin.assert:
     that:
-      - (sz_pgb_instances | int) * (pg_pool_count | int) * ((sz_pgb_default_pool_size | int) + (sz_pgb_reserve_pool_size | int)) <= (sz_pg_max_connections | int) - 30
+      - (sz_pgb_instances | int) * (pg_pool_count | int) * ((sz_pgb_default_pool_size | int) + (sz_pgb_reserve_pool_size | int)) <= (sz_pg_max_connections |
+        int) - 30
     fail_msg: >-
       Pool sizing would allow more server connections than PostgreSQL
       max_connections minus a 30-connection reserve. Lower pg_pool_per_core
@@ -51,7 +52,8 @@
 - name: Refuse memory settings that could exhaust RAM
   ansible.builtin.assert:
     that:
-      - (sz_pg_shared_buffers_mb | int) + (sz_conn_budget | int) * (sz_pg_work_mem_mb | int) * 3 + (sz_pg_autovacuum_workers | int) * (sz_pg_maintenance_work_mem_mb | int) <= (sz_ram_mb | int) * 0.8
+      - (sz_pg_shared_buffers_mb | int) + (sz_conn_budget | int) * (sz_pg_work_mem_mb | int) * 3 + (sz_pg_autovacuum_workers | int) *
+        (sz_pg_maintenance_work_mem_mb | int) <= (sz_ram_mb | int) * 0.8
     fail_msg: >-
       Computed memory settings (shared_buffers + work_mem budget +
       autovacuum) exceed 80% of the smallest node's RAM. Lower
@@ -61,7 +63,7 @@
 - name: Apply kernel settings (hugepages, dirty writeback, swappiness, somaxconn)
   ansible.builtin.copy:
     dest: /etc/sysctl.d/90-postgres.conf
-    mode: '0644'
+    mode: "0644"
     content: |
       # Managed by the pg_sizing role (Telco-Grade plan, Phase 4).
       {% for key, value in sz_os_sysctl | dict2items %}
@@ -91,7 +93,7 @@
     dest: /etc/patroni/dynamic_params.yml
     owner: postgres
     group: postgres
-    mode: '0640'
+    mode: "0640"
   register: sz_params
   run_once: true
   delegate_to: "{{ groups[sizing_db_group][0] }}"

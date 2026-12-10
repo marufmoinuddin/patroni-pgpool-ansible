@@ -8,7 +8,7 @@
 
   tasks:
     - name: Set OS-specific paths (Debian/Ubuntu)
-      set_fact:
+      ansible.builtin.set_fact:
         base_data_dir: "/postgres/data/{{ pg_version }}"
         data_dir: "/postgres/data/{{ pg_version }}/{{ patroni_scope }}"
         pg_bin_dir: "/usr/lib/postgresql/{{ pg_version }}/bin"
@@ -18,7 +18,7 @@
       when: ansible_os_family == "Debian"
 
     - name: Set OS-specific paths (RHEL/CentOS)
-      set_fact:
+      ansible.builtin.set_fact:
         base_data_dir: "/var/lib/pgsql/{{ pg_version }}"
         data_dir: "/var/lib/pgsql/{{ pg_version }}/data/{{ patroni_scope }}"
         pg_bin_dir: "/usr/pgsql-{{ pg_version }}/bin"
@@ -39,15 +39,16 @@
     # co-located pg_nodes) so DCS access survives a local etcd failure.
     # ============================================================
     - name: Resolve dcs_namespace alias and etcd member hosts
-      set_fact:
+      ansible.builtin.set_fact:
         dcs_namespace: "{{ dcs_namespace | default(patroni_namespace) }}"
         etcd_member_hosts: "{{ groups[etcd_group] if (etcd_group is defined and etcd_group | length > 0) else groups['pg_nodes'] }}"
 
     - name: Build ETCD client endpoint list for Patroni (client-side DCS redundancy)
-      set_fact:
+      ansible.builtin.set_fact:
         etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', '\\1:2379') | join(',') }}"
         # etcdctl needs full URLs (scheme included), unlike Patroni's etcd3.hosts
-        etcdctl_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', ('https' if (etcd_tls | default(false) | bool) else 'http') ~ '://\\1:2379') | join(',') }}"
+        etcdctl_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', ('https' if (etcd_tls | default(false)
+          | bool) else 'http') ~ '://\\1:2379') | join(',') }}"
 
     # ============================================================
     # TELCO-GRADE PHASE 1: when etcd runs with client-cert auth, every
@@ -80,11 +81,11 @@
     # Inspired by https://github.com/le0pard/pgtune
     # ============================================================
     - name: Gather system memory and CPU facts for pgtune calculation
-      setup:
+      ansible.builtin.setup:
         filter: ansible_*memory*,ansible_processor*
 
     - name: Calculate base values (step 1)
-      set_fact:
+      ansible.builtin.set_fact:
         # Memory in MB
         total_ram_mb: "{{ ansible_memtotal_mb }}"
         cpu_cores: "{{ ansible_processor_cores | default(ansible_processor_vcpus | default(4)) }}"
@@ -94,40 +95,41 @@
         _cpu50: "{{ (ansible_processor_cores | default(4) * 50) | int }}"
 
     - name: Calculate memory-based settings (step 2)
-      set_fact:
+      ansible.builtin.set_fact:
         # pgtune calculations - use ternary/if for min/max to avoid Jinja2 list issues
         pg_shared_buffers_mb: "{{ (ansible_memtotal_mb * 0.25) | int if ((ansible_memtotal_mb * 0.25) | int) < 32768 else 32768 }}"
         pg_effective_cache_size_mb: "{{ (ansible_memtotal_mb * 0.75) | int }}"
         pg_maintenance_work_mem_mb: "{{ 512 if ansible_memtotal_mb <= 4096 else (1024 if ansible_memtotal_mb <= 16384 else 2048) }}"
         # WAL sizes
         pg_min_wal_size_mb: 1024
-        pg_max_wal_size_mb: "{{ 4096 if (ansible_memtotal_mb * 0.05 | int) > 4096 else (1024 if (ansible_memtotal_mb * 0.05 | int) < 1024 else (ansible_memtotal_mb * 0.05 | int)) }}"
+        pg_max_wal_size_mb: "{{ 4096 if (ansible_memtotal_mb * 0.05 | int) > 4096 else (1024 if (ansible_memtotal_mb * 0.05 | int) < 1024 else (ansible_memtotal_mb
+          * 0.05 | int)) }}"
         # Parallel settings
         pg_max_worker_processes: "{{ ansible_processor_cores | default(4) if ansible_processor_cores | default(4) < 8 else 8 }}"
         pg_max_parallel_workers_per_gather: "{{ (ansible_processor_cores | default(4) // 2) if (ansible_processor_cores | default(4) // 2) < 4 else 4 }}"
         pg_max_parallel_workers: "{{ ansible_processor_cores | default(4) if ansible_processor_cores | default(4) < 8 else 8 }}"
 
     - name: Calculate max_connections (step 3a - needs _cpu50 from step 1)
-      set_fact:
+      ansible.builtin.set_fact:
         # max(100, cpu*50) - explicit int casting
         _max100_cpu50: "{{ 100 if (_cpu50 | int) < 100 else (_cpu50 | int) }}"
 
     - name: Calculate max_connections (step 3b - needs _max100_cpu50 from step 3a)
-      set_fact:
+      ansible.builtin.set_fact:
         # Fallback only: 08_Apply_Sizing pushes sz_pg_* through the DCS, which
         # is the real auto-tuning path (group_vars/all/sizing.yml). This value
         # keeps a standalone 03 run sane: max(100, cpu x 50).
         pg_max_connections: "{{ [(_max100_cpu50 | int), 100] | max }}"
 
     - name: Calculate derived parameters (step 4a - needs pg_max_connections, pg_shared_buffers_mb)
-      set_fact:
+      ansible.builtin.set_fact:
         # work_mem intermediate calculation - explicit int casting
-        _work_mem_raw_kb: "{{ (ansible_memtotal_mb * 1024 * 0.25) / ( (pg_max_connections | int) * 2 ) | int }}"
+        _work_mem_raw_kb: "{{ (ansible_memtotal_mb * 1024 * 0.25) / ((pg_max_connections | int) * 2) | int }}"
         # wal_buffers: 3% of shared_buffers
         _wal_3pct: "{{ ((pg_shared_buffers_mb | int) * 1024 * 0.03) | int }}"
 
     - name: Calculate derived parameters (step 4b - needs _wal_3pct, _work_mem_raw_kb from step 4a)
-      set_fact:
+      ansible.builtin.set_fact:
         # wal_buffers: min(16MB, 3% of shared_buffers) - use ternary to avoid min filter
         pg_wal_buffers_kb: "{{ _wal_3pct if (_wal_3pct | int) < 16384 else 16384 }}"
         # Storage-aware settings (assume SSD for cloud VMs)
@@ -139,16 +141,16 @@
         pg_jit: "{{ 'on' if (ansible_processor_cores | default(4)) >= 4 else 'off' }}"
 
     - name: Calculate work_mem (step 5a - needs _work_mem_raw_kb from step 4b)
-      set_fact:
+      ansible.builtin.set_fact:
         # work_mem: ensure total work_mem * max_connections * 2 < 25% RAM - use ternary
         _min_work: "{{ 4096 if (_work_mem_raw_kb | int) < 4096 else (_work_mem_raw_kb | int) }}"
 
     - name: Calculate work_mem (step 5b - needs _min_work from step 5a)
-      set_fact:
+      ansible.builtin.set_fact:
         pg_work_mem_kb: "{{ 262144 if (_min_work | int) > 262144 else (_min_work | int) }}"
 
     - name: Display calculated PostgreSQL parameters
-      debug:
+      ansible.builtin.debug:
         msg:
           - "=== PG TUNE CALCULATED PARAMETERS ==="
           - "Total RAM: {{ total_ram_mb }} MB"
@@ -171,13 +173,13 @@
           - "=========================================="
 
     - name: Set cluster facts
-      set_fact:
+      ansible.builtin.set_fact:
         node_name: "{{ ansible_hostname }}"
         node_ip: "{{ ansible_default_ipv4.address }}"
         is_primary: "{{ inventory_hostname == groups['pg_nodes'][0] }}"
 
     - name: Display OS-specific paths
-      debug:
+      ansible.builtin.debug:
         msg:
           - "OS Family: {{ ansible_os_family }}"
           - "Data dir: {{ data_dir }}"
@@ -238,7 +240,7 @@
           ansible.builtin.file:
             path: "{{ data_dir }}"
             state: absent
-            force: yes
+            force: true
           ignore_errors: true
           when: ansible_os_family == "RedHat"
 
@@ -265,7 +267,7 @@
           ansible.builtin.file:
             path: "{{ item }}"
             state: absent
-            force: yes
+            force: true
           loop:
             - /etc/patroni/patroni.yml
             - /etc/patroni/patroni.yaml
@@ -275,7 +277,7 @@
             - /postgres/pgbackup/*
             - /var/lib/postgresql/12/*
             - /var/run/postgresql/*
-          ignore_errors: yes
+          ignore_errors: true
 
         - name: Ensure data directory is empty
           ansible.builtin.stat:
@@ -303,7 +305,7 @@
             do
               /usr/bin/etcdctl --endpoints="{{ etcdctl_endpoints }}" $ETCD_TLS_ARGS del "$key" --prefix
             done
-          ignore_errors: yes
+          ignore_errors: true
 
         # Verification of Cleanup
         - name: Verify cleanup
@@ -314,9 +316,11 @@
               register: data_dir_stat
 
             - name: Check ETCD keys
-              ansible.builtin.shell: "etcdctl {% if etcd_tls | default(false) | bool %}--cacert={{ etcd_ca_cert | default('/etc/etcd/tls/ca.crt') }} --cert={{ etcd_client_cert | default('/etc/etcd/tls/client.crt') }} --key={{ etcd_client_key | default('/etc/etcd/tls/client.key') }}{% endif %} --endpoints='{{ etcdctl_endpoints }}' get '/{{ dcs_namespace }}/{{ scope }}' --prefix | wc -l"
+              ansible.builtin.shell: "etcdctl {% if etcd_tls | default(false) | bool %}--cacert={{ etcd_ca_cert | default('/etc/etcd/tls/ca.crt') }} --cert={{ etcd_client_cert
+                | default('/etc/etcd/tls/client.crt') }} --key={{ etcd_client_key | default('/etc/etcd/tls/client.key') }}{% endif %} --endpoints='{{ etcdctl_endpoints
+                }}' get '/{{ dcs_namespace }}/{{ scope }}' --prefix | wc -l"
               register: etcd_keys
-              ignore_errors: yes
+              ignore_errors: true
 
             - name: Display cleanup status
               ansible.builtin.debug:
@@ -328,7 +332,7 @@
           ansible.builtin.pause:
             seconds: 10
 
-        # Directory Setup
+    # Directory Setup
     - name: Create required directories
       ansible.builtin.file:
         path: "{{ item.path }}"
@@ -337,12 +341,12 @@
         group: postgres
         mode: "{{ item.mode }}"
       loop:
-        - { path: "{{ base_data_dir }}", mode: '0755' }
-        - { path: "{{ data_dir }}", mode: '0700' }
-        - { path: "/postgres/pgbackup/{{ patroni_scope }}/archive", mode: '0700' }
-        - { path: "/etc/patroni", mode: '0755' }
-        - { path: "{{ pg_socket_dir }}", mode: '0755' }
-        - { path: "/var/log/patroni", mode: '0755' }
+        - { path: "{{ base_data_dir }}", mode: "0755" }
+        - { path: "{{ data_dir }}", mode: "0700" }
+        - { path: "/postgres/pgbackup/{{ patroni_scope }}/archive", mode: "0700" }
+        - { path: "/etc/patroni", mode: "0755" }
+        - { path: "{{ pg_socket_dir }}", mode: "0755" }
+        - { path: "/var/log/patroni", mode: "0755" }
 
     # ============================================================
     # RESILIENCE: PostgreSQL data must survive reboots - refuse tmpfs/ramfs.
@@ -397,7 +401,7 @@
       changed_when: false
 
     - name: Verify watchdog device is available
-      ansible.builtin.shell: ls -l /dev/watchdog
+      ansible.builtin.command: ls -l /dev/watchdog
       register: watchdog_dev
       changed_when: false
       ignore_errors: true
@@ -417,7 +421,7 @@
     # below keep the lab fully functional.
     # ============================================================
     - name: Build hardened pg_hba bootstrap rules
-      set_fact:
+      ansible.builtin.set_fact:
         pg_hba_bootstrap: >-
           {%- set kw = 'hostssl' if (pg_ssl | default(false) | bool) else 'host' -%}
           {%- set subnets = pg_hba_subnets | default(['192.168.122.0/24']) -%}
@@ -437,14 +441,14 @@
     # the formatted lines HERE - where escaping is correct - and inserting
     # the finished string keeps the pg_hba list indented and valid.
     - name: Pre-render the pg_hba YAML block for the config file
-      set_fact:
+      ansible.builtin.set_fact:
         pg_hba_bootstrap_block: "{{ pg_hba_bootstrap | map('regex_replace', '^(.*)$', '    - \"\\1\"') | join('\n') }}"
 
     - name: Create Patroni configuration file
       ansible.builtin.blockinfile:
         path: "/etc/patroni/patroni.yml"
-        create: yes
-        mode: '0600'
+        create: true
+        mode: "0600"
         owner: postgres
         group: postgres
         block: |
@@ -673,7 +677,7 @@
     - name: Deploy etcd health wait script (Patroni ExecStartPre)
       ansible.builtin.copy:
         dest: /usr/local/sbin/wait_for_etcd.sh
-        mode: '0755'
+        mode: "0755"
         content: |
           #!/bin/bash
           # Wait until at least one etcd endpoint accepts connections before
@@ -709,8 +713,8 @@
     - name: Create Patroni systemd service
       ansible.builtin.blockinfile:
         path: "/etc/systemd/system/patroni.service"
-        create: yes
-        mode: '0644'
+        create: true
+        mode: "0644"
         owner: root
         group: root
         block: |
@@ -744,14 +748,14 @@
     # Service Management - Starting in the right order
     - name: Reload systemd daemon
       ansible.builtin.systemd:
-        daemon_reload: yes
+        daemon_reload: true
 
     # Start primary first
     - name: Start Patroni on primary node
       ansible.builtin.systemd:
         name: patroni
         state: started
-        enabled: yes
+        enabled: true
       when: is_primary
 
     - name: Wait for primary to initialize
@@ -764,14 +768,14 @@
       ansible.builtin.systemd:
         name: patroni
         state: started
-        enabled: yes
+        enabled: true
       when: not is_primary
 
     - name: Create patronictl alias
       ansible.builtin.blockinfile:
         path: /etc/profile.d/patroni-alias.sh
-        create: yes
-        mode: '0644'
+        create: true
+        mode: "0644"
         block: |
           alias patronictl='patronictl -c /etc/patroni/patroni.yml'
 
@@ -781,9 +785,9 @@
         seconds: 15
 
     - name: Check cluster status
-      ansible.builtin.shell: patronictl -c /etc/patroni/patroni.yml list
+      ansible.builtin.command: patronictl -c /etc/patroni/patroni.yml list
       register: cluster_status
-      ignore_errors: yes
+      ignore_errors: true
 
     - name: Display cluster status
       ansible.builtin.debug:

@@ -36,7 +36,7 @@
       ansible.builtin.file:
         path: "{{ tls_dir }}"
         state: directory
-        mode: '0700'
+        mode: "0700"
 
     - name: Generate the certificate authority
       ansible.builtin.shell: >
@@ -101,7 +101,8 @@
     - name: Display next steps
       ansible.builtin.debug:
         msg:
-          - "Certificates generated in {{ tls_dir }} (CA + {{ etcd_member_hosts | length }} etcd certs + client cert + {{ groups['pg_nodes'] | length }} Patroni REST certs)."
+          - "Certificates generated in {{ tls_dir }} (CA + {{ etcd_member_hosts | length }} etcd certs + client cert + {{ groups['pg_nodes'] | length }} Patroni REST
+            certs)."
           - "Enable in variables.yaml, then re-run playbooks/02_Configure_Etcd.yml and playbooks/03_Configure_Patroni.yml (or site.yml):"
           - "  etcd_tls: true"
           - "  patroni_restapi_tls: true"
@@ -122,7 +123,7 @@
       ansible.builtin.file:
         path: /etc/etcd/tls
         state: directory
-        mode: '0755'
+        mode: "0755"
 
     - name: Install the CA and this host's etcd server/peer certificates
       ansible.builtin.copy:
@@ -130,13 +131,13 @@
         dest: "/etc/etcd/tls/{{ item.dest }}"
         mode: "{{ item.mode }}"
       loop:
-        - { src: ca.crt, dest: ca.crt, mode: '0644' }
+        - { src: ca.crt, dest: ca.crt, mode: "0644" }
         # One keypair serves both the client-listening and peer-listening
         # sockets (SANs cover the host IP and name; etcd allows this).
-        - { src: "etcd-{{ inventory_hostname }}.crt", dest: server.crt, mode: '0644' }
-        - { src: "etcd-{{ inventory_hostname }}.key", dest: server.key, mode: '0600' }
-        - { src: "etcd-{{ inventory_hostname }}.crt", dest: peer.crt, mode: '0644' }
-        - { src: "etcd-{{ inventory_hostname }}.key", dest: peer.key, mode: '0600' }
+        - { src: "etcd-{{ inventory_hostname }}.crt", dest: server.crt, mode: "0644" }
+        - { src: "etcd-{{ inventory_hostname }}.key", dest: server.key, mode: "0600" }
+        - { src: "etcd-{{ inventory_hostname }}.crt", dest: peer.crt, mode: "0644" }
+        - { src: "etcd-{{ inventory_hostname }}.key", dest: peer.key, mode: "0600" }
 
 - name: Distribute etcd client and Patroni REST certificates to the DB nodes
   hosts: pg_nodes
@@ -154,7 +155,7 @@
         state: directory
         owner: postgres
         group: postgres
-        mode: '0755'
+        mode: "0755"
       loop:
         - /etc/etcd/tls
         - /etc/patroni/tls
@@ -167,9 +168,9 @@
         group: postgres
         mode: "{{ item.mode }}"
       loop:
-        - { src: ca.crt, dest: ca.crt, mode: '0644' }
-        - { src: client.crt, dest: client.crt, mode: '0644' }
-        - { src: client.key, dest: client.key, mode: '0600' }
+        - { src: ca.crt, dest: ca.crt, mode: "0644" }
+        - { src: client.crt, dest: client.crt, mode: "0644" }
+        - { src: client.key, dest: client.key, mode: "0600" }
 
     - name: Install this node's Patroni REST server certificate
       ansible.builtin.copy:
@@ -179,6 +180,6 @@
         group: postgres
         mode: "{{ item.mode }}"
       loop:
-        - { src: ca.crt, dest: ca.crt, mode: '0644' }
-        - { src: "patroni-{{ inventory_hostname }}.crt", dest: server.pem, mode: '0644' }
-        - { src: "patroni-{{ inventory_hostname }}.key", dest: server.key, mode: '0600' }
+        - { src: ca.crt, dest: ca.crt, mode: "0644" }
+        - { src: "patroni-{{ inventory_hostname }}.crt", dest: server.pem, mode: "0644" }
+        - { src: "patroni-{{ inventory_hostname }}.key", dest: server.key, mode: "0600" }
