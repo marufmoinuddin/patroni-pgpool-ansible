@@ -19,6 +19,7 @@
 | **pgBackRest fails** | SSH keys / stanza missing | Run `stanza-create` first; `sudo -iu postgres pgbackrest --stanza=maruf info`; check `repo1-host` |
 | **PMM not reachable** | Docker port mapping / firewall (only if PMM re-enabled — play 07 is disabled by policy) | Image listens on 8443 internally → map `-p 443:8443`; open 443 on backup node; iptables FORWARD ACCEPT for 443 |
 | **`patronictl restart` hangs** | Interactive prompt | Use `patronictl restart maruf --no-wait` (or `-w` to wait) — never run bare in automation |
+| **Config drift: live `patroni.yml` no longer matches the repo** | `playbook/03` refuses to re-run over an existing cluster (by design — it would need `fresh_install: true`, which destroys it), so a playbook edit never reaches a running lab | Diff the live file against what the playbook renders, back it up, fix it **surgically** with `sed` (never a YAML round-trip — it would reformat comments and reorder keys), validate with `python3 -c "import yaml; yaml.safe_load(open('/etc/patroni/patroni.yml'))"`, then `systemctl reload patroni` (SIGHUP: **no restart**, so uptime and the soak are preserved). Verified on the lab: removing the R3-deleted pgpool callback, the `pgpool` superuser and a stale `synchronous_mode: true` this way left Patroni uptime intact |
 | **Deploy fails on a fresh VM** | Missing EPEL/CRB | `dnf install -y epel-release && dnf config-manager --set-enabled crb` before installing pgBackRest deps |
 
 ---

@@ -356,6 +356,27 @@ Completion marker: `# 24h soak complete <timestamp>`. **Until that line exists,
 the gate is still NOT RUN** — the units running is not the result. Stop early
 with `systemctl stop soak24 canary24`.
 
+### 4.10 Live config drift found and fixed (2026-12-10)
+
+Auditing the docs surfaced that the **lab's live `/etc/patroni/patroni.yml`
+still contained what R3 deleted from the repo** — because `playbook/03` is a
+bootstrap playbook that *refuses to re-run* over an existing cluster, so my R3
+edits never reached the running nodes:
+
+| Drift | Risk if left |
+|---|---|
+| `callbacks.on_role_change: /usr/local/sbin/pgpool_role_signal.sh` | The script (deleted from the repo) would fire on the **next promotion** and call `pcp_promote_node` against stopped pgpool nodes |
+| `users.pgpool` superuser | A role the repo no longer creates, with a live password |
+| `synchronous_mode: true` in the file while the **DCS said `quorum`** | A DCS reset would silently fall back to FIRST-1 sync — losing the measured quorum behaviour |
+
+Fixed surgically on all three nodes (backup → `sed` → YAML validation →
+`systemctl reload patroni`), not by re-running playbook 03. Patroni uptime was
+preserved on every node (7–8 h, no restart), so the 24 h soak was undisturbed.
+
+**Lesson:** a playbook that refuses to re-run is safe for bootstrap and useless
+for day-2 config. Diff the live file against what the playbook renders whenever
+you edit playbook 03 — otherwise the repo and the cluster silently diverge.
+
 ## 5. Evidence table (fill in during the run)
 
 | Gate | Target (from Phase 0 sheet) | Measured | Pass? |
