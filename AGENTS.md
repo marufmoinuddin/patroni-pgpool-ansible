@@ -38,7 +38,7 @@ CI (`.github/workflows/ci.yml`) is the source of truth; every row below was run.
 | Test — sizing (no cluster) | `ansible-playbook -i tests/sizing_test_inventory/hosts.yml tests/sizing_selftest.yml` |
 | Test — access-layer contract | `ansible-playbook -i tests/access_layer_test_inventory/hosts.yml tests/access_layer_selftest.yml` |
 | Test — R3 invariants | `ansible-playbook -i tests/r3_invariants_inventory/hosts.yml tests/r3_decommission_selftest.yml` |
-| Test — integration (Docker) | `ansible-playbook -i tests/integration/hosts.yml tests/integration/render-configs.yml && ./tests/integration/run.sh up` |
+| Test — integration (Docker) | `ansible-playbook -i tests/integration/hosts.yml tests/integration/render-configs.yml && ./tests/integration/run.sh up` (teardown: `./tests/integration/run.sh down`) |
 | Lint YAML | `yamllint -c .config/.yamllint .` |
 | Lint shell | `shellcheck -S error $(find . -path ./.git -prune -o -name '*.sh' -print)` |
 | Lint Ansible (advisory) | `ansible-lint --offline --config-file .config/ansible-lint.yml playbooks site.yml` |
