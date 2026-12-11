@@ -103,9 +103,10 @@ as "it works there", not as a guarantee for your hardware.
 ## Without Ansible
 
 [docs/deployment/manual.md](docs/deployment/manual.md) builds the same cluster, and runs the day-2
-procedures, with plain shell commands. It is kept in lockstep with the playbooks (CI checks its config
-blocks against the real templates), but the commands themselves have not been run end to end on every
-distribution; the document states exactly what has and has not been run.
+procedures, with plain shell commands. Its config blocks were diffed against what the real templates
+render, and a by-hand run on the Debian 12 lab built a working cluster and exercised most of the
+day-2 procedures. TLS, PMM, RHEL and PostgreSQL 18 were not run by hand; the document states exactly
+what has and has not been run.
 
 ## CI
 
