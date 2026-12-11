@@ -121,4 +121,4 @@ AI coding agents but is the contributor guide too).
 
 ## License
 
-MIT.
+MIT. See [LICENSE](LICENSE).

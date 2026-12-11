@@ -262,7 +262,6 @@ tests/manual_selftest.sh
   needs more. Override with `sz_cores_override` / `sz_ram_mb_override`.
 - **Linters are not installed system-wide**: `yamllint`/`ansible-lint` via `pip`,
   `shellcheck` via `apt` or Docker (`koalaman/shellcheck:stable`).
-- **No `LICENSE` file** exists although README says MIT (see risks in the PR).
 
 ## Further reading
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — components, data flow, decisions
