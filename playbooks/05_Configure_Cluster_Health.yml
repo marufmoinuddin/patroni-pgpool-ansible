@@ -1,0 +1,485 @@
+---
+# =============================================================================
+# Deploy cluster self-heal and health monitoring
+#
+# Addresses two resilience gaps:
+#  1. SELF-HEAL: a crashed replica never recovers by itself. A systemd timer
+#     restarts a crashed/stopped/failed LOCAL Patroni member (NEVER the
+#     leader - a leader restart would cause failover; a stale primary would
+#     risk split-brain). Remote crashed members are logged + alerted, and the
+#     manual `patronictl reinit` recovery path is documented in the README.
+#  2. VISIBILITY: a health monitor checks etcd quorum, Patroni leader, the
+#     HAProxy + PgBouncer access layer and VIP presence every 60s. It writes a log,
+#     optional Prometheus textfile metrics (scraped by PMM's node_exporter),
+#     and fires an optional alert command when the cluster is CRITICAL.
+# =============================================================================
+- name: Deploy cluster self-heal and health monitoring (Patroni, etcd, access layer, VIP)
+  hosts: pg_nodes
+  become: true
+  gather_facts: true
+  vars_files:
+    - ../variables.yaml
+  vars:
+    dcs_namespace: "{{ dcs_namespace | default(patroni_namespace) }}"
+    scope: "{{ patroni_scope }}"
+    etcd_member_hosts: "{{ groups[etcd_group] if (etcd_group is defined and etcd_group | length > 0) else groups['pg_nodes'] }}"
+    etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', ('https' if (etcd_tls | default(false)
+      | bool) else 'http') ~ '://\\1:2379') | join(',') }}"
+    # etcdctl client-cert flags for the health monitor when etcd_tls is on
+    etcdctl_tls_args: "{{ '--cacert=' ~ (etcd_ca_cert | default('/etc/etcd/tls/ca.crt')) ~ ' --cert=' ~ (etcd_client_cert | default('/etc/etcd/tls/client.crt')) ~
+      ' --key=' ~ (etcd_client_key | default('/etc/etcd/tls/client.key')) if (etcd_tls | default(false) | bool) else '' }}"
+    # Access layer (HAProxy + PgBouncer): the health monitor verifies the
+    # local services and the published port contract on every node.
+    access_layer_ports: [5000, 5001, 5002, 6432, 6433]
+    access_layer_services:
+      - haproxy
+      - keepalived
+      - pgbouncer@txn-1
+      - pgbouncer@sess-1
+    access_layer_vip: "{{ haproxy_vip_address | default('') }}"
+    data_dir: "{{ '/postgres/data/' ~ pg_version ~ '/' ~ patroni_scope if ansible_os_family == 'Debian' else '/var/lib/pgsql/' ~ pg_version ~ '/data/' ~ patroni_scope
+      }}"
+
+  tasks:
+    - name: Ensure log directory exists
+      ansible.builtin.file:
+        path: /var/log/patroni
+        state: directory
+        mode: "0755"
+
+    # ================================================================
+    # AUDIT E.53: the self-heal / health-monitor logs append forever with no
+    # rotation. Rotate them weekly, keep 8 weeks.
+    # ================================================================
+    - name: Deploy log rotation for Patroni and access-layer logs
+      ansible.builtin.copy:
+        dest: /etc/logrotate.d/patroni-access
+        mode: "0644"
+        content: |
+          /var/log/patroni/*.log {
+              weekly
+              rotate 8
+              missingok
+              notifempty
+              compress
+              delaycompress
+              copytruncate
+          }
+
+    # The pgpool-era rotation file is superseded by patroni-access. Leaving it
+    # behind means a host keeps rotating a /var/log/pgpool directory that no
+    # longer exists (roadmap R3 removed pgpool).
+    - name: Remove the legacy pgpool logrotate config
+      ansible.builtin.file:
+        path: /etc/logrotate.d/patroni-pgpool
+        state: absent
+
+    # ================================================================
+    # 1. PATRONI SELF-HEAL
+    # ================================================================
+    - name: Deploy Patroni self-heal script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/patroni_self_heal.sh
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          # =============================================================================
+          # Patroni self-heal: restart a crashed/stopped/failed LOCAL member.
+          # NEVER restarts the leader. Remote crashed members are reported (and
+          # optionally alerted) but NOT auto-reinitialized - reinit is a manual,
+          # documented operation (see docs/ARCHITECTURE.md).
+          # =============================================================================
+          SCOPE="{{ scope }}"
+          PATRONI_CFG="/etc/patroni/patroni.yml"
+          LOG="/var/log/patroni/self_heal.log"
+          LOCK="/var/run/patroni-self-heal.lock"
+          ALERT_CMD="{{ health_alert_command | default('') }}"
+
+          exec 9>"$LOCK"
+          flock -n 9 || exit 0   # only one self-heal run at a time
+
+          exec >> "$LOG" 2>&1
+
+          # Planned maintenance stops Patroni on purpose (rolling minor update, PITR,
+          # major upgrade, rollback). A cleanly stopped member stays in the DCS as
+          # "stopped", so without this the 30-second timer restarted Patroni in the
+          # middle of pg_upgrade / a rollback (seen live, 2026-12-11). The day-2
+          # playbooks write this flag before they stop Patroni and remove it when
+          # done; it expires after 120 minutes so a forgotten flag cannot disable
+          # self-heal for good.
+          MAINT_FLAG="/etc/patroni/maintenance.flag"
+          if [ -n "$(find "$MAINT_FLAG" -mmin -120 2>/dev/null)" ]; then
+            echo "$(date): self-heal skipped - maintenance flag present ($MAINT_FLAG)"
+            exit 0
+          fi
+
+          HOSTNAME_SHORT=$(hostname -s)
+
+          LIST=$(patronictl -c "$PATRONI_CFG" list -f json 2>/dev/null) || {
+            echo "$(date): patronictl failed - is etcd reachable?"
+            exit 1
+          }
+
+          echo "$(date): self-heal check on $HOSTNAME_SHORT"
+          echo "$LIST" | jq -r '.[] | .Member + "|" + .Role + "|" + (.State // "")' | \
+          while IFS='|' read -r member role state; do
+            [ "$member" = "$HOSTNAME_SHORT" ] || continue
+            case "$state" in
+              crashed|stopped|failed)
+                if [ "$role" = "Leader" ]; then
+                  echo "$(date): WARN $member state=$state but is LEADER - refusing to restart (would force a failover / risk split-brain)"
+                  continue
+                fi
+                echo "$(date): member $member state=$state -> restarting patroni"
+                systemctl restart patroni
+                ;;
+              *) ;;
+            esac
+          done
+
+          CRASHED=$(echo "$LIST" | jq -r '[.[] | select(.State == "crashed" or .State == "stopped" or .State == "failed")] | length' 2>/dev/null)
+          if [ "${CRASHED:-0}" -gt 0 ]; then
+            BAD_MEMBERS=$(echo "$LIST" | jq -r '[.[] | select(.State == "crashed" or .State == "stopped" or .State == "failed") | .Member] | join(",")' 2>/dev/null)
+            echo "$(date): WARN $CRASHED member(s) in non-running state: $BAD_MEMBERS"
+            echo "$LIST" | jq -r '.[] | select(.State == "crashed" or .State == "stopped" or .State == "failed") | "  - " + .Member + " (" + .Role + ", " + .State + ")"'
+            if [ -n "$ALERT_CMD" ]; then
+              $ALERT_CMD "Patroni self-heal: $CRASHED member(s) non-running ($BAD_MEMBERS)"
+            fi
+          fi
+
+          exit 0
+
+    - name: Deploy Patroni self-heal systemd service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/patroni-self-heal.service
+        content: |
+          [Unit]
+          Description=Auto-restart crashed local Patroni members (never the leader)
+          After=network-online.target patroni.service
+          Wants=network-online.target
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/sbin/patroni_self_heal.sh
+
+    - name: Deploy Patroni self-heal systemd timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/patroni-self-heal.timer
+        content: |
+          [Unit]
+          Description=Periodically check for crashed Patroni members
+
+          [Timer]
+          OnBootSec=60
+          OnUnitActiveSec=30
+          Unit=patroni-self-heal.service
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: Enable and start Patroni self-heal timer
+      ansible.builtin.systemd:
+        name: patroni-self-heal.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    # ================================================================
+    # 2. CLUSTER HEALTH MONITOR (etcd quorum / leader / watchdog / VIP)
+    # ================================================================
+    - name: Deploy cluster health monitor script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/cluster_health.sh
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          # =============================================================================
+          # Cluster health monitor: etcd quorum, Patroni leader, the HAProxy +
+          # PgBouncer access layer and VIP presence.
+          #   - Writes /var/log/patroni/cluster_health.log
+          #   - Writes Prometheus textfile metrics for PMM (if a textfile dir exists)
+          #   - Fires the optional alert command when the cluster is CRITICAL
+          #   - Exit code 0 = healthy, 1 = CRITICAL
+          # =============================================================================
+          SCOPE="{{ scope }}"
+          PATRONI_CFG="/etc/patroni/patroni.yml"
+          DATA_DIR="{{ data_dir }}"
+          # AUDIT E.56 alert thresholds (override in variables.yaml)
+          MAX_LAG_SEC={{ health_max_lag_sec | default(30) }}
+          MAX_WAL_MB={{ health_max_wal_mb | default(65536) }}
+          DISK_CRITICAL_PCT={{ health_disk_critical_pct | default(90) }}
+          # Patroni REST probe: scheme + auth/TLS args follow the cluster config
+          PATRONI_REST_SCHEME="{{ 'https' if (patroni_restapi_tls | default(false) | bool) else 'http' }}"
+          PATRONI_CURL_ARGS="{{ ('-u ' ~ patroni_admin_username ~ ':' ~ patroni_admin_password ~ ' ') if (patroni_restapi_auth | default(false) | bool) else '' }}{{ ('--cacert ' ~ (patroni_restapi_cafile | default('/etc/patroni/tls/ca.crt'))) if (patroni_restapi_tls | default(false) | bool) else '' }}"
+          ETCD_ENDPOINTS="{{ etcd_client_endpoints }}"
+          ETCDCTL_TLS_ARGS="{{ etcdctl_tls_args }}"
+          VIP="{{ access_layer_vip }}"
+          VIP_IF="{{ vip_interface_override | default(ansible_default_ipv4.interface) }}"
+          ACCESS_SERVICES="{{ access_layer_services | join(' ') }}"
+          ACCESS_PORTS="{{ access_layer_ports | join(' ') }}"
+          LOG="/var/log/patroni/cluster_health.log"
+          ALERT_CMD="{{ health_alert_command | default('') }}"
+          TEXTFILE_DIRS="{{ pmm_textfile_dir | default('') }} /var/lib/pmm-node-exporter/textfile_collector /var/lib/node_exporter/textfile_collector /usr/local/percona/pmm2/collectors/textfile-collector"
+
+          CRITICAL=0
+          NOW=$(date "+%Y-%m-%d %H:%M:%S")
+
+          log() { echo "$NOW $*" >> "$LOG"; }
+
+          # --- durable leader-election / false-positive event logging -----------
+          # Append-only event stream + persistent counters for the multi-week
+          # soak. State file survives across runs; counters are monotonic and
+          # exposed as Prometheus textfile metrics (Test 4 instrumentation).
+          EVENT_LOG="/var/log/patroni/leader_events.log"
+          STATE_FILE="/var/log/patroni/cluster_health.state"
+
+          PREV_LEADER=""; PREV_WRITABLE=1; PREV_QUORUM=1
+          LEADER_CHANGES_TOTAL=0; READ_ONLY_EVENTS_TOTAL=0
+          LEADER_LOST_TOTAL=0; ETCD_QUORUM_LOSS_TOTAL=0
+          if [ -f "$STATE_FILE" ]; then
+            # shellcheck disable=SC1090
+            . "$STATE_FILE"
+          fi
+
+          event() { echo "$(date -Is) $*" >> "$EVENT_LOG"; }
+
+          # --- etcd -------------------------------------------------------------
+          ETCD_HEALTHY=0; ETCD_QUORUM=0; ETCD_UP=0; ETCD_TOTAL=0
+          for ep in $(echo "$ETCD_ENDPOINTS" | tr ',' ' '); do
+            ETCD_TOTAL=$((ETCD_TOTAL + 1))
+            if ETCDCTL_API=3 etcdctl $ETCDCTL_TLS_ARGS --endpoints="$ep" endpoint health >/dev/null 2>&1; then
+              ETCD_UP=$((ETCD_UP + 1))
+            fi
+          done
+          [ "$ETCD_UP" -ge 1 ] && ETCD_HEALTHY=1
+          # quorum requires a majority of members
+          ETCD_NEED=$(( (ETCD_TOTAL / 2) + 1 ))
+          [ "$ETCD_UP" -ge "$ETCD_NEED" ] && ETCD_QUORUM=1
+          [ "$ETCD_QUORUM" -ne 1 ] && { CRITICAL=1; log "CRITICAL etcd quorum lost: $ETCD_UP/$ETCD_TOTAL healthy (need $ETCD_NEED)"; }
+
+          # --- Patroni leader ---------------------------------------------------
+          LEADER_PRESENT=0; LEADER_MEMBER=""; MEMBERS_TOTAL=0; MEMBERS_NONRUN=0
+          LIST=$(patronictl -c "$PATRONI_CFG" list -f json 2>/dev/null)
+          if [ -n "$LIST" ]; then
+            LEADER_MEMBER=$(echo "$LIST" | jq -r '[.[] | select(.Role == "Leader")][0].Member // ""' 2>/dev/null)
+            [ -n "$LEADER_MEMBER" ] && [ "$LEADER_MEMBER" != "null" ] && LEADER_PRESENT=1
+            MEMBERS_TOTAL=$(echo "$LIST" | jq -r 'length' 2>/dev/null || echo 0)
+            MEMBERS_NONRUN=$(echo "$LIST" | jq -r '[.[] | select(.State != "running" and .State != "streaming")] | length' 2>/dev/null || echo 0)
+          fi
+          [ "$LEADER_PRESENT" -ne 1 ] && { CRITICAL=1; log "CRITICAL no Patroni leader"; }
+
+          # --- leader writability (DCS leader must actually accept writes) ---
+          # A DCS "Leader" whose postgres is still in recovery is strictly worse
+          # than no leader: Patroni keeps reporting "no action / leader with the
+          # lock" (upstream issue #3603) and HAProxy has no writable backend to
+          # route to. Probe the leader's Patroni REST API and flag role != primary.
+          # Detection + alert only -- no automatic restart.
+          LEADER_WRITABLE=1; LEADER_HOST=""
+          if [ "$LEADER_PRESENT" -eq 1 ]; then
+            LEADER_HOST=$(echo "$LIST" | jq -r '[.[] | select(.Role == "Leader")][0].Host // ""' 2>/dev/null)
+            if [ -n "$LEADER_HOST" ] && [ "$LEADER_HOST" != "null" ]; then
+              LEADER_ROLE=$(curl -s -m 5 $PATRONI_CURL_ARGS "${PATRONI_REST_SCHEME}://${LEADER_HOST}:8008/patroni" 2>/dev/null | jq -r '.role // "unknown"' 2>/dev/null)
+              # Probe timeout/empty stdin makes the curl|jq pipeline yield "" even
+              # though the DCS Leader is present. Treat empty as "unknown" so a
+              # hung REST API (Test 2's archive-get hang) is NEVER reported
+              # healthy -- not writable is safer than silently writable.
+              [ -z "$LEADER_ROLE" ] && LEADER_ROLE="unknown"
+              if [ "$LEADER_ROLE" != "primary" ]; then
+                LEADER_WRITABLE=0
+                CRITICAL=1
+                log "CRITICAL leader $LEADER_MEMBER ($LEADER_HOST) is NOT writable (REST role=$LEADER_ROLE, pg_is_in_recovery=true) - DCS leader but read-only"
+              fi
+            fi
+          fi
+
+          # --- durable event detection (leader changes / elections / false positives) ---
+          # Compares current state against the persisted previous run and emits
+          # one event line per transition. Counters are monotonic and stored
+          # back to STATE_FILE so they survive restarts.
+          if [ "$LEADER_PRESENT" -eq 1 ]; then
+            if [ -z "$PREV_LEADER" ]; then
+              event "leader_elected member=$LEADER_MEMBER writable=$LEADER_WRITABLE"
+              LEADER_CHANGES_TOTAL=$((LEADER_CHANGES_TOTAL + 1))
+            elif [ "$PREV_LEADER" != "$LEADER_MEMBER" ]; then
+              event "leader_changed from=$PREV_LEADER to=$LEADER_MEMBER writable=$LEADER_WRITABLE"
+              LEADER_CHANGES_TOTAL=$((LEADER_CHANGES_TOTAL + 1))
+            fi
+            # False positive: DCS reports a Leader but it is NOT writable.
+            if [ "$LEADER_WRITABLE" -eq 0 ] && [ "$PREV_WRITABLE" -ne 0 ]; then
+              event "false_positive leader=$LEADER_MEMBER not_writable role=$LEADER_ROLE"
+              READ_ONLY_EVENTS_TOTAL=$((READ_ONLY_EVENTS_TOTAL + 1))
+            fi
+            # Recovery from a false positive (writable restored)
+            if [ "$LEADER_WRITABLE" -eq 1 ] && [ "$PREV_WRITABLE" -eq 0 ]; then
+              event "leader_writable_restored member=$LEADER_MEMBER"
+            fi
+          else
+            if [ -n "$PREV_LEADER" ]; then
+              event "leader_lost previous=$PREV_LEADER"
+              LEADER_LOST_TOTAL=$((LEADER_LOST_TOTAL + 1))
+            fi
+          fi
+
+          # etcd quorum loss / recovery transitions
+          if [ "$ETCD_QUORUM" -ne 1 ] && [ "$PREV_QUORUM" -eq 1 ]; then
+            event "etcd_quorum_lost up=$ETCD_UP total=$ETCD_TOTAL"
+            ETCD_QUORUM_LOSS_TOTAL=$((ETCD_QUORUM_LOSS_TOTAL + 1))
+          fi
+          if [ "$ETCD_QUORUM" -eq 1 ] && [ "$PREV_QUORUM" -ne 1 ]; then
+            event "etcd_quorum_restored up=$ETCD_UP total=$ETCD_TOTAL"
+          fi
+
+          # Persist state for next run
+          cat > "$STATE_FILE" <<EOF
+          PREV_LEADER="$LEADER_MEMBER"
+          PREV_WRITABLE=$LEADER_WRITABLE
+          PREV_QUORUM=$ETCD_QUORUM
+          LEADER_CHANGES_TOTAL=$LEADER_CHANGES_TOTAL
+          READ_ONLY_EVENTS_TOTAL=$READ_ONLY_EVENTS_TOTAL
+          LEADER_LOST_TOTAL=$LEADER_LOST_TOTAL
+          ETCD_QUORUM_LOSS_TOTAL=$ETCD_QUORUM_LOSS_TOTAL
+          EOF
+
+          # --- access layer: local services + published port contract ------------
+          # Each node runs HAProxy and the PgBouncer fleets; a dead instance is
+          # only visible in client errors otherwise. No credentials needed: we
+          # assert the units are active and the contract ports are listening.
+          ACCESS_SVC_DOWN=""; ACCESS_PORTS_UP=0
+          for svc in $ACCESS_SERVICES; do
+            systemctl is-active --quiet "$svc" || ACCESS_SVC_DOWN="$ACCESS_SVC_DOWN $svc"
+          done
+          for port in $ACCESS_PORTS; do
+            ss -lntH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}$" && ACCESS_PORTS_UP=$((ACCESS_PORTS_UP + 1))
+          done
+          ACCESS_PORTS_TOTAL=$(echo $ACCESS_PORTS | wc -w)
+          [ -n "$ACCESS_SVC_DOWN" ] && { CRITICAL=1; log "CRITICAL access-layer units down:$ACCESS_SVC_DOWN"; }
+          [ "$ACCESS_PORTS_UP" -lt "$ACCESS_PORTS_TOTAL" ] && { CRITICAL=1; log "CRITICAL access-layer ports listening $ACCESS_PORTS_UP/$ACCESS_PORTS_TOTAL"; }
+
+          # --- VIP (informational - only the keepalived MASTER holds it) ---
+          # Find the interface holding the VIP directly; keepalived moves it
+          # independently of database leadership, by design.
+          VIP_IFACE="$(ip -4 addr show | awk -v vip="$VIP" '/^[0-9]+:/ {iface=$2; gsub(/:/, "", iface)} index($0, vip) {print iface; exit}' || echo "$VIP_IF")"
+          VIP_PRESENT=0
+          if [ -n "$VIP_IFACE" ] && ip -4 addr show dev "$VIP_IFACE" 2>/dev/null | grep -Fq "$VIP"; then
+            VIP_PRESENT=1
+          fi
+
+          # --- AUDIT E.56: replication lag, WAL accumulation, disk -------------
+          # Previously unmonitored: a crashed replica's slot or a stalled
+          # archive chain could fill the disk until PostgreSQL PANICs with no
+          # alert ever firing.
+          REPLICATION_LAG_SEC=0; DISK_PCT=0; WAL_MB=0
+          # Replication lag (only measurable on the primary)
+          if [ -d "$DATA_DIR" ] && command -v psql >/dev/null 2>&1; then
+            IN_REC=$(su - postgres -c "psql -p 5432 -qAt -c 'SELECT pg_is_in_recovery();'" 2>/dev/null || echo "")
+            if [ "$IN_REC" = "f" ]; then
+              REPLICATION_LAG_SEC=$(su - postgres -c "psql -p 5432 -qAt -c 'SELECT COALESCE(max(EXTRACT(EPOCH FROM replay_lag))::bigint, 0) FROM pg_stat_replication;'" 2>/dev/null || echo 0)
+              [ -z "$REPLICATION_LAG_SEC" ] && REPLICATION_LAG_SEC=0
+              if [ "$REPLICATION_LAG_SEC" -gt "$MAX_LAG_SEC" ]; then
+                CRITICAL=1; log "CRITICAL replication lag ${REPLICATION_LAG_SEC}s exceeds budget ${MAX_LAG_SEC}s"
+              fi
+            fi
+          fi
+          # WAL accumulation (a growing pg_wal means slots or archiving are stuck)
+          if [ -d "$DATA_DIR/pg_wal" ]; then
+            WAL_MB=$(du -sm "$DATA_DIR/pg_wal" 2>/dev/null | awk '{print $1}')
+            [ -z "$WAL_MB" ] && WAL_MB=0
+            if [ "$WAL_MB" -gt "$MAX_WAL_MB" ]; then
+              CRITICAL=1; log "CRITICAL pg_wal at ${WAL_MB}MB (threshold ${MAX_WAL_MB}MB) - check replication slots / archiving"
+            fi
+          fi
+          # Disk utilization of the data filesystem
+          DISK_PCT=$(df -P "$DATA_DIR" 2>/dev/null | awk 'NR==2 {gsub(/%/, "", $5); print $5}')
+          [ -z "$DISK_PCT" ] && DISK_PCT=0
+          if [ "$DISK_PCT" -ge "$DISK_CRITICAL_PCT" ]; then
+            CRITICAL=1; log "CRITICAL data filesystem at ${DISK_PCT}% (threshold ${DISK_CRITICAL_PCT}%)"
+          fi
+
+          log "status: leader=$LEADER_MEMBER leader_writable=$LEADER_WRITABLE etcd=$ETCD_UP/$ETCD_TOTAL access_ports=$ACCESS_PORTS_UP/$ACCESS_PORTS_TOTAL access_svc_down=${ACCESS_SVC_DOWN:-none} vip=$VIP_PRESENT members=$MEMBERS_TOTAL nonrunning=$MEMBERS_NONRUN lag_sec=$REPLICATION_LAG_SEC wal_mb=$WAL_MB disk_pct=$DISK_PCT"
+          if [ "$CRITICAL" -eq 1 ]; then
+            log "RESULT CRITICAL"
+          else
+            log "RESULT OK"
+          fi
+
+          # --- Prometheus textfile metrics (PMM node_exporter scrape) --------------
+          PROM="patroni_leader_present $LEADER_PRESENT
+          patroni_leader{member=\"$LEADER_MEMBER\"} $LEADER_PRESENT
+          patroni_leader_writable $LEADER_WRITABLE
+          patroni_members_total $MEMBERS_TOTAL
+          patroni_members_nonrunning $MEMBERS_NONRUN
+          etcd_healthy $ETCD_HEALTHY
+          etcd_quorum $ETCD_QUORUM
+          access_layer_ports_listening $ACCESS_PORTS_UP
+          access_layer_ports_expected $ACCESS_PORTS_TOTAL
+          access_layer_services_down $(echo ${ACCESS_SVC_DOWN:-} | wc -w)
+          vip_present $VIP_PRESENT
+          patroni_leader_changes_total $LEADER_CHANGES_TOTAL
+          patroni_leader_read_only_events_total $READ_ONLY_EVENTS_TOTAL
+          patroni_leader_lost_events_total $LEADER_LOST_TOTAL
+          patroni_etcd_quorum_loss_total $ETCD_QUORUM_LOSS_TOTAL
+          patroni_replication_lag_seconds $REPLICATION_LAG_SEC
+          patroni_pg_wal_mb $WAL_MB
+          patroni_data_disk_used_percent $DISK_PCT
+          "
+          for dir in $TEXTFILE_DIRS; do
+            [ -z "$dir" ] && continue
+            if [ -d "$dir" ]; then
+              echo "$PROM" > "$dir/cluster_health.prom" 2>/dev/null
+            fi
+          done
+
+          # --- alert hook -----------------------------------------------------------
+          if [ "$CRITICAL" -eq 1 ] && [ -n "$ALERT_CMD" ]; then
+            $ALERT_CMD "CLUSTER CRITICAL: etcd_quorum=$ETCD_QUORUM leader=$LEADER_MEMBER leader_writable=$LEADER_WRITABLE access_ports=$ACCESS_PORTS_UP/$ACCESS_PORTS_TOTAL access_svc_down=${ACCESS_SVC_DOWN:-none} lag_sec=$REPLICATION_LAG_SEC wal_mb=$WAL_MB disk_pct=$DISK_PCT"
+          fi
+
+          exit "$CRITICAL"
+
+    - name: Deploy cluster health monitor systemd service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/cluster-health.service
+        content: |
+          [Unit]
+          Description=Cluster health monitor (etcd, Patroni, access layer, VIP)
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/sbin/cluster_health.sh
+
+    - name: Deploy cluster health monitor systemd timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/cluster-health.timer
+        content: |
+          [Unit]
+          Description=Periodically check cluster health
+
+          [Timer]
+          OnBootSec=90
+          OnUnitActiveSec=60
+          Unit=cluster-health.service
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: Enable and start cluster health timer
+      ansible.builtin.systemd:
+        name: cluster-health.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    # ================================================================
+    # 3. INITIAL HEALTH CHECK
+    # ================================================================
+    - name: Run initial cluster health check
+      ansible.builtin.command: /usr/local/sbin/cluster_health.sh
+      register: health_first
+      changed_when: false
+      failed_when: false
+
+    - name: Display initial health status
+      ansible.builtin.debug:
+        var: health_first.stdout_lines

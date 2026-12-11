@@ -1,0 +1,12 @@
+---
+# Stop the Patroni self-heal timer from restarting Patroni while a day-2
+# playbook has it stopped ON PURPOSE (see playbooks/05: the script skips while
+# /etc/patroni/maintenance.flag is younger than 120 minutes). Runs on the
+# current host. Pair it with self_heal_release.yml.
+- name: Hold the Patroni self-heal (Patroni is about to be stopped on purpose)
+  ansible.builtin.copy:
+    dest: /etc/patroni/maintenance.flag
+    content: "Held by a day-2 playbook. The self-heal ignores this flag after 120 minutes.\n"
+    owner: root
+    group: root
+    mode: "0644"

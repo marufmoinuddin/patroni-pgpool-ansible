@@ -1,0 +1,27 @@
+#jinja2: trim_blocks:True, lstrip_blocks:True
+# Hardware-derived PostgreSQL parameters: the ONE rendering of every sized
+# value (group_vars/all/sizing.yml). Both consumers include this fragment, so
+# the bootstrap block in patroni.yml (roles/patroni_config) and the DCS apply
+# (roles/pg_sizing) cannot drift apart. Numbers are emitted unquoted and
+# everything else quoted, so YAML types stay stable between runs.
+max_connections: {{ sz_pg_max_connections }}
+max_worker_processes: {{ sz_pg_max_worker_processes }}
+shared_buffers: "{{ sz_pg_shared_buffers_mb }}MB"
+effective_cache_size: "{{ sz_pg_effective_cache_size_mb }}MB"
+work_mem: "{{ sz_pg_work_mem_mb }}MB"
+maintenance_work_mem: "{{ sz_pg_maintenance_work_mem_mb }}MB"
+wal_buffers: "{{ sz_pg_wal_buffers_mb }}MB"
+max_parallel_workers: {{ sz_pg_max_parallel_workers }}
+max_parallel_workers_per_gather: {{ sz_pg_max_parallel_per_gather }}
+max_parallel_maintenance_workers: {{ sz_pg_max_parallel_maintenance }}
+autovacuum_max_workers: {{ sz_pg_autovacuum_workers }}
+random_page_cost: {{ sz_pg_random_page_cost }}
+effective_io_concurrency: {{ sz_pg_effective_io_concurrency }}
+max_wal_size: "{{ sz_pg_max_wal_size_gb }}GB"
+min_wal_size: "{{ sz_pg_min_wal_size_gb }}GB"
+max_slot_wal_keep_size: "{{ sz_pg_slot_keep_gb }}GB"
+checkpoint_completion_target: {{ pg_checkpoint_completion_target | default(0.9) }}
+jit: "{{ 'on' if (sz_cores | int) >= 4 else 'off' }}"
+# Start with huge_pages: try; once `postgres -C shared_memory_size_in_huge_pages`
+# (PG 15+) confirms the hugepage formula leaves enough pages, switch to 'on'.
+huge_pages: "try"

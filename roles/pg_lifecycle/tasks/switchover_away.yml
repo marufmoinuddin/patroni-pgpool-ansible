@@ -1,0 +1,42 @@
+---
+# Moves leadership off THIS node (only does anything when it is the leader).
+# Prefers a synchronous/quorum standby so no acknowledged commit is at risk;
+# refuses when there is no candidate rather than failing over blindly.
+# Needs pg_cluster_facts populated (pg_leader, pg_sync_standbys, pg_replicas,
+# pg_cluster_members) and the Patroni facts (node_name, scope).
+- name: Pick a switchover candidate (synchronous standby first)
+  ansible.builtin.set_fact:
+    day2_candidate: >-
+      {{ ((pg_sync_standbys | difference([node_name])) + (pg_replicas | difference([node_name]))) | first | default('') }}
+  when: node_name == pg_leader
+
+- name: Refuse to move leadership with no candidate
+  ansible.builtin.fail:
+    msg: "{{ node_name }} is the leader and no replica is available to take over; not touching it."
+  when: node_name == pg_leader and (day2_candidate | length == 0)
+
+- name: Switch leadership away from this node
+  ansible.builtin.command: >-
+    {{ day2_patronictl }} switchover {{ scope }}
+    --leader {{ node_name }} --candidate {{ day2_candidate }} --force
+  become: true
+  become_user: postgres
+  when: node_name == pg_leader
+  changed_when: true
+
+- name: Wait for the candidate to answer as primary
+  ansible.builtin.uri:
+    url: "{{ (pg_cluster_members | selectattr('name', 'equalto', day2_candidate) | first).api_url | regex_replace('/patroni$', '/primary') }}"
+    validate_certs: false
+    status_code: [200]
+    timeout: 5
+  register: day2_new_primary
+  until: day2_new_primary.status | default(0) == 200
+  retries: "{{ day2_ready_retries }}"
+  delay: "{{ day2_ready_delay }}"
+  when: node_name == pg_leader
+
+- name: Re-read the cluster after the switchover
+  ansible.builtin.include_role:
+    name: pg_cluster_facts
+  when: node_name == pg_leader

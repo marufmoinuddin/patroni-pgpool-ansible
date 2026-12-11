@@ -1,0 +1,7 @@
+---
+# DCS parameters that another playbook owns; a converge never overwrites them.
+# 04_Configure_Pgbackrest.yml turns archiving on through the DCS.
+patroni_dcs_unmanaged_parameters:
+  - archive_mode
+  - archive_command
+  - restore_command

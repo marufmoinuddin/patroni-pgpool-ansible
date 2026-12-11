@@ -13,14 +13,26 @@
         state: present
       when: ansible_os_family == "Debian"
 
+    # Idempotency (found by the from-scratch + re-run on the lab, 2026-12-10): this
+    # used to report "changed" on every run. Generate the locale only when it is
+    # actually missing.
+    - name: Check whether the en_US.UTF-8 locale is already generated
+      ansible.builtin.shell: set -o pipefail && locale -a | grep -qix 'en_US.utf-\?8'
+      args:
+        executable: /bin/bash
+      register: locale_present
+      changed_when: false
+      failed_when: false
+      when: ansible_os_family == "Debian"
+
     - name: Regenerate locales
       ansible.builtin.command:
         cmd: locale-gen en_US.UTF-8
-      when: ansible_os_family == "Debian"
-      register: locale_gen_result
-      changed_when: locale_gen_result.rc == 0
+      when: ansible_os_family == "Debian" and locale_present.rc != 0
+      changed_when: true
 
     - name: Set locales in /etc/default/locale
+      register: locale_default_file
       ansible.builtin.copy:
         dest: /etc/default/locale
         content: |
@@ -31,7 +43,8 @@
 
     - name: Update locale environment
       ansible.builtin.command: update-locale LANG=en_US.UTF-8 LANGUAGE=en_US:en LC_ALL=en_US.UTF-8
-      when: ansible_os_family == "Debian"
+      when: ansible_os_family == "Debian" and locale_default_file is changed
+      changed_when: true
 
     - name: Set locale on RHEL/CentOS
       ansible.builtin.lineinfile:
@@ -250,9 +263,11 @@
       when: ansible_os_family == "Debian"
 
     - name: Enable Percona PostgreSQL {{ pg_version }} repository (Debian)
-      ansible.builtin.command: percona-release setup ppg-{{ pg_version }}
+      ansible.builtin.command:
+        cmd: percona-release setup ppg-{{ pg_version }}
+        # percona-release writes this file; once present the repo is enabled.
+        creates: /etc/apt/sources.list.d/percona-ppg-{{ pg_version }}-release.list
       when: ansible_os_family == "Debian"
-      changed_when: true
 
     - name: Download the percona-release repository package (RHEL/CentOS)
       ansible.builtin.get_url:
@@ -326,6 +341,40 @@
         state: present
       when: ansible_os_family == "Debian"
 
+    # The Debian packaging creates and auto-starts a default cluster
+    # (<pg_version>/main on 127.0.0.1:5432). Patroni runs its own postmaster
+    # on :5432, so the two compete for the port. 03 stops the default cluster
+    # once at bootstrap, but nothing kept it stopped: the next package
+    # operation (playbook 11's minor update, or any apt upgrade) restarts it
+    # while Patroni is down, and Patroni's PostgreSQL then fails with
+    # "could not bind IPv4 address 0.0.0.0: Address already in use". A reboot
+    # carries the same race through postgresql.service. Found by the rolling
+    # minor-update drill on the lab clones (a node stuck in state "crashed").
+    - name: Check for the packaged default PostgreSQL cluster (Debian/Ubuntu)
+      ansible.builtin.stat:
+        path: "/etc/postgresql/{{ pg_version }}/main/start.conf"
+      register: pg_default_start_conf
+      when: ansible_os_family == "Debian"
+
+    - name: Disable the packaged default cluster so it never starts on its own (Debian/Ubuntu)
+      ansible.builtin.lineinfile:
+        path: "/etc/postgresql/{{ pg_version }}/main/start.conf"
+        regexp: '^(auto|manual|disabled)\s*$'
+        line: disabled
+      when:
+        - ansible_os_family == "Debian"
+        - pg_default_start_conf.stat.exists
+        - (patroni_scope | default('')) != 'main'
+
+    - name: Stop the packaged default cluster (Debian/Ubuntu)
+      ansible.builtin.systemd:
+        name: "postgresql@{{ pg_version }}-main"
+        state: stopped
+      when:
+        - ansible_os_family == "Debian"
+        - pg_default_start_conf.stat.exists
+        - (patroni_scope | default('')) != 'main'
+
     - name: Enable CRB (CodeReady Builder) repo (RHEL/CentOS)
       ansible.builtin.command: dnf config-manager --set-enabled crb
       when: ansible_os_family == "RedHat"
@@ -365,7 +414,7 @@
       when: ansible_os_family == "RedHat"
 
     # No pgpool here: the access layer is HAProxy + PgBouncer, deployed by
-    # playbooks/10_Deploy_HAProxy_PgBouncer.yml.
+    # playbooks/09_Deploy_HAProxy_PgBouncer.yml.
 
     - name: Install Percona pg_stat_monitor (RHEL/CentOS)
       ansible.builtin.dnf:

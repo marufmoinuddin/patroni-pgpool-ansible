@@ -1,0 +1,22 @@
+---
+# Pure decision: is a `patroni --validate-config` result acceptable ON A RUNNING NODE?
+#
+# Input : pc_validate_rc, pc_validate_lines (stdout + stderr, as a list)
+# Output: pc_validate_unexpected (list of lines that are real findings),
+#         pc_validate_ok (bool)
+#
+# Found by the first live run of playbook 10 (2026-12-10): on a node that is
+# already running, the validator ALWAYS fails exactly two checks - the REST API
+# and PostgreSQL ports are "already in use" (by this very node). Those two are
+# expected and ignored; any other finding is a real error and must fail the run,
+# otherwise the gate would wave through a broken patroni.yml.
+- name: Collect the findings that are not the expected port-in-use ones
+  ansible.builtin.set_fact:
+    pc_validate_unexpected: >-
+      {{ pc_validate_lines | map('trim') | reject('equalto', '')
+         | reject('search', "^(restapi|postgresql)\.listen [0-9.:]+ didn't pass validation: Port [0-9]+ is already in use\.?$")
+         | list }}
+
+- name: Decide
+  ansible.builtin.set_fact:
+    pc_validate_ok: "{{ (pc_validate_rc | int == 0) or (pc_validate_unexpected | length == 0) }}"

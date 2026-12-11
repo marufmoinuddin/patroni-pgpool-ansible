@@ -1,0 +1,67 @@
+---
+# Renders the managed block of /etc/patroni/patroni.yml. Used by playbook 03
+# (first write, before Patroni starts) and by the day-2 converge playbook.
+# Requires the facts from facts.yml. Inputs (all optional):
+#   patroni_config_path    file to manage        (default /etc/patroni/patroni.yml)
+#   patroni_config_owner/_group  file owner (default postgres; tests override)
+#   patroni_config_backup  keep a timestamped backup when the file changes
+#                          (default false; the converge playbook sets true)
+# Patroni's own rule: a leader must be able to renew its key before it expires,
+# even with one retry. Violating it makes the leader demote itself spuriously.
+- name: Refuse Patroni timing that cannot hold the leader key
+  ansible.builtin.assert:
+    that:
+      - (patroni_loop_wait | default(5) | int) + 2 * (patroni_retry_timeout | default(5) | int) <= (patroni_ttl | default(20) | int)
+    fail_msg: >-
+      patroni_loop_wait ({{ patroni_loop_wait | default(5) }}) + 2 x patroni_retry_timeout
+      ({{ patroni_retry_timeout | default(5) }}) must be <= patroni_ttl ({{ patroni_ttl | default(20) }}).
+
+- name: Render the sized PostgreSQL parameter fragment
+  ansible.builtin.include_role:
+    name: pg_sizing
+    tasks_from: params
+
+# Telco-grade Phase 5: hardened pg_hba. Replaces the guide's `trust` entry for
+# replication on 127.0.0.1 and the 0.0.0.0/0 catch-alls with subnet-scoped
+# scram-sha-256 rules. Patroni replication connections originate from the
+# DB-node subnet, and pgBackRest connects over the local unix socket, so the
+# defaults below keep the lab fully functional.
+- name: Build hardened pg_hba bootstrap rules
+  ansible.builtin.set_fact:
+    pg_hba_bootstrap: >-
+      {%- set kw = 'hostssl' if (pg_ssl | default(false) | bool) else 'host' -%}
+      {%- set subnets = pg_hba_subnets | default(['192.168.122.0/24']) -%}
+      {%- set rules = ['local all all peer',
+                        kw ~ ' replication ' ~ replicator_username ~ ' 127.0.0.1/32 scram-sha-256',
+                        kw ~ ' replication ' ~ replicator_username ~ ' ::1/128 scram-sha-256'] -%}
+      {%- for s in subnets -%}
+      {%- set _ = rules.append(kw ~ ' replication ' ~ replicator_username ~ ' ' ~ s ~ ' scram-sha-256') -%}
+      {%- endfor -%}
+      {%- for s in subnets -%}
+      {%- set _ = rules.append(kw ~ ' all all ' ~ s ~ ' scram-sha-256') -%}
+      {%- endfor -%}
+      {{ rules }}
+
+# blockinfile double-processes backslashes in its `block` parameter (a Jinja
+# `\1`/`\n` inside the block renders literally). Rendering the formatted lines
+# HERE - where escaping is correct - and inserting the finished string keeps
+# the pg_hba list indented and valid.
+- name: Pre-render the pg_hba YAML block for the config file
+  ansible.builtin.set_fact:
+    pg_hba_bootstrap_block: "{{ pg_hba_bootstrap | map('regex_replace', '^(.*)$', '    - \"\\1\"') | join('\n') }}"
+
+# The block comes from a template lookup (a finished string), not an inline
+# `block:` literal: the inline form rendered INVALID YAML when
+# patroni_synchronous_mode_strict was true, because the templar kept the
+# indentation before a nested {% if %} tag. Found by rendering the old block
+# with strict on (roadmap R5, tests/patroni_config_selftest.yml).
+- name: Create or update the Patroni configuration file
+  ansible.builtin.blockinfile:
+    path: "{{ patroni_config_path | default('/etc/patroni/patroni.yml') }}"
+    create: true
+    mode: "0600"
+    owner: "{{ patroni_config_owner | default('postgres') }}"
+    group: "{{ patroni_config_group | default('postgres') }}"
+    backup: "{{ patroni_config_backup | default(false) | bool }}"
+    block: "{{ lookup('ansible.builtin.template', 'patroni_block.yml.j2') }}"
+  register: pc_render_result

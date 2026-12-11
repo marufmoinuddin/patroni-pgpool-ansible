@@ -13,7 +13,7 @@
 
 # --- Deployment safety (AUDIT C1/C2/C4) ---
 # The playbooks are SAFE TO RE-RUN by default: the destructive purge/wipe
-# sections in 01/03/05 only execute when fresh_install is true, and the
+# sections in 01/03/04 only execute when fresh_install is true, and the
 # pgBackRest repository (/postgres/pgbackup) is never deleted by automation.
 # Set fresh_install: true ONLY for an intentional rebuild from scratch - it
 # stops services, deletes data directories and wipes the Patroni DCS keys.
@@ -75,10 +75,13 @@ patroni_failsafe_mode: true
 # failing over (upstream default 300s is far too long for a telco RTO).
 patroni_primary_start_timeout: 60
 
-# Cap WAL retained for a dead replica's slot so it cannot fill the primary's
-# disk (a replica exceeding it needs `patronictl reinit`). The pg_sizing role
-# recomputes this from the WAL volume size when playbooks/08_Apply_Sizing.yml runs.
-pg_max_slot_wal_keep_size: "100GB"
+# max_slot_wal_keep_size (the cap on WAL retained for a dead replica's slot, so
+# it cannot fill the primary's disk; a replica exceeding it needs
+# `patronictl reinit`) is computed from the WAL volume by pg_sizing and rendered
+# the same way into patroni.yml and the DCS (roadmap R5: one source of truth).
+# It used to be a variable here (pg_max_slot_wal_keep_size) that 03 honoured and
+# 07 then overwrote. To override it now, set sz_pg_slot_keep_gb (GB) in
+# group_vars/pg_nodes/ or host_vars/ - see group_vars/all/sizing_inputs.yml.
 
 # --- Patroni REST API security (Telco-Grade plan, Phase 2) ---
 # Off by default to keep existing deployments working; enable for production.
@@ -99,10 +102,14 @@ patroni_restapi_allowlist: []         # e.g. ["10.0.1.0/24"]
 # pg_hba is hardened by default: no `trust`, no 0.0.0.0/0 - only subnet-scoped
 # scram-sha-256 rules for the subnets below (defaults fit the lab subnet).
 # Set pg_ssl: true to turn every rule into hostssl and enable ssl=on
-# (provision server certificates first; see the plan, Phase 5).
+# PostgreSQL uses the per-node certificate that playbooks/08_Generate_TLS.yml installs
+# in /etc/patroni/tls/ (run 01 then 08 first). Override the paths to use your own PKI.
 pg_hba_subnets: ["192.168.122.0/24"]
 pg_ssl: false
 pg_ssl_min_protocol_version: "TLSv1.2"
+# pg_ssl_cert_file: /etc/patroni/tls/server.pem   # default: patroni_restapi_certfile
+# pg_ssl_key_file: /etc/patroni/tls/server.key    # default: patroni_restapi_keyfile
+# pg_ssl_ca_file: /etc/patroni/tls/ca.crt         # default: patroni_restapi_cafile
 
 # Percona monitoring user (used by Patroni for health checks)
 percona_username: "percona"
@@ -143,7 +150,7 @@ pgbackrest_check_calendar: "Mon *-*-* 03:00:00"
 pmm_admin_password: "CHANGE_ME_PMM_ADMIN_PASSWORD"
 pg_pmm_user_password: "CHANGE_ME_PG_PMM_PASSWORD"
 
-# --- Cluster Health Monitoring (playbooks/06_Configure_Cluster_Health.yml) ---
+# --- Cluster Health Monitoring (playbooks/05_Configure_Cluster_Health.yml) ---
 # Command executed when the cluster is CRITICAL (etcd quorum lost / no Patroni
 # leader / access-layer units or ports down / replication lag / WAL or disk). Example:
 #   health_alert_command: "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"text\":\"$1\"}' https://hooks.example.com/webhook"
@@ -165,6 +172,11 @@ pmm_textfile_dir: ""
 # interface (eth0 on CentOS Stream 9, enp3s0/enp1s0 on Debian 12).
 # vip_interface_override: "eth0"
 vip_cidr: "24"
+# keepalived VRRP priority is 100 - 10 x (position in [pg_nodes]) unless set.
+# Pin it per host (host_vars/<host>.yml) before REPLACING or REORDERING nodes:
+# a positional priority shifts with the inventory and can move the VIP
+# (roadmap R5 finding F5; playbooks/14_Replace_DB_Node.yml relies on this).
+# keepalived_priority: 100
 
 # --- PostgreSQL Version ---
 pg_version: "16"
@@ -191,8 +203,9 @@ etcd_endpoints: "http://192.168.122.150:2379,http://192.168.122.151:2379,http://
 
 # --- etcd TLS & hardening (Telco-Grade plan, Phase 1) ---
 # Off by default (plain HTTP, as before). The fastest path to enable it:
-#   1. ansible-playbook -i hosts playbooks/09_Generate_TLS.yml   (local CA + certs)
-#   2. set etcd_tls: true below and re-run 02/03 (or site.yml)
+#   1. on NEW hosts: playbooks/01_Install_Percona.yml first (08 needs the postgres user), then
+#      ansible-playbook -i hosts playbooks/08_Generate_TLS.yml   (local CA + certs)
+#   2. set etcd_tls: true below, switch etcd_endpoints above to https://, and run site.yml
 # For production, issue certificates from your real PKI (step-ca, Vault,
 # cfssl) instead and point the *_cert paths at them.
 etcd_tls: false
@@ -205,7 +218,7 @@ etcd_peer_key: "{{ etcd_cert_dir }}/peer.key"
 etcd_client_cert: "{{ etcd_cert_dir }}/client.crt"
 etcd_client_key: "{{ etcd_cert_dir }}/client.key"
 
-# playbooks/09_Generate_TLS.yml: where the local CA and issued certificates are kept
+# playbooks/08_Generate_TLS.yml: where the local CA and issued certificates are kept
 # (gitignored - contains the CA key; keep it offline after generating).
 # tls_ca_dir: "/secure/offline/path"
 # Certificate lifetime for locally issued certs (days).
@@ -219,6 +232,17 @@ etcd_auto_compaction_mode: "periodic"
 etcd_auto_compaction_retention: "1h"
 etcd_heartbeat_interval: 100
 etcd_election_timeout: 1000
+# Timing guard (roadmap R5 P6). Playbook 02 measures WAL fsync latency on the
+# etcd data directory with playbooks/files/fsync_latency_probe.py. heartbeat
+# 100 ms / election 1000 ms (the 'fast' profile above) is only safe when the
+# disk's p99 stays under the budget:
+#   * new member + disk over budget -> 02 REFUSES, unless you choose the
+#     conservative profile (heartbeat 1000 ms / election 5000 ms) below;
+#   * existing member + over budget -> a loud warning, never a blocked re-run.
+# etcd_timing_profile: "fast"          # fast | conservative
+# etcd_fsync_p99_budget_ms: 10
+# etcd_fsync_samples: 1000
+# etcd_fsync_guard: true               # false = skip the measurement (accept the risk)
 
 # Optional: run etcd on a dedicated witness group instead of the DB hosts.
 # Set etcd_group: "etcd_nodes" and add an [etcd_nodes] group to hosts.ini
@@ -245,7 +269,7 @@ pmm_server_version: "3"
 pmm_server_image: "perconalab/pmm-server:{{ pmm_server_version }}"
 pmm_server_port: 443
 
-# --- HAProxy + PgBouncer access layer (roadmap R1 build, playbook 10) ---
+# --- HAProxy + PgBouncer access layer (roadmap R1 build, playbook 09) ---
 # HAProxy is the client-facing entry point: :5000 writes, :5001 reads across
 # all nodes, :5002 session-pool traffic. keepalived floats this VIP.
 haproxy_vip_address: "192.168.122.201"
@@ -279,7 +303,7 @@ haproxy_memory_max: "768M"
 # Sizing inputs (storage type, connections-per-core, pool count, WAL volume
 # mount, per-host overrides for cgroup-limited VMs) live in
 # group_vars/all/sizing_inputs.yml - the computed values are derived there
-# from Ansible hardware facts and applied by playbooks/08_Apply_Sizing.yml.
+# from Ansible hardware facts and applied by playbooks/07_Apply_Sizing.yml.
 #
 # AUTO-TUNING ALGORITHM: PostgreSQL (max_connections, work_mem, ...), the
 # Patroni DCS parameters, the HAProxy + PgBouncer access layer (instance
@@ -288,3 +312,23 @@ haproxy_memory_max: "768M"
 # server-connection budget is CPU-derived (pg_pool_per_core x cores) instead
 # of scaling with client count.
 # See group_vars/all/sizing.yml for the full algorithm and guard rails.
+
+# =============================================================================
+# DAY-2 LIFECYCLE (roadmap R5; playbooks/10_ - 18_, run on demand, never by site.yml)
+# =============================================================================
+# Health gate every day-2 playbook runs before and after each node
+# (roles/pg_cluster_facts). It FAILS CLOSED; loosen only with a reason.
+# day2_max_lag_bytes: 16777216         # largest replica lag tolerated (16 MiB)
+# day2_require_sync_standby: true      # default: true while synchronous_mode is on/quorum
+# DCS parameters a converge (playbook 10) never overwrites because another
+# playbook owns them (04 enables archiving through the DCS):
+# patroni_dcs_unmanaged_parameters: [archive_mode, archive_command, restore_command]
+
+# Rolling minor update (11_Rolling_Minor_Update.yml). Pin versions to make a run
+# reproducible, e.g. Debian: ["percona-postgresql-16=16.9-1.jammy", ...]
+# minor_update_postgres_packages: []
+# minor_update_etcd: false             # also update etcd, one member at a time
+
+# Major upgrade (17_Upgrade_Major.yml): pass -e pg_version_target=17 on the command line.
+# upgrade_max_backup_age_hours: 24     # the newest FULL backup must be younger than this
+# upgrade_extra_packages: []           # extension packages to install for the target version

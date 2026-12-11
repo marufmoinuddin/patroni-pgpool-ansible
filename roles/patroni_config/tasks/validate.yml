@@ -1,0 +1,21 @@
+---
+# Validate /etc/patroni/patroni.yml on a node that may be RUNNING.
+# Fails the play on any finding other than the two expected port-in-use ones
+# (see validate_decide.yml).
+- name: Validate the Patroni configuration
+  ansible.builtin.command: patroni --validate-config {{ patroni_config_path | default('/etc/patroni/patroni.yml') }}
+  register: pc_validate
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Judge the validator output
+  ansible.builtin.include_tasks: validate_decide.yml
+  vars:
+    pc_validate_rc: "{{ pc_validate.rc }}"
+    pc_validate_lines: "{{ (pc_validate.stdout_lines | default([])) + (pc_validate.stderr_lines | default([])) }}"
+
+- name: Fail on a real configuration error
+  ansible.builtin.fail:
+    msg: "patroni --validate-config reported: {{ pc_validate_unexpected }}"
+  when: not (pc_validate_ok | bool)

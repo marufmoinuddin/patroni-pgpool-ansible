@@ -1,0 +1,30 @@
+---
+# The decision half of assert_healthy.yml, split out so
+# tests/day2_selftest.yml can drive it with fabricated cluster facts.
+- name: Assert the cluster is safe to change
+  ansible.builtin.assert:
+    that:
+      - (pg_cluster_members | length) + (day2_ignore_members | default([]) | difference(pg_cluster_members | map(attribute='name') | list) | length) == (groups['pg_nodes'] | length)
+      - pg_leader | length > 0
+      - pg_cluster_members | rejectattr('name', 'in', day2_ignore_members | default([])) | rejectattr('state', 'in', ['running', 'streaming']) | list | length == 0
+      - >-
+        pg_cluster_members | rejectattr('name', 'in', day2_ignore_members | default([])) | rejectattr('role', 'in', ['leader', 'primary', 'master'])
+        | rejectattr('lag', 'undefined') | rejectattr('lag', 'none')
+        | selectattr('lag', 'number') | selectattr('lag', '>', day2_max_lag_bytes | int) | list | length == 0
+      - (not (day2_require_sync_standby | bool)) or (pg_sync_standbys | length > 0)
+      - (day2_allow_pending_restart | bool) or (pg_pending_restart | length == 0)
+      - (pg_etcd_total | default(0) | int == 0) or (pg_etcd_healthy | int >= ((pg_etcd_total | int) // 2) + 1)
+    fail_msg: >-
+      Refusing to proceed: the cluster is not in a state that is safe to change.
+      members seen={{ pg_cluster_members | map(attribute='name') | list }}
+      (expected {{ groups['pg_nodes'] | length }});
+      leader='{{ pg_leader }}';
+      not running/streaming={{ pg_cluster_members | rejectattr('state', 'in', ['running', 'streaming']) | map(attribute='name') | list }};
+      sync standbys={{ pg_sync_standbys }} (required={{ day2_require_sync_standby }});
+      pending restart={{ pg_pending_restart }};
+      etcd healthy={{ pg_etcd_healthy | default('not checked') }}/{{ pg_etcd_total | default('?') }};
+      max allowed lag={{ day2_max_lag_bytes }} bytes.
+    success_msg: >-
+      Cluster healthy: leader={{ pg_leader }}, replicas={{ pg_replicas }},
+      sync standbys={{ pg_sync_standbys }}, etcd {{ pg_etcd_healthy | default('n/a') }}/{{ pg_etcd_total | default('n/a') }}.
+  run_once: true

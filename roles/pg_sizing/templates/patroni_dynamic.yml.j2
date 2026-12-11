@@ -1,25 +1,9 @@
 # Cluster-wide PostgreSQL parameters rendered by the pg_sizing role and
-# applied with `patronictl edit-config --apply-file` (Telco-Grade plan,
+# applied with `patronictl edit-config --apply FILE` (Telco-Grade plan,
 # Phase 4). Reaching every node together through the DCS keeps the cluster
 # consistent; restart-pending parameters are applied one node at a time.
+# The parameter lines come from sized_parameters.yml.j2 - the same fragment
+# the bootstrap block in patroni.yml uses.
 postgresql:
   parameters:
-    max_connections: {{ sz_pg_max_connections }}
-    max_worker_processes: {{ sz_pg_max_worker_processes }}
-    shared_buffers: {{ sz_pg_shared_buffers_mb }}MB
-    effective_cache_size: {{ sz_pg_effective_cache_size_mb }}MB
-    work_mem: {{ sz_pg_work_mem_mb }}MB
-    maintenance_work_mem: {{ sz_pg_maintenance_work_mem_mb }}MB
-    wal_buffers: {{ sz_pg_wal_buffers_mb }}MB
-    max_parallel_workers: {{ sz_pg_max_parallel_workers }}
-    max_parallel_workers_per_gather: {{ sz_pg_max_parallel_per_gather }}
-    max_parallel_maintenance_workers: {{ sz_pg_max_parallel_maintenance }}
-    autovacuum_max_workers: {{ sz_pg_autovacuum_workers }}
-    random_page_cost: {{ sz_pg_random_page_cost }}
-    effective_io_concurrency: {{ sz_pg_effective_io_concurrency }}
-    max_wal_size: {{ sz_pg_max_wal_size_gb }}GB
-    min_wal_size: {{ sz_pg_min_wal_size_gb }}GB
-    max_slot_wal_keep_size: {{ sz_pg_slot_keep_gb }}GB
-    # Start with huge_pages: try; once `postgres -C shared_memory_size_in_huge_pages`
-    # (PG 15+) confirms the hugepage formula leaves enough pages, switch to 'on'.
-    huge_pages: try
+{{ sz_pg_parameters_yaml | indent(4, true) }}

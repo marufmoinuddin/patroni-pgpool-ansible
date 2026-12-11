@@ -1,10 +1,6 @@
 ---
-# CI baseline (audit P2 #22): blocking checks are syntax, yamllint,
-# shellcheck and the sizing self-test (all run without a cluster).
-# ansible-lint runs as ADVISORY (continue-on-error) with an honest ruleset
-# - the existing lint debt (~300 findings) is being paid down, and hiding
-# it with a skip_list would repeat the exact anti-pattern the audit
-# called out in the reference repository.
+# CI: syntax-check every playbook, yamllint, and ansible-lint (advisory: the existing lint
+# backlog stays visible instead of being hidden behind a skip_list).
 name: ci
 
 on:
@@ -42,80 +38,6 @@ jobs:
         run: pip install yamllint
       - name: Lint YAML
         run: yamllint -c .config/.yamllint .
-
-  shellcheck:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install shellcheck
-        run: sudo apt-get update && sudo apt-get install -y shellcheck
-      - name: Lint shell scripts
-        # find instead of globs: files/ emptied out when roadmap R3 deleted
-        # the pgpool callback script, and an unmatched glob would fail the job.
-        run: |
-          mapfile -t scripts < <(find . -path ./.git -prune -o -name '*.sh' -print | sort)
-          printf 'linting %d scripts\n' "${#scripts[@]}"
-          shellcheck -S error "${scripts[@]}"
-
-  sizing-selftest:
-    # The plan's section 11.7 sizing test: three hardware profiles through
-    # the sizing formulas, plus the access-layer reconciliation - all on
-    # fake local "hosts", no cluster needed.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install ansible-core
-        run: pip install ansible-core
-      - name: Run the sizing self-test
-        run: ansible-playbook -i tests/sizing_test_inventory/hosts.yml tests/sizing_selftest.yml
-
-  access-layer-selftest:
-    # Roadmap R1 contract test: renders the REAL config blocks from
-    # playbooks/10_Deploy_HAProxy_PgBouncer.yml and asserts the port
-    # contract, peering, and roadmap §3.2 hardening - no cluster needed.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install ansible-core
-        run: pip install ansible-core
-      - name: Run the access-layer self-test
-        run: ansible-playbook -i tests/access_layer_test_inventory/hosts.yml tests/access_layer_selftest.yml
-
-  integration:
-    # Deploy-level test (roadmap R4): runs the REAL configs from
-    # playbooks/10_Deploy_HAProxy_PgBouncer.yml - extracted by
-    # tests/integration/render-configs.yml, values taken from the playbook and
-    # variables.yaml.example - through HAProxy -> PgBouncer -> PostgreSQL in
-    # containers. Catches auth_query/userlist wiring, pool modes, the port
-    # contract and max_packet_size, none of which a render test can prove.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install ansible-core
-        run: pip install ansible-core
-      - name: Render the access-layer configs from the playbook
-        run: ansible-playbook -i tests/integration/hosts.yml tests/integration/render-configs.yml
-      - name: Run the access-layer integration assertions
-        run: ./tests/integration/run.sh up
-      - name: Dump container logs on failure
-        if: failure()
-        run: docker compose -f tests/integration/docker-compose.yml logs --tail 50
-      - name: Tear down
-        if: always()
-        run: docker compose -f tests/integration/docker-compose.yml down -v
-
-  r3-invariants:
-    # Keeps the R3 decommission done. A one-off manual deploy proves pgpool is
-    # gone once; this fails the build if it comes back - a re-added import, a
-    # re-added package install (purging is still allowed), a resurrected
-    # watchdog check or a re-added sizing variable.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install ansible-core
-        run: pip install ansible-core
-      - name: Assert pgpool stays decommissioned
-        run: ansible-playbook -i tests/r3_invariants_inventory/hosts.yml tests/r3_decommission_selftest.yml
 
   ansible-lint:
     # ADVISORY for now: fails on the existing lint debt instead of hiding

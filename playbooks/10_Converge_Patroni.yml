@@ -1,0 +1,185 @@
+---
+# =============================================================================
+# Converge a RUNNING cluster's Patroni configuration (roadmap R5, P2).
+#
+# 03_Configure_Patroni.yml is a bootstrap playbook and refuses to re-run over an
+# existing cluster, so a change to variables.yaml never reached a live cluster.
+# This playbook is the supported path:
+#
+#   ansible-playbook -i hosts playbooks/10_Converge_Patroni.yml --check --diff   # drift report
+#   ansible-playbook -i hosts playbooks/10_Converge_Patroni.yml                  # apply
+#   ansible-playbook -i hosts playbooks/10_Converge_Patroni.yml -e allow_restart=true
+#
+# What it does, per node, replicas first and the leader last (serial: 1):
+#   1. refuses unless the cluster is healthy (pg_cluster_facts / assert_healthy);
+#   2. backs up /etc/patroni/patroni.yml, renders the shared template
+#      (roles/patroni_config - the SAME template 03 uses), validates the result
+#      with `patroni --validate-config`, and restores the backup if it is invalid;
+#   3. `patronictl reload` for local keys (REST API, etcd endpoints, TLS, watchdog);
+#   4. checks the cluster is healthy again before the next node.
+# Then, once, the DYNAMIC settings (ttl, loop_wait, synchronous_mode,
+# failsafe_mode, sized PostgreSQL parameters) are applied to the DCS with
+# `patronictl edit-config --apply`, only when the live DCS actually differs.
+# Parameters that need a restart are REPORTED, and applied only with
+# -e allow_restart=true: replicas one at a time, then a switchover, then the
+# old leader. The leader is never restarted directly.
+#
+# Never run from site.yml. NOT exercised against a live cluster in CI:
+# rehearse in the lab first (README, "Day-2 operations").
+# =============================================================================
+- name: Gather facts on every DB node (ordering and sizing need them)
+  hosts: pg_nodes
+  become: true
+  gather_facts: true
+  vars_files:
+    - ../variables.yaml
+  tasks:
+    - name: Nothing to do beyond gathering facts
+      ansible.builtin.meta: noop
+
+- name: Pre-flight - the cluster must be healthy before anything is changed
+  hosts: pg_nodes[0]
+  become: true
+  gather_facts: false
+  vars_files:
+    - ../variables.yaml
+  tasks:
+    - name: Resolve etcd endpoints for the etcd health check
+      ansible.builtin.import_role:
+        name: patroni_config
+        tasks_from: facts
+
+    # A pending restart is the normal state a converge exists to resolve (a previous
+    # run, or a manual edit-config, may have left one), so it must not block the
+    # start. Found by the first live drill (2026-12-10): with the default the
+    # pre-flight refused every "re-run with -e allow_restart=true" follow-up.
+    # Every other health rule still applies.
+    - name: Refuse to proceed unless the cluster is healthy
+      ansible.builtin.include_role:
+        name: pg_cluster_facts
+        tasks_from: assert_healthy
+      vars:
+        day2_allow_pending_restart: true
+
+    - name: Order the nodes - replicas first, leader last
+      ansible.builtin.include_role:
+        name: pg_lifecycle
+        tasks_from: build_order
+
+- name: Converge the local Patroni configuration, one node at a time
+  hosts: day2_order
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  vars_files:
+    - ../variables.yaml
+  tasks:
+    - name: Resolve this node's Patroni facts
+      ansible.builtin.import_role:
+        name: patroni_config
+        tasks_from: facts
+
+    - name: Check the cluster is still healthy before touching this node
+      ansible.builtin.include_role:
+        name: pg_cluster_facts
+        tasks_from: assert_healthy
+      vars:
+        day2_allow_pending_restart: true
+
+    - name: Render, validate and reload - restoring the backup if the result is invalid
+      block:
+        - name: Render the Patroni configuration (backup kept when it changes)
+          ansible.builtin.include_role:
+            name: patroni_config
+            tasks_from: render
+          vars:
+            patroni_config_backup: true
+
+        # The node is RUNNING, so the validator's "port already in use" findings for the
+        # REST API and PostgreSQL are expected; any other finding fails (found live).
+        - name: Validate the new configuration
+          ansible.builtin.include_role:
+            name: patroni_config
+            tasks_from: validate
+
+        - name: Reload Patroni so local settings take effect
+          ansible.builtin.command: "patronictl -c /etc/patroni/patroni.yml reload {{ scope }} {{ node_name }} --force"
+          become_user: postgres
+          when: pc_render_result is changed
+          changed_when: true
+      rescue:
+        - name: Restore the previous configuration
+          ansible.builtin.copy:
+            src: "{{ (pc_render_result | default({})).backup_file }}"
+            dest: /etc/patroni/patroni.yml
+            remote_src: true
+            owner: postgres
+            group: postgres
+            mode: "0600"
+          when: (pc_render_result | default({})).backup_file is defined
+
+        - name: Stop - this node's configuration was rolled back
+          ansible.builtin.fail:
+            msg: >-
+              The rendered Patroni configuration on {{ inventory_hostname }} was invalid or the
+              reload failed; the previous file was restored. Other nodes were not touched.
+
+    - name: Check the cluster is healthy after this node
+      ansible.builtin.include_role:
+        name: pg_cluster_facts
+        tasks_from: assert_healthy
+      vars:
+        day2_allow_pending_restart: true
+
+- name: Converge the dynamic settings in the DCS
+  hosts: pg_nodes[0]
+  become: true
+  gather_facts: false
+  vars_files:
+    - ../variables.yaml
+  tasks:
+    - name: Resolve Patroni facts
+      ansible.builtin.import_role:
+        name: patroni_config
+        tasks_from: facts
+
+    - name: Apply the dynamic settings if the live DCS differs
+      ansible.builtin.import_role:
+        name: patroni_config
+        tasks_from: dcs_apply
+
+    # Found by the first live drill (2026-12-10): Patroni sets a member's
+    # pending_restart flag from its HA loop, up to loop_wait AFTER edit-config
+    # returns. Re-reading immediately said "No pending restarts" while all three
+    # members had one, so allow_restart=true would have restarted nothing.
+    - name: Wait for Patroni to publish pending-restart flags after a DCS change
+      ansible.builtin.pause:
+        seconds: "{{ ((patroni_loop_wait | default(5)) | int) * 2 + 2 }}"
+      when: (pc_dcs_changed | default(false) | bool) and not ansible_check_mode
+
+    - name: Re-read the cluster
+      ansible.builtin.include_role:
+        name: pg_cluster_facts
+
+    - name: Report parameters that need a restart
+      ansible.builtin.debug:
+        msg: >-
+          {{ ('Members with a pending restart: ' ~ (pg_pending_restart | join(', ')) ~
+              '. Re-run with -e allow_restart=true to restart them safely.')
+             if (pg_pending_restart | length) > 0 else 'No pending restarts.' }}
+
+- name: Restart members with pending changes, replicas first and the leader last
+  hosts: day2_order
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  vars_files:
+    - ../variables.yaml
+  tasks:
+    - name: Roll the pending restarts
+      ansible.builtin.include_role:
+        name: pg_lifecycle
+        tasks_from: restart_node_rolling
+      when: allow_restart | default(false) | bool

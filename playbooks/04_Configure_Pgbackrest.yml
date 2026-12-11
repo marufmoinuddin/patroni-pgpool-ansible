@@ -1,0 +1,852 @@
+---
+- name: Configure pgBackRest Server
+  hosts: pg_backrest
+  become: true
+  gather_facts: true
+  vars_files:
+    - ../variables.yaml
+  vars:
+    scope: "{{ patroni_scope }}"
+    pgversion: "{{ pg_version }}"
+    repo_path: "{{ pgbackrest_repo_path }}"
+    data_dir: "{{ '/postgres/data/' ~ pgversion ~ '/' ~ scope if ansible_os_family == 'Debian' else '/var/lib/pgsql/' ~ pgversion ~ '/data/' ~ scope }}"
+    ssh_dir: "{{ '/var/lib/postgresql/.ssh' if ansible_os_family == 'Debian' else '/var/lib/pgsql/.ssh' }}"
+
+  tasks:
+    - name: Gather facts for all pg_nodes
+      ansible.builtin.setup:
+      delegate_to: "{{ item }}"
+      delegate_facts: true
+      loop: "{{ groups['pg_nodes'] }}"
+
+    - name: Initialize pg_nodes
+      ansible.builtin.set_fact:
+        pg_nodes: []
+
+    - name: Get PostgreSQL node hostnames
+      ansible.builtin.set_fact:
+        pg_nodes: "{{ pg_nodes + [{'fqdn': hostvars[item]['ansible_fqdn'] | default(item, true), 'ip': hostvars[item]['ansible_default_ipv4']['address'] | default('unknown',
+          true)}] }}"
+      loop: "{{ groups['pg_nodes'] }}"
+
+    - name: Set the cluster name, server name, and stanza name
+      ansible.builtin.set_fact:
+        cluster_name: "{{ scope }}"
+        srv_name: "{{ inventory_hostname }}"
+        stanza_name: "{{ scope }}"
+
+    # Update hosts file with all node entries
+    - name: Update hosts file with pgBackRest server
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: "^\\s*{{ hostvars[srv_name]['ansible_default_ipv4']['address'] }}\\s+{{ srv_name }}(\\s.*)?$"
+        line: "{{ hostvars[srv_name]['ansible_default_ipv4']['address'] }} {{ srv_name }}"
+        state: present
+
+    # Idempotency (found by the lab re-run, 2026-12-10): a "remove, then add the same
+    # line" pair reported changed twice on every run. The add below already replaces a
+    # line matching the same regexp, so the removal was redundant and is gone.
+    - name: Add PostgreSQL nodes to hosts file
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: "^\\s*{{ item.ip }}\\s+{{ item.fqdn }}(\\s.*)?$"
+        line: "{{ item.ip }} {{ item.fqdn }}"
+        state: present
+      loop: "{{ pg_nodes }}"
+
+    # AUDIT C4: the purge is DESTRUCTIVE and only runs on an explicit
+    # fresh_install. The backup repository (/postgres/pgbackup) is NEVER
+    # deleted by automation - destroying backups must stay a human decision.
+    - name: Purge existing pgBackRest installation (only on explicit fresh_install)
+      ansible.builtin.package:
+        name: percona-pgbackrest
+        state: absent
+      when: fresh_install | default(false) | bool
+      ignore_errors: true
+
+    - name: Remove existing pgBackRest config (only on explicit fresh_install)
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/pgbackrest.conf
+        - /etc/systemd/system/pgbackrest.service
+      when: fresh_install | default(false) | bool
+
+    # Install pgBackRest
+    - name: Install pgBackRest (Debian/Ubuntu)
+      ansible.builtin.apt:
+        name: percona-pgbackrest
+        state: present
+        update_cache: true
+      when: ansible_os_family == "Debian"
+
+    - name: Enable CRB (CodeReady Builder) repo (RHEL/CentOS)
+      ansible.builtin.command: dnf config-manager --set-enabled crb
+      when: ansible_os_family == "RedHat"
+      changed_when: false
+      register: enable_crb
+      ignore_errors: true
+
+    - name: Install EPEL repo (provides libssh2 on RHEL/CentOS 9)
+      ansible.builtin.dnf:
+        name: epel-release
+        state: present
+        disable_gpg_check: true
+      when: ansible_os_family == "RedHat"
+
+    - name: Install libssh2 dependency (RHEL/CentOS)
+      ansible.builtin.dnf:
+        name: libssh2
+        state: present
+        disable_gpg_check: true
+      when: ansible_os_family == "RedHat"
+
+    - name: Refresh dnf cache after enabling repos (RHEL/CentOS)
+      ansible.builtin.dnf:
+        update_cache: true
+      when: ansible_os_family == "RedHat"
+
+    - name: Install pgBackRest (RHEL/CentOS)
+      ansible.builtin.dnf:
+        name: percona-pgbackrest
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    # Create pgBackRest repository directory
+    - name: Create pgBackRest repository directory
+      ansible.builtin.file:
+        path: "{{ repo_path }}"
+        state: directory
+        mode: "0750"
+        owner: postgres
+        group: postgres
+
+    # Telco-grade Phase 6: async archiving keeps WAL pushes off the commit
+    # path. The spool is also where archive-get queues on the repo side.
+    - name: Create pgBackRest async-archiving spool directory
+      ansible.builtin.file:
+        path: "{{ pgbackrest_spool_path | default('/var/spool/pgbackrest') }}"
+        state: directory
+        mode: "0750"
+        owner: postgres
+        group: postgres
+
+    # Create pgBackRest configuration file
+    - name: Create pgBackRest configuration file
+      ansible.builtin.copy:
+        dest: /etc/pgbackrest.conf
+        content: |
+          [global]
+
+          # Repository configuration
+          repo1-path={{ repo_path }}
+          # Telco-grade Phase 6: 2+ fulls retained (was 1) so a bad full never
+          # leaves you without a restore point.
+          repo1-retention-full={{ pgbackrest_retention_full | default(2) }}
+          repo1-retention-diff={{ pgbackrest_retention_diff | default(7) }}
+          repo1-retention-archive-type=full
+          {% if pgbackrest_cipher_type | default('') | length > 0 %}
+          # Encryption at rest (key material comes from Vault - never commit it)
+          repo1-cipher-type={{ pgbackrest_cipher_type }}
+          repo1-cipher-pass={{ pgbackrest_cipher_pass }}
+          {% endif %}
+          {% if pgbackrest_repo2_enabled | default(false) | bool %}
+          # Offsite S3-compatible repository (Telco-grade Phase 6)
+          repo2-type=s3
+          repo2-s3-endpoint={{ pgbackrest_repo2_s3_endpoint }}
+          repo2-s3-bucket={{ pgbackrest_repo2_s3_bucket }}
+          repo2-s3-region={{ pgbackrest_repo2_s3_region | default('us-east-1') }}
+          repo2-retention-full={{ pgbackrest_repo2_retention_full | default(4) }}
+          {% if pgbackrest_cipher_type | default('') | length > 0 %}
+          repo2-cipher-type={{ pgbackrest_cipher_type }}
+          repo2-cipher-pass={{ pgbackrest_cipher_pass }}
+          {% endif %}
+          {% endif %}
+
+          # Server options
+          process-max={{ sz_pgbr_process_max | default(8) }}
+          log-level-console=info
+          log-level-file=info
+          start-fast=y
+          delta=y
+          backup-standby=y
+          # Bound protocol reads so a hung client session fails fast.
+          protocol-timeout=30
+          {% if pgbackrest_archive_async | default(true) | bool %}
+          # Async archiving: WAL pushes stay off the database commit path.
+          # WARNING: once archive-push-queue-max is hit pgBackRest DROPS WAL,
+          # which opens a PITR gap - alert on the queue size well before.
+          archive-async=y
+          spool-path={{ pgbackrest_spool_path | default('/var/spool/pgbackrest') }}
+          archive-push-queue-max={{ pgbackrest_archive_push_queue_max | default('200GB') }}
+          {% endif %}
+
+          [{{ stanza_name }}]
+          {% for node in pg_nodes %}
+          pg{{ loop.index }}-host={{ node.fqdn }}
+          pg{{ loop.index }}-host-user=postgres
+          pg{{ loop.index }}-port=5432
+          pg{{ loop.index }}-path={{ data_dir }}
+          pg{{ loop.index }}-socket-path=/var/run/postgresql
+          {% endfor %}
+        owner: postgres
+        group: postgres
+        mode: "0640"
+      no_log: "{{ (pgbackrest_cipher_pass | default('')) | length > 0 }}"
+
+    # Set up SSH key-based authentication
+    - name: Create SSH directory for postgres user
+      ansible.builtin.file:
+        path: "{{ ssh_dir }}"
+        state: directory
+        mode: "0700"
+        owner: postgres
+        group: postgres
+
+    # Fixed SSH key generation approach
+    - name: Generate SSH key pair for pgBackRest server
+      ansible.builtin.shell: |
+        sudo -u postgres ssh-keygen -t rsa -b 4096 -f {{ ssh_dir }}/id_rsa -N ""
+      args:
+        creates: "{{ ssh_dir }}/id_rsa"
+
+    - name: Fix SSH key permissions
+      ansible.builtin.file:
+        path: "{{ ssh_dir }}/{{ item }}"
+        owner: postgres
+        group: postgres
+        mode: "0600" # Private key permission
+      loop:
+        - id_rsa
+        - id_rsa.pub
+      become: true
+
+    - name: Get pgBackRest server public key
+      ansible.builtin.command: cat {{ ssh_dir }}/id_rsa.pub
+      register: pgbackrest_pubkey
+      changed_when: false
+
+    # (The pgBackRest configuration file is created earlier in this play, right
+    # after the repository and spool directories, so the async-archiving spool
+    # exists before the config references it.)
+
+    # The pgBackRest server TLS daemon is NOT used by this stack: archiving is SSH-based
+    # (repo1-host on pg nodes, pg1-host..pgN-host on the backrest node). No unit file is
+    # shipped (the top-of-play purge removes any stale one); masking the unit guarantees
+    # it can never start, never shows as failed on monitoring, and stays that way on
+    # re-runs regardless of any future unit file appearing.
+    # NOTE (2026-08-12, Debian-family deploy): the RHEL package ships a real
+    # /usr/lib/systemd/system/pgbackrest.service (mask works), but the Debian
+    # percona-pgbackrest package ships NO unit at all — `systemd: masked: true`
+    # then fails with "Could not find the requested service pgbackrest".
+    # Guard the mask on the unit file existing; absence means it can never start.
+    - name: Check for pgBackRest server unit file (RHEL ships one, Debian does not)
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /etc/systemd/system/pgbackrest.service
+        - /usr/lib/systemd/system/pgbackrest.service
+        - /lib/systemd/system/pgbackrest.service
+      register: pgbackrest_unit_files
+
+    - name: Mask unused pgBackRest server daemon (only if a unit file exists)
+      ansible.builtin.systemd:
+        name: pgbackrest
+        enabled: false
+        state: stopped
+        masked: true
+      when: pgbackrest_unit_files.results | selectattr('stat.exists', 'equalto', true) | list | length > 0
+
+    # Clear any historical failure state from pre-mask runs (upgrade path) so
+    # monitoring sees only "masked", never "failed". Debian ships no unit at
+    # all, so reset-failed on it errors "Unit pgbackrest.service not loaded" —
+    # only run this where a unit file exists.
+    - name: Clear historical pgBackRest failure state
+      ansible.builtin.command: systemctl reset-failed pgbackrest.service
+      failed_when: false
+      register: pgrst
+      changed_when: pgrst.rc != 0
+      when: pgbackrest_unit_files.results | selectattr('stat.exists', 'equalto', true) | list | length > 0
+
+- name: Configure PostgreSQL nodes for pgBackRest
+  hosts: pg_nodes
+  become: true
+  vars_files:
+    - ../variables.yaml
+  vars:
+    scope: "{{ patroni_scope }}"
+    pgversion: "{{ pg_version }}"
+    data_dir: "{{ '/postgres/data/' ~ pgversion ~ '/' ~ scope if ansible_os_family == 'Debian' else '/var/lib/pgsql/' ~ pgversion ~ '/data/' ~ scope }}"
+    ssh_dir: "{{ '/var/lib/postgresql/.ssh' if ansible_os_family == 'Debian' else '/var/lib/pgsql/.ssh' }}"
+
+  tasks:
+    - name: Get pgBackRest node IP and hostname
+      ansible.builtin.set_fact:
+        backrest_node: "{{ groups['pg_backrest'][0] }}"
+        backrest_ip: "{{ hostvars[groups['pg_backrest'][0]]['ansible_default_ipv4']['address'] }}"
+
+    # Update hosts file entries
+    # Drop only a STALE entry (same name, different IP); a correct one is left alone.
+    - name: Remove stale pgBackRest entries
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: "^\\s*(?!{{ backrest_ip | regex_escape }}\\s)\\S+\\s+{{ backrest_node }}(\\s.*)?$"
+        state: absent
+
+    - name: Add pgBackRest node to hosts file
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: "^\\s*{{ backrest_ip }}\\s+{{ backrest_node }}(\\s.*)?$"
+        line: "{{ backrest_ip }} {{ backrest_node }}"
+        state: present
+
+    - name: Add all PostgreSQL nodes to hosts file
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: "^\\s*{{ hostvars[item]['ansible_default_ipv4']['address'] }}\\s+{{ hostvars[item]['ansible_fqdn'] }}(\\s.*)?$"
+        line: "{{ hostvars[item]['ansible_default_ipv4']['address'] }} {{ hostvars[item]['ansible_fqdn'] }}"
+        state: present
+      loop: "{{ groups['pg_nodes'] }}"
+
+    # AUDIT C4: the purge is DESTRUCTIVE and only runs on an explicit
+    # fresh_install. The backup repository (/postgres/pgbackup) is NEVER
+    # deleted by automation - destroying backups must stay a human decision.
+    - name: Purge existing pgBackRest installation (only on explicit fresh_install)
+      ansible.builtin.package:
+        name: percona-pgbackrest
+        state: absent
+      when: fresh_install | default(false) | bool
+      ignore_errors: true
+
+    - name: Remove existing pgBackRest config (only on explicit fresh_install)
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/pgbackrest.conf
+        - /etc/systemd/system/pgbackrest.service
+      when: fresh_install | default(false) | bool
+
+    # Install pgBackRest
+    - name: Install pgBackRest (Debian/Ubuntu)
+      ansible.builtin.apt:
+        name: percona-pgbackrest
+        state: present
+        update_cache: true
+      when: ansible_os_family == "Debian"
+
+    - name: Enable CRB (CodeReady Builder) repo (RHEL/CentOS, pg_nodes)
+      ansible.builtin.command: dnf config-manager --set-enabled crb
+      when: ansible_os_family == "RedHat"
+      changed_when: false
+      register: enable_crb
+      ignore_errors: true
+
+    - name: Install EPEL repo (provides libssh2 on RHEL/CentOS 9, pg_nodes)
+      ansible.builtin.dnf:
+        name: epel-release
+        state: present
+        disable_gpg_check: true
+      when: ansible_os_family == "RedHat"
+
+    - name: Install libssh2 dependency (RHEL/CentOS, pg_nodes)
+      ansible.builtin.dnf:
+        name: libssh2
+        state: present
+        disable_gpg_check: true
+      when: ansible_os_family == "RedHat"
+
+    - name: Refresh dnf cache after enabling repos (RHEL/CentOS, pg_nodes)
+      ansible.builtin.dnf:
+        update_cache: true
+      when: ansible_os_family == "RedHat"
+
+    - name: Install pgBackRest (RHEL/CentOS)
+      ansible.builtin.dnf:
+        name: percona-pgbackrest
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    # Set up SSH directory and authorized_keys for postgres user
+    - name: Create SSH directory for postgres user
+      ansible.builtin.file:
+        path: "{{ ssh_dir }}"
+        state: directory
+        mode: "0700"
+        owner: postgres
+        group: postgres
+
+    - name: Create authorized_keys file
+      ansible.builtin.file:
+        path: "{{ ssh_dir }}/authorized_keys"
+        state: touch
+        # preserve the times, or "touch" reports changed on every run
+        modification_time: preserve
+        access_time: preserve
+        mode: "0600"
+        owner: postgres
+        group: postgres
+
+    - name: Get pgBackRest server public key
+      ansible.builtin.command: cat {{ ssh_dir }}/id_rsa.pub
+      register: pgbackrest_pubkey
+      delegate_to: "{{ groups['pg_backrest'][0] }}"
+      changed_when: false
+
+    - name: Add pgBackRest server public key to authorized_keys
+      ansible.builtin.lineinfile:
+        path: "{{ ssh_dir }}/authorized_keys"
+        line: "{{ pgbackrest_pubkey.stdout }}"
+        state: present
+
+    # Telco-grade Phase 6: async archiving spool on the archive-push side.
+    - name: Create pgBackRest async-archiving spool directory
+      ansible.builtin.file:
+        path: "{{ pgbackrest_spool_path | default('/var/spool/pgbackrest') }}"
+        state: directory
+        mode: "0750"
+        owner: postgres
+        group: postgres
+
+    # Create pgBackRest configuration
+    - name: Create pgBackRest configuration file
+      ansible.builtin.copy:
+        dest: /etc/pgbackrest.conf
+        content: |
+          [global]
+          repo1-host={{ groups['pg_backrest'][0] }}
+          repo1-host-user=postgres
+          {% if pgbackrest_cipher_type | default('') | length > 0 %}
+          # Encryption at rest (key material comes from Vault - never commit it)
+          repo1-cipher-type={{ pgbackrest_cipher_type }}
+          repo1-cipher-pass={{ pgbackrest_cipher_pass }}
+          {% endif %}
+
+          # General options
+          process-max={{ sz_pgbr_process_max | default(8) }}
+          log-level-console=info
+          log-level-file=debug
+          # Bound protocol reads so a hung/half-dead SSH session fails fast
+          # instead of blocking restore_command (and promotion) for ~31min.
+          protocol-timeout=30
+          {% if pgbackrest_archive_async | default(true) | bool %}
+          # Telco-grade Phase 6: async archiving - WAL pushes stay off the
+          # database commit path. WARNING: once archive-push-queue-max is hit
+          # pgBackRest DROPS WAL (PITR gap) - alert on the queue size early.
+          archive-async=y
+          spool-path={{ pgbackrest_spool_path | default('/var/spool/pgbackrest') }}
+          archive-push-queue-max={{ pgbackrest_archive_push_queue_max | default('200GB') }}
+          {% endif %}
+
+          [{{ scope }}]
+          pg1-path={{ data_dir }}
+        owner: postgres
+        group: postgres
+        mode: "0640"
+      no_log: "{{ (pgbackrest_cipher_pass | default('')) | length > 0 }}"
+
+    # The pgBackRest server TLS daemon is NOT used by this stack: archiving is SSH-based
+    # (repo1-host on pg nodes, pg1-host..pgN-host on the backrest node). No unit file is
+    # shipped (the top-of-play purge removes any stale one); masking the unit guarantees
+    # it can never start, never shows as failed on monitoring, and stays that way on
+    # re-runs regardless of any future unit file appearing.
+    # NOTE (2026-08-12, Debian-family deploy): the RHEL package ships a real
+    # /usr/lib/systemd/system/pgbackrest.service (mask works), but the Debian
+    # percona-pgbackrest package ships NO unit at all — `systemd: masked: true`
+    # then fails with "Could not find the requested service pgbackrest".
+    # Guard the mask on the unit file existing; absence means it can never start.
+    - name: Check for pgBackRest server unit file (RHEL ships one, Debian does not)
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /etc/systemd/system/pgbackrest.service
+        - /usr/lib/systemd/system/pgbackrest.service
+        - /lib/systemd/system/pgbackrest.service
+      register: pgbackrest_unit_files
+
+    - name: Mask unused pgBackRest server daemon (only if a unit file exists)
+      ansible.builtin.systemd:
+        name: pgbackrest
+        enabled: false
+        state: stopped
+        masked: true
+      when: pgbackrest_unit_files.results | selectattr('stat.exists', 'equalto', true) | list | length > 0
+
+    # Clear any historical failure state from pre-mask runs (upgrade path) so
+    # monitoring sees only "masked", never "failed". Debian ships no unit at
+    # all, so reset-failed on it errors "Unit pgbackrest.service not loaded" —
+    # only run this where a unit file exists.
+    - name: Clear historical pgBackRest failure state
+      ansible.builtin.command: systemctl reset-failed pgbackrest.service
+      failed_when: false
+      register: pgrst
+      changed_when: pgrst.rc != 0
+      when: pgbackrest_unit_files.results | selectattr('stat.exists', 'equalto', true) | list | length > 0
+
+    # Set up SSH known_hosts to prevent interactive prompts
+    - name: Add pgBackRest host to known_hosts
+      ansible.builtin.shell: |
+        sudo -u postgres ssh-keyscan -t rsa {{ groups['pg_backrest'][0] }} >> {{ ssh_dir }}/known_hosts
+      args:
+        creates: "{{ ssh_dir }}/known_hosts"
+
+    - name: Ensure known_hosts has proper permissions
+      ansible.builtin.file:
+        path: "{{ ssh_dir }}/known_hosts"
+        owner: postgres
+        group: postgres
+        mode: "0600"
+
+- name: Update Patroni Configuration for pgBackRest
+  hosts: pg_nodes[0]
+  become: true
+  vars_files:
+    - ../variables.yaml
+  vars:
+    scope: "{{ patroni_scope }}"
+    pgversion: "{{ pg_version }}"
+    patroni_config_file: /etc/patroni/patroni.yml
+    data_dir: "{{ '/postgres/data/' ~ pgversion ~ '/' ~ scope if ansible_os_family == 'Debian' else '/var/lib/pgsql/' ~ pgversion ~ '/data/' ~ scope }}"
+
+  tasks:
+    # Aligned with playbooks/03_Configure_Patroni.yml, which ships archive_mode: "off" as
+    # the no-pgBackRest default. Running this play re-enables archiving and swaps
+    # the commands for pgbackrest archive-push/archive-get (archive_command under
+    # postgresql.parameters, restore_command under postgresql.recovery_conf).
+    # AUDIT M2: these used ignore_errors, so a failed archive enablement
+    # (no archiving, no error surfaced) or a failed restart passed silently.
+    # Idempotency AND safety (found by the lab re-run, 2026-12-10): this used to run
+    # `edit-config` and then `patronictl restart <scope> --force` on EVERY run, so a
+    # plain re-run of 04 restarted the whole cluster at once. Now it compares the
+    # live DCS first, applies only a real difference, and restarts only when
+    # archive_mode was not already on (the one setting here that needs a restart).
+    # Day-2 changes to these settings belong to playbooks/11 (rolling), not here.
+    - name: Read the live DCS configuration
+      ansible.builtin.command: patronictl -c {{ patroni_config_file }} show-config
+      register: bp_live_config
+      changed_when: false
+
+    - name: Work out whether archiving needs to be enabled
+      ansible.builtin.set_fact:
+        bp_want_archive_command: "pgbackrest --stanza={{ scope }} archive-push {{ data_dir }}/pg_wal/%f"
+        bp_want_restore_command: "timeout 60 pgbackrest --config=/etc/pgbackrest.conf --stanza={{ scope }} archive-get %f %p"
+        bp_live_params: "{{ ((bp_live_config.stdout | from_yaml).postgresql | default({})).parameters | default({}) }}"
+        bp_live_restore_command: >-
+          {{ (((bp_live_config.stdout | from_yaml).postgresql | default({})).recovery_conf | default({})).restore_command | default('') }}
+
+    - name: Decide what to apply
+      ansible.builtin.set_fact:
+        # YAML 1.1 reads an unquoted `on` as true, so compare the string form.
+        bp_archiving_was_on: "{{ (bp_live_params.archive_mode | default('off') | string | lower) in ['on', 'true'] }}"
+        bp_archive_needs_apply: >-
+          {{ (bp_live_params.archive_mode | default('off') | string | lower) not in ['on', 'true']
+             or (bp_live_params.archive_command | default('')) != bp_want_archive_command
+             or (bp_live_restore_command | trim) != bp_want_restore_command }}
+
+    - name: Update Patroni configuration for pgBackRest archiving
+      ansible.builtin.command: >
+        patronictl -c {{ patroni_config_file }} edit-config
+        -s postgresql.parameters.archive_mode=on
+        -s postgresql.parameters.archive_command="{{ bp_want_archive_command }}"
+        -s postgresql.recovery_conf.restore_command="{{ bp_want_restore_command }}"
+        --force
+      when: bp_archive_needs_apply | bool
+
+    # archive_mode off -> on needs a restart; archive_command / restore_command only a reload.
+    - name: Restart Patroni service to apply changes
+      ansible.builtin.command: patronictl -c {{ patroni_config_file }} restart {{ scope }} --force
+      when: not (bp_archiving_was_on | bool)
+
+    - name: Verify archiving is enabled after the restart
+      ansible.builtin.shell: |
+        su - postgres -c "psql -p 5432 -qAt -c 'SHOW archive_mode; SHOW archive_command;'" 2>/dev/null || true
+      register: archive_check
+      changed_when: false
+      until: "'on' in archive_check.stdout and 'pgbackrest' in archive_check.stdout"
+      retries: 6
+      delay: 10
+
+- name: Set up SSH Authentication Between PostgreSQL Nodes and pgBackRest Server
+  hosts: pg_nodes
+  become: true
+  vars_files:
+    - ../variables.yaml
+  vars:
+    ssh_dir: "{{ '/var/lib/postgresql/.ssh' if ansible_os_family == 'Debian' else '/var/lib/pgsql/.ssh' }}"
+  tasks:
+    # Fixed SSH key generation approach for PostgreSQL nodes
+    - name: Generate SSH key pair for PostgreSQL nodes
+      ansible.builtin.shell: |
+        if [ ! -f {{ ssh_dir }}/id_rsa ]; then
+          sudo -u postgres ssh-keygen -t rsa -b 4096 -f {{ ssh_dir }}/id_rsa -N ""
+        fi
+      args:
+        creates: "{{ ssh_dir }}/id_rsa"
+
+    - name: Fix SSH key permissions
+      ansible.builtin.file:
+        path: "{{ ssh_dir }}/{{ item }}"
+        owner: postgres
+        group: postgres
+        mode: "0600"
+      loop:
+        - id_rsa
+        - id_rsa.pub
+
+    - name: Get PostgreSQL node public key
+      ansible.builtin.command: cat {{ ssh_dir }}/id_rsa.pub
+      register: pg_node_pubkey
+      changed_when: false
+
+    # Same race-guard as in the pg_nodes play: add all keys in ONE delegated
+    # run_once task instead of per-node parallel writes to the shared file.
+    - name: Add ALL PostgreSQL node public keys to pgBackRest server authorized_keys
+      ansible.posix.authorized_key:
+        user: postgres
+        key: "{{ hostvars[item]['pg_node_pubkey'].stdout }}"
+        state: present
+      delegate_to: "{{ groups['pg_backrest'][0] }}"
+      run_once: true
+      loop: "{{ groups['pg_nodes'] }}"
+
+    # Set up SSH known_hosts to prevent interactive prompts for each pg_node to backrest server
+    - name: Add pgBackRest host to known_hosts
+      ansible.builtin.shell: |
+        sudo -u postgres ssh-keyscan -t rsa,ecdsa,ed25519 {{ groups['pg_backrest'][0] }} >> {{ ssh_dir }}/known_hosts
+      changed_when: false
+
+    # Same host-key-prompt fix as the pgBackRest node: pgBackRest's internal ssh
+    # has no StrictHostKeyChecking control; accept-new prevents a hang when the
+    # repo host's key is unknown/changed. Also bound the connection so a
+    # half-dead/wedged pgBackRest host fails fast instead of blocking
+    # restore_command (and therefore promotion) indefinitely.
+    - name: Add ssh config for postgres user (bounded pgBackRest connection)
+      ansible.builtin.copy:
+        dest: "{{ ssh_dir }}/config"
+        content: |
+          Host {{ groups['pg_backrest'][0] }}
+              HostName {{ groups['pg_backrest'][0] }}
+              ConnectTimeout 10
+              ServerAliveInterval 10
+              ServerAliveCountMax 3
+              BatchMode yes
+              StrictHostKeyChecking accept-new
+              UserKnownHostsFile ~/.ssh/known_hosts
+
+          Host *
+              StrictHostKeyChecking accept-new
+              UserKnownHostsFile ~/.ssh/known_hosts
+        owner: postgres
+        group: postgres
+        mode: "0600"
+
+    - name: Ensure known_hosts has proper permissions
+      ansible.builtin.file:
+        path: "{{ ssh_dir }}/known_hosts"
+        owner: postgres
+        group: postgres
+        mode: "0600"
+
+    # RHEL/CentOS: SELinux blocks sshd from reading authorized_keys with wrong context.
+    # The .ssh dir created via Ansible gets postgresql_db_t; relabel to ssh_home_t.
+    - name: Relabel .ssh directory for SELinux (RHEL/CentOS)
+      ansible.builtin.command: restorecon -Rv {{ ssh_dir }}
+      changed_when: false
+      when: ansible_os_family == "RedHat"
+
+- name: Now start stanza creation
+  hosts: pg_backrest
+  become: true
+  vars_files:
+    - ../variables.yaml
+  vars:
+    scope: "{{ patroni_scope }}"
+    ssh_dir: "{{ '/var/lib/postgresql/.ssh' if ansible_os_family == 'Debian' else '/var/lib/pgsql/.ssh' }}"
+  tasks:
+    # pgBackRest connects OUT to each DB node; add all pg_node host keys to its known_hosts.
+    # Use the .home.local fqdns from pg_nodes (matches pgbackrest.conf pgN-host values).
+    # NOTE: must NOT use `creates:` here -- with a loop, the first item creates the file
+    # and all subsequent items skip, leaving db2/db3 keys out of known_hosts.
+    - name: Add all PostgreSQL node hosts to pgBackRest known_hosts
+      ansible.builtin.shell: |
+        sudo -u postgres ssh-keyscan -t rsa,ecdsa,ed25519 {{ item }} >> {{ ssh_dir }}/known_hosts
+      loop: "{{ pg_nodes | map(attribute='fqdn') | list }}"
+      changed_when: false
+
+    # pgBackRest's internal ssh passes -o PasswordAuthentication=no but NOT
+    # StrictHostKeyChecking. On fresh/rebuilt VMs the host key is unknown and ssh
+    # blocks waiting for a host-key prompt that never comes under ansible's
+    # non-interactive shell. accept-new makes it trust unknown keys silently.
+    # Also bound the connection so a half-dead pg node fails fast instead of
+    # hanging backups indefinitely.
+    - name: Add ssh config for postgres user (bounded pg node connections)
+      ansible.builtin.copy:
+        dest: "{{ ssh_dir }}/config"
+        content: |
+          Host *
+              ConnectTimeout 10
+              ServerAliveInterval 10
+              ServerAliveCountMax 3
+              BatchMode yes
+              StrictHostKeyChecking accept-new
+              UserKnownHostsFile ~/.ssh/known_hosts
+        owner: postgres
+        group: postgres
+        mode: "0600"
+
+    - name: Ensure known_hosts has proper permissions (pgBackRest node)
+      ansible.builtin.file:
+        path: "{{ ssh_dir }}/known_hosts"
+        owner: postgres
+        group: postgres
+        mode: "0600"
+
+    # RHEL/CentOS: relabel pgBackRest node's .ssh dir for SELinux
+    - name: Relabel .ssh directory for SELinux (pgBackRest node, RHEL/CentOS)
+      ansible.builtin.command: restorecon -Rv {{ ssh_dir }}
+      changed_when: false
+      when: ansible_os_family == "RedHat"
+
+    # After a MAJOR upgrade (playbook 17) the stanza still describes the old
+    # database: stanza-create then fails with rc 28 ("backup and archive info
+    # files exist but do not match the database") and every backup and WAL push
+    # fails until `stanza-upgrade` runs. This playbook only logged that failure
+    # (ignore_errors) and stayed green. stanza-upgrade is a no-op when the stanza
+    # is current ("already up to date") and fails harmlessly when there is no
+    # stanza yet, so a fresh build falls through to stanza-create. Found by the
+    # major-upgrade drill.
+    - name: Upgrade the pgBackRest stanza if the cluster was upgraded to a new major
+      ansible.builtin.command: sudo -iu postgres pgbackrest --stanza={{ scope }} stanza-upgrade
+      register: bp_stanza_upgrade
+      changed_when: bp_stanza_upgrade.rc == 0 and 'already up to date' not in bp_stanza_upgrade.stdout
+      failed_when: false
+      timeout: 120
+
+    - name: Create pgBackRest stanza
+      ansible.builtin.command: sudo -iu postgres pgbackrest --stanza={{ scope }} stanza-create
+      register: bp_stanza_create
+      changed_when: "'completed successfully' in bp_stanza_create.stdout and 'already exists' not in bp_stanza_create.stdout"
+      timeout: 120
+
+    # State, not habit: a full backup only when the repository has none for the
+    # CURRENT database version (a new stanza, or a stanza just upgraded - the old
+    # version's backups cannot restore the new one). It used to run a full backup
+    # on every re-run of this playbook and ignore its failure.
+    - name: Check whether the repository has a backup of the current database
+      ansible.builtin.shell: |
+        set -o pipefail
+        sudo -iu postgres pgbackrest --stanza={{ scope }} info --output=json | python3 -c '
+        import json, sys
+        d = json.load(sys.stdin)[0]
+        cur = d["db"][-1]["id"] if d.get("db") else None
+        sys.exit(0 if any(b["database"]["id"] == cur for b in d.get("backup", [])) else 1)'
+      args:
+        executable: /bin/bash
+      register: bp_has_backup
+      changed_when: false
+      failed_when: false
+
+    - name: Take a full backup (none exists for the current database)
+      ansible.builtin.command: sudo -iu postgres pgbackrest --stanza={{ scope }} --type=full backup
+      when: bp_has_backup.rc != 0
+      changed_when: true
+      timeout: 600
+
+    # Telco-grade Phase 6: verify the archive chain end to end after every
+    # configuration change (checks that WAL in the repo is complete). Retried
+    # because the first archive-push after a restart can lag; fails the play if it
+    # never passes - a green run must mean backups work.
+    - name: Check pgBackRest stanza and archive chain
+      ansible.builtin.command: sudo -iu postgres pgbackrest --stanza={{ scope }} check
+      register: bp_check
+      until: bp_check.rc == 0
+      retries: 6
+      delay: 10
+      changed_when: false
+      timeout: 300
+
+    # ============================================================
+    # AUDIT H10: backups were one-shot with ignore_errors and no
+    # schedule - a corrupted sole full backup meant no restore point.
+    # Deploy systemd timers: weekly full, daily differential, weekly
+    # archive-chain check. Persistent=true catches up after downtime.
+    # ============================================================
+    - name: Deploy pgBackRest backup service units
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item }}"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=pgBackRest {{ item.split('-')[1] | capitalize }} backup ({{ scope }})
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=oneshot
+          User=postgres
+          ExecStart=/usr/bin/pgbackrest --stanza={{ scope }} --type={{ 'full' if 'full' in item else 'diff' }} backup
+          Nice=10
+          IOSchedulingClass=best-effort
+          IOSchedulingPriority=7
+      loop:
+        - pgbackrest-full.service
+        - pgbackrest-diff.service
+
+    - name: Deploy pgBackRest backup timers
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Schedule pgBackRest {{ item.type }} backups ({{ scope }})
+
+          [Timer]
+          OnCalendar={{ item.calendar }}
+          Persistent=true
+          RandomizedDelaySec=600
+
+          [Install]
+          WantedBy=timers.target
+      loop:
+        - { name: pgbackrest-full.timer, type: full, calendar: "{{ pgbackrest_full_backup_calendar | default('Sun *-*-* 02:00:00') }}" }
+        - { name: pgbackrest-diff.timer, type: diff, calendar: "{{ pgbackrest_diff_backup_calendar | default('*-*-* 02:30:00') }}" }
+
+    - name: Deploy the weekly pgBackRest archive-chain check timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pgbackrest-check.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=pgBackRest archive-chain check ({{ scope }})
+
+          [Service]
+          Type=oneshot
+          User=postgres
+          ExecStart=/usr/bin/pgbackrest --stanza={{ scope }} check
+
+    - name: Deploy the pgBackRest check timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pgbackrest-check.timer
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Schedule the pgBackRest archive-chain check
+
+          [Timer]
+          OnCalendar={{ pgbackrest_check_calendar | default('Mon *-*-* 03:00:00') }}
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: Enable and start the pgBackRest timers
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+        daemon_reload: true
+      loop:
+        - pgbackrest-full.timer
+        - pgbackrest-diff.timer
+        - pgbackrest-check.timer

@@ -1,0 +1,13 @@
+---
+# Retry budget for "wait until the node serves its role": 36 x 5 s = 3 min.
+day2_ready_retries: 36
+day2_ready_delay: 5
+# patronictl is run as postgres with the node's own config.
+day2_patronictl: "patronictl -c /etc/patroni/patroni.yml"
+# Mirrors of roles/pg_cluster_facts/defaults/main.yml. Role defaults are NOT visible
+# across roles, and node_ready.yml / switchover_away.yml use these: the first live drill
+# of playbook 10 (2026-12-10) failed closed with "'day2_rest_scheme' is undefined"
+# after restarting one replica. tests/day2_selftest.yml fails if the two copies diverge
+# or a variable used here is defined in neither.
+day2_max_lag_bytes: 16777216
+day2_rest_scheme: "{{ 'https' if (patroni_restapi_tls | default(false) | bool) else 'http' }}"

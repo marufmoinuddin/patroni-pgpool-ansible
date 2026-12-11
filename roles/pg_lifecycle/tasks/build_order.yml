@@ -1,0 +1,43 @@
+---
+# Builds the in-memory group `day2_order`: replicas first, the leader LAST, so a
+# serial: 1 play never touches the primary before the replicas are done and
+# the leader is moved away (switchover_away.yml) only at its turn.
+#
+# Run on ONE DB node after pg_cluster_facts has populated pg_leader /
+# pg_replicas. Patroni member names equal ansible_hostname (patroni.yml
+# `name:`), so the inventory host is found through hostvars facts.
+- name: Map Patroni member names to inventory hosts
+  ansible.builtin.set_fact:
+    day2_member_to_host: >-
+      {{ dict(groups['pg_nodes'] | map('extract', hostvars, 'ansible_hostname') | zip(groups['pg_nodes'])) }}
+  run_once: true
+
+- name: Fail if a Patroni member has no inventory host
+  ansible.builtin.assert:
+    that:
+      - item in day2_member_to_host
+    fail_msg: >-
+      Patroni member '{{ item }}' does not match any pg_nodes ansible_hostname
+      ({{ day2_member_to_host.keys() | list }}). Gather facts on all DB nodes first.
+  loop: "{{ pg_replicas + [pg_leader] }}"
+  run_once: true
+
+- name: Add replicas, then the leader, to the ordered group
+  ansible.builtin.add_host:
+    name: "{{ day2_member_to_host[item] }}"
+    groups: day2_order
+  loop: "{{ pg_replicas + [pg_leader] }}"
+  changed_when: false
+  run_once: true
+
+# The replicas alone, for plays that must skip the leader. Do not slice
+# `day2_order[:-1]` in a `hosts:` pattern: Ansible patterns do not honour a
+# negative end index, the play matched NO hosts and silently skipped every
+# replica of a major upgrade (found by the live drill, 2026-12-11).
+- name: Add the replicas to their own group
+  ansible.builtin.add_host:
+    name: "{{ day2_member_to_host[item] }}"
+    groups: day2_replicas
+  loop: "{{ pg_replicas }}"
+  changed_when: false
+  run_once: true

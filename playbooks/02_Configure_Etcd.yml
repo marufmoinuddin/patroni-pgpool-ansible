@@ -51,7 +51,7 @@
         msg: >-
           etcd_tls is enabled but certificate files are missing.
           Provision the internal CA and server/peer certificates first
-          (see docs/telco-grade-improvement-plan.md, Phase 1).
+          (telco-grade plan, Phase 1).
       when: >
         (etcd_tls | default(false) | bool)
         and (etcd_tls_files.results | selectattr('stat.exists', 'equalto', false) | list | length > 0)
@@ -122,9 +122,97 @@
         path: "{{ etcd_data_dir }}/member"
       register: etcd_member_stat
 
+    # Idempotency (found by the lab re-run, 2026-12-10): the flag is "new" on the first
+    # run and "existing" once the member dir exists, so the unit file was rewritten
+    # once on the first re-run. etcd ignores the flag after bootstrap, so keep whatever
+    # the unit already says instead of flipping it.
+    - name: Read the existing etcd unit, if any
+      ansible.builtin.slurp:
+        src: /etc/systemd/system/etcd.service
+      register: etcd_unit_slurp
+      failed_when: false
+
+    - name: Extract the initial-cluster-state flag from the existing unit
+      ansible.builtin.set_fact:
+        etcd_unit_state_flag: >-
+          {{ (etcd_unit_slurp.content | default('') | b64decode
+              | regex_findall('--initial-cluster-state (new|existing)')) | first | default('') }}
+
     - name: Set ETCD initial cluster state (new on fresh bootstrap, existing on re-run/reboot)
       ansible.builtin.set_fact:
-        etcd_initial_cluster_state: "{{ 'existing' if etcd_member_stat.stat.exists else 'new' }}"
+        # etcd_initial_cluster_state_override: a REPLACEMENT member has an empty data
+        # directory but must join the running cluster ('existing' after
+        # `etcdctl member add`); without the override a fresh dir means 'new'
+        # and the node would try to bootstrap its own cluster. Set by
+        # playbooks/14_Replace_DB_Node.yml and 15_Replace_Etcd_Member.yml.
+        # The unit's own flag is reused ONLY while the member dir exists; after an
+        # etcd_force_reset (dir gone) the answer is 'new' again, never a stale 'existing'.
+        etcd_initial_cluster_state: >-
+          {{ etcd_initial_cluster_state_override
+             | default(
+                 etcd_unit_state_flag
+                 if (etcd_member_stat.stat.exists and etcd_unit_state_flag != '')
+                 else ('existing' if etcd_member_stat.stat.exists else 'new'),
+                 true) }}
+
+    # ----------------------------------------------------------------------
+    # TIMING GUARD (roadmap R5, P6): heartbeat 100 ms / election 1000 ms is only
+    # safe on a disk whose WAL fsync p99 stays under ~10 ms (measured in the lab,
+    # roadmap §6). Measure the actual data-directory disk with the same probe the
+    # lab uses (playbooks/files/fsync_latency_probe.py) instead of trusting it.
+    #   * fresh member + disk over budget  -> REFUSE the fast profile, unless the
+    #     operator chose etcd_timing_profile: conservative (1000 ms / 5000 ms);
+    #   * existing member + over budget     -> warn loudly, never block a re-run
+    #     on a working cluster.
+    # Opt out with etcd_fsync_guard: false (records that you accepted the risk).
+    # ----------------------------------------------------------------------
+    - name: Measure WAL fsync latency on the etcd data directory
+      ansible.builtin.script: >-
+        fsync_latency_probe.py --samples {{ etcd_fsync_samples | default(1000) }}
+        --preallocate --max-p99 {{ etcd_fsync_p99_budget_ms | default(10) }}
+        {{ etcd_data_dir }}/fsync_probe.tmp
+      args:
+        executable: python3
+      register: etcd_fsync
+      # exit 1 = over budget (a result, not an error); anything else is a real failure
+      failed_when: etcd_fsync.rc not in [0, 1]
+      changed_when: false
+      check_mode: false
+      when: etcd_fsync_guard | default(true) | bool
+
+    - name: Record whether the disk is over the fsync budget
+      ansible.builtin.set_fact:
+        etcd_fsync_over_budget: "{{ (etcd_fsync.rc | default(0)) == 1 }}"
+        etcd_timing_profile_effective: "{{ etcd_timing_profile | default('fast') }}"
+
+    - name: Refuse the fast timing profile on a slow disk (new member)
+      ansible.builtin.fail:
+        msg: >-
+          The etcd data directory on {{ inventory_hostname }} is over the fsync budget
+          ({{ etcd_fsync.stdout_lines | default([]) | select('search', 'p99|FAIL') | join(' | ') }}).
+          heartbeat 100 ms / election 1000 ms would cause spurious leader elections here. Either put
+          etcd on faster storage, or set etcd_timing_profile: conservative in variables.yaml
+          (heartbeat 1000 ms / election 5000 ms), or set etcd_fsync_guard: false to accept the risk.
+      when:
+        - etcd_fsync_over_budget | bool
+        - etcd_timing_profile_effective != 'conservative'
+        - not etcd_member_stat.stat.exists
+
+    - name: Warn that an existing member is on a disk over the fsync budget
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: {{ inventory_hostname }} fsync p99 is over the {{ etcd_fsync_p99_budget_ms | default(10) }} ms budget
+          while running the {{ etcd_timing_profile_effective }} timing profile. Expect spurious elections under load;
+          plan a move to faster storage or etcd_timing_profile: conservative.
+      when:
+        - etcd_fsync_over_budget | bool
+        - etcd_timing_profile_effective != 'conservative'
+        - etcd_member_stat.stat.exists
+
+    - name: Resolve the effective etcd timing
+      ansible.builtin.set_fact:
+        etcd_heartbeat_effective: "{{ 1000 if etcd_timing_profile_effective == 'conservative' else (etcd_heartbeat_interval | default(100)) }}"
+        etcd_election_effective: "{{ 5000 if etcd_timing_profile_effective == 'conservative' else (etcd_election_timeout | default(1000)) }}"
 
     - name: Build ETCD initial cluster string (name=scheme://ip:2380, ...)
       ansible.builtin.set_fact:
@@ -213,8 +301,8 @@
             --auto-compaction-mode={{ etcd_auto_compaction_mode | default('periodic') }} \
             --auto-compaction-retention={{ etcd_auto_compaction_retention | default('1h') }} \
             --quota-backend-bytes={{ etcd_quota_backend_bytes | default(8589934592) }} \
-            --heartbeat-interval={{ etcd_heartbeat_interval | default(100) }} \
-            --election-timeout={{ etcd_election_timeout | default(1000) }}
+            --heartbeat-interval={{ etcd_heartbeat_effective }} \
+            --election-timeout={{ etcd_election_effective }}
 
           Restart=always
           RestartSec=5

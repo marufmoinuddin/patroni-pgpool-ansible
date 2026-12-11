@@ -30,7 +30,7 @@
 #   Patroni timing (ttl / loop_wait / retry_timeout) is deliberately NOT
 #   scaled by hardware: it depends on the network and the failover target
 #   (plan section 6). Patroni itself is tuned through the PostgreSQL
-#   parameters this algorithm pushes to the DCS (playbooks/08_Apply_Sizing.yml).
+#   parameters this algorithm pushes to the DCS (playbooks/07_Apply_Sizing.yml).
 #
 # Naming note: computed values carry the sz_ prefix (not the plan's bare pg_
 # names) because playbooks/03_Configure_Patroni.yml defines same-named pgtune variables

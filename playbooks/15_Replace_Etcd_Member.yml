@@ -1,0 +1,111 @@
+---
+# =============================================================================
+# Replace ONE etcd member (roadmap R5, P3) - for a dedicated witness host
+# (`etcd_group: etcd_nodes`) or an etcd member co-located on a DB node.
+#
+#   1. ansible-playbook -i hosts playbooks/15_Replace_Etcd_Member.yml \
+#        -e phase=prepare -e etcd_member=etcd-witness-2
+#   2. Provision the new host (same name/IP): from the control node
+#        ansible-playbook -i hosts playbooks/02_Configure_Etcd.yml --limit etcd-witness-2 \
+#          -e etcd_initial_cluster_state_override=existing
+#      If the HOST IS STILL ALIVE and only its etcd member is being replaced
+#      (data lost or corrupt), its old data dir is for a member that no longer
+#      exists, and 02 alone does NOT fix it: it returned rc=0 / failed=0 in the
+#      lab while etcd kept crash-looping, because 02's post-start checks are
+#      display-only. Clear the data first, on that host only:
+#        systemctl stop patroni etcd   # patroni.service Requires=etcd.service
+#        ... 02 as above, adding -e etcd_force_reset=true
+#        systemctl start patroni
+#      The `finish` phase below is the real gate: it fails closed unless every
+#      etcd endpoint is healthy.
+#   3. ansible-playbook -i hosts playbooks/15_Replace_Etcd_Member.yml \
+#        -e phase=finish -e etcd_member=etcd-witness-2
+#
+# `etcd_member` is the INVENTORY name of the host being replaced.
+# Refuses when quorum is already lost (that needs a snapshot restore) and when
+# the Patroni cluster is not healthy. Patroni keeps its client endpoint list,
+# so a same-IP replacement needs no Patroni change; if the IP changes, run
+# 10_Converge_Patroni.yml afterwards.
+# NOT exercised against a live cluster in CI: rehearse in the lab first.
+# =============================================================================
+- name: Validate the request
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars_files:
+    - ../variables.yaml
+  vars:
+    etcd_hosts_all: "{{ groups[etcd_group] if (etcd_group is defined and etcd_group | length > 0) else groups['pg_nodes'] }}"
+  tasks:
+    - name: Require a phase and an etcd member
+      ansible.builtin.assert:
+        that:
+          - phase is defined
+          - phase in ['prepare', 'finish']
+          - etcd_member is defined
+          - etcd_member in etcd_hosts_all
+        fail_msg: "Pass -e phase=prepare|finish and -e etcd_member=<inventory name of an etcd host>"
+
+    - name: Pick a healthy DB node to run the checks from
+      ansible.builtin.add_host:
+        name: "{{ (groups['pg_nodes'] | difference([etcd_member])) | first }}"
+        groups: etcd_replace_probe
+      changed_when: false
+
+- name: Replace the etcd member
+  hosts: etcd_replace_probe
+  become: true
+  gather_facts: true
+  run_once: true
+  vars_files:
+    - ../variables.yaml
+  vars:
+    day2_probe_host: "{{ inventory_hostname }}"
+  tasks:
+    - name: Resolve Patroni and etcd facts
+      ansible.builtin.import_role:
+        name: patroni_config
+        tasks_from: facts
+
+    - name: Prepare - check Patroni is healthy and swap the member
+      when: phase == 'prepare'
+      block:
+        - name: Refuse unless the Patroni cluster is healthy (etcd may be degraded)
+          ansible.builtin.include_role:
+            name: pg_cluster_facts
+            tasks_from: assert_healthy
+
+        - name: Swap the etcd member
+          ansible.builtin.include_role:
+            name: pg_lifecycle
+            tasks_from: etcd_member_swap
+          vars:
+            etcd_swap_name: "{{ hostvars[etcd_member].ansible_hostname | default(etcd_member) }}"
+            etcd_swap_peer_ip: "{{ hostvars[etcd_member].ansible_host }}"
+            etcd_swap_endpoints: >-
+              {{ etcd_member_hosts | difference([etcd_member]) | map('extract', hostvars, 'ansible_host')
+                 | map('regex_replace', '^(.*)$', ('https' if (etcd_tls | default(false) | bool) else 'http') ~ '://\1:2379') | join(',') }}
+
+    - name: Finish - every etcd member healthy and Patroni healthy
+      when: phase == 'finish'
+      block:
+        - name: Wait for all etcd endpoints to be healthy
+          ansible.builtin.shell: |
+            set -o pipefail
+            for ep in $(echo "{{ etcdctl_endpoints }}" | tr ',' ' '); do
+              ETCDCTL_API=3 etcdctl {{ etcdctl_tls_args }} --endpoints="$ep" endpoint health >/dev/null 2>&1 || exit 1
+            done
+          args:
+            executable: /bin/bash
+          register: etcd_all_ok
+          until: etcd_all_ok.rc == 0
+          retries: 24
+          delay: 5
+          changed_when: false
+          check_mode: false
+
+        - name: Patroni health gate
+          ansible.builtin.include_role:
+            name: pg_cluster_facts
+            tasks_from: assert_healthy

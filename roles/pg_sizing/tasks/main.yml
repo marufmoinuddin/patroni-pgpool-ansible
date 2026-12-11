@@ -4,7 +4,7 @@
 #
 # Reads each host's CPU/RAM/WAL-volume facts, refuses unsafe results, applies
 # the kernel settings and pushes the cluster-wide PostgreSQL parameters to the
-# Patroni DCS. Run AFTER Patroni is installed (playbooks/08_Apply_Sizing.yml).
+# Patroni DCS. Run AFTER Patroni is installed (playbooks/07_Apply_Sizing.yml).
 #
 # Parameters that need a restart (shared_buffers, max_connections,
 # max_worker_processes, autovacuum_max_workers, huge_pages) show as
@@ -87,6 +87,9 @@
   ansible.builtin.debug:
     var: sz_hugepages.stdout_lines
 
+- name: Render the sized PostgreSQL parameter fragment
+  ansible.builtin.include_tasks: params.yml
+
 - name: Render cluster-wide PostgreSQL parameters
   ansible.builtin.template:
     src: patroni_dynamic.yml.j2
@@ -94,9 +97,30 @@
     owner: postgres
     group: postgres
     mode: "0640"
-  register: sz_params
   run_once: true
   delegate_to: "{{ groups[sizing_db_group][0] }}"
+
+# Apply is decided by comparing the LIVE DCS to the rendered parameters, not by
+# whether the file changed: a file that was written while edit-config failed
+# (Patroni down, etcd partitioned) would otherwise never be applied again,
+# because the next run sees an unchanged file. (Roadmap R5 finding F3.)
+- name: Read the live Patroni DCS configuration
+  ansible.builtin.command: patronictl -c /etc/patroni/patroni.yml show-config
+  become: true
+  become_user: postgres
+  register: sz_dcs_live
+  changed_when: false
+  check_mode: false
+  run_once: true
+  delegate_to: "{{ groups[sizing_db_group][0] }}"
+
+- name: Work out which managed parameters differ from the DCS
+  ansible.builtin.include_tasks: drift.yml
+
+- name: Report DCS drift
+  ansible.builtin.debug:
+    msg: "DCS differs from the sized parameters for: {{ sz_dcs_drift | join(', ') if (sz_dcs_drift | length) > 0 else 'nothing (in sync)' }}"
+  run_once: true
 
 - name: Apply the rendered parameters to the Patroni DCS
   ansible.builtin.command: >
@@ -104,7 +128,8 @@
     --apply /etc/patroni/dynamic_params.yml --force
   become: true
   become_user: postgres
-  when: sz_params.changed
+  when: (sz_dcs_drift | length) > 0
+  changed_when: true
   run_once: true
   delegate_to: "{{ groups[sizing_db_group][0] }}"
 

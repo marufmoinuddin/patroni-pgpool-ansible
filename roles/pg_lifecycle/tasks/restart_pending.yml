@@ -1,0 +1,9 @@
+---
+# Restarts THIS node's PostgreSQL through Patroni if (and only if) it has a
+# pending restart. Never call it on the leader: switchover_away.yml first.
+- name: Restart PostgreSQL through Patroni (pending restart only)
+  ansible.builtin.command: "{{ day2_patronictl }} restart {{ scope }} {{ node_name }} --pending --force"
+  become: true
+  become_user: postgres
+  when: node_name in pg_pending_restart
+  changed_when: true

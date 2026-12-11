@@ -1,0 +1,213 @@
+#jinja2: trim_blocks:True, lstrip_blocks:True
+# AUDIT C3: the real Patroni key is `namespace` (default /service).
+# The previous `dcs_namespace:` key was silently ignored, so DCS keys
+# lived under /service/<scope> while the cleanup loop deleted
+# /<namespace>/<scope> - a no-op that wedged re-bootstraps. Rendering
+# the real key makes the layout match the cleanup path in playbook 03.
+namespace: /{{ dcs_namespace }}
+scope: {{ scope }}
+name: {{ node_name }}
+
+restapi:
+    listen: 0.0.0.0:8008
+    connect_address: {{ node_ip }}:8008
+{% if patroni_restapi_auth | default(false) | bool %}
+    # Telco-grade plan Phase 2: basic auth on the REST API. patronictl
+    # picks the credentials up from this file automatically.
+    authentication:
+        username: {{ patroni_admin_username }}
+        password: "{{ patroni_admin_password }}"
+{% endif %}
+{% if patroni_restapi_allowlist | default([]) | length > 0 %}
+    allowlist: [{{ patroni_restapi_allowlist | join(', ') }}]
+{% endif %}
+{% if patroni_restapi_tls | default(false) | bool %}
+    # Telco-grade plan Phase 2: TLS on the REST API. Health checkers
+    # (HAProxy/LB) must then present a client certificate when
+    # verify_client is 'required'.
+    certfile: {{ patroni_restapi_certfile | default('/etc/patroni/tls/server.pem') }}
+    keyfile: {{ patroni_restapi_keyfile | default('/etc/patroni/tls/server.key') }}
+    cafile: {{ patroni_restapi_cafile | default('/etc/patroni/tls/ca.crt') }}
+    verify_client: {{ patroni_restapi_verify_client | default('none') }}
+{% endif %}
+
+etcd3:
+    # All etcd endpoints, not just the local one: DCS access survives
+    # a local etcd failure (client-side redundancy).
+    hosts: {{ etcd_client_endpoints }}
+{% if etcd_tls | default(false) | bool %}
+    protocol: https
+    cacert: {{ etcd_ca_cert | default('/etc/etcd/tls/ca.crt') }}
+    cert: {{ etcd_client_cert | default('/etc/etcd/tls/client.crt') }}
+    key: {{ etcd_client_key | default('/etc/etcd/tls/client.key') }}
+{% endif %}
+
+{% if patroni_watchdog | default(true) %}
+# Self-fencing: if this Patroni loses DCS quorum / becomes partitioned,
+# it stops feeding the kernel watchdog (softdog) and the host is
+# rebooted - preventing a stale primary from accepting writes
+# (split-brain protection).
+watchdog:
+    mode: automatic
+    device: /dev/watchdog
+    safety_margin: 5
+{% endif %}
+
+# NOTE: Patroni reads `bootstrap:` ONLY when it initialises a new cluster.
+# On a running cluster these values are ignored - change dynamic settings
+# with `patronictl edit-config` (playbooks/10_Converge_Patroni.yml does).
+bootstrap:
+{% if patroni_bootstrap_pitr is defined %}
+  # Point-in-time restore (playbooks/13_Restore_PITR.yml): Patroni runs the
+  # command to populate an EMPTY data directory, applies the recovery target
+  # and promotes. Set only for the duration of a restore.
+  method: pitr
+  pitr:
+    command: {{ patroni_bootstrap_pitr.command | to_json }}
+    keep_existing_recovery_conf: true
+    no_params: true
+    recovery_conf:
+{% for k, v in patroni_bootstrap_pitr.recovery_conf.items() %}
+      {{ k }}: {{ v | to_json }}
+{% endfor %}
+{% endif %}
+  dcs:
+      # Telco-grade plan Phase 2: faster, quorum-safe failover.
+      # Constraint: loop_wait + 2 x retry_timeout <= ttl (5 + 10 = 15
+      # <= 20). Validate on your network before going lower.
+      ttl: {{ patroni_ttl | default(20) }}
+      loop_wait: {{ patroni_loop_wait | default(5) }}
+      retry_timeout: {{ patroni_retry_timeout | default(5) }}
+      maximum_lag_on_failover: {{ patroni_maximum_lag_on_failover | default(1048576) }}
+      # Only the synchronous standby is promotable, so acknowledged
+      # commits survive failover. Non-strict (default) falls back to
+      # asynchronous when no sync standby exists - alert on
+      # 'no sync standby'. Set patroni_synchronous_mode_strict: true
+      # to block writes instead (ledger-grade RPO 0).
+      # Roadmap §4: patroni_synchronous_mode also accepts 'quorum' -
+      # ANY-N commit (either standby acknowledging suffices on a
+      # 3-node cluster: one standby failing neither blocks writes
+      # nor opens an RPO window). Evaluate against FIRST-1 in R1.
+      synchronous_mode: {{ 'quorum' if (patroni_synchronous_mode | default(true) == 'quorum') else ('true' if (patroni_synchronous_mode | default(true) | bool) else 'false') }}
+      synchronous_node_count: {{ patroni_synchronous_node_count | default(1) }}
+{% if patroni_synchronous_mode_strict | default(false) | bool %}
+      synchronous_mode_strict: true
+{% endif %}
+      # If etcd becomes unreachable, the primary keeps running as
+      # long as it can still reach all other members via the REST
+      # API, instead of demoting (etcd write-availability risk).
+      failsafe_mode: {{ 'true' if (patroni_failsafe_mode | default(true) | bool) else 'false' }}
+
+      postgresql:
+          use_pg_rewind: true
+          use_slots: true
+          # AUDIT M5: how long Patroni waits for a former primary to
+          # start before failing over (default 300s is far too long
+          # for a telco RTO). 30-60s recommended, validated by testing.
+          primary_start_timeout: {{ patroni_primary_start_timeout | default(60) }}
+          parameters:
+              # --- HARDWARE-SIZED PARAMETERS (pg_sizing, one source) ---
+{{ sz_pg_parameters_yaml | indent(14, true) }}
+              parallel_leader_participation: on
+              # --- REPLICATION SETTINGS ---
+              wal_level: replica
+              hot_standby: "on"
+              max_wal_senders: 10
+              max_replication_slots: 20
+              wal_log_hints: "on"
+              wal_keep_size: "1GB"
+{% if (patroni_synchronous_mode | default(true) == 'quorum') or (patroni_synchronous_mode | default(true) | bool) %}
+              # Each commit waits for the sync standby's flush
+              # (or, in quorum mode, for a quorum of standbys).
+              # Keep replicas within 1-2 ms round-trip.
+              synchronous_commit: 'on'
+{% endif %}
+{% if pg_ssl | default(false) | bool %}
+              # --- TLS (Phase 5) ---
+              ssl: 'on'
+              # Without these PostgreSQL looks for server.crt in the data directory and the
+              # bootstrap dies with "could not load server certificate file" (found by the
+              # from-scratch TLS build in the lab, 2026-12-11). Default to the per-node
+              # certificate playbook 08 already distributes for the Patroni REST API.
+              ssl_cert_file: '{{ pg_ssl_cert_file | default(patroni_restapi_certfile | default('/etc/patroni/tls/server.pem')) }}'
+              ssl_key_file: '{{ pg_ssl_key_file | default(patroni_restapi_keyfile | default('/etc/patroni/tls/server.key')) }}'
+              ssl_ca_file: '{{ pg_ssl_ca_file | default(patroni_restapi_cafile | default('/etc/patroni/tls/ca.crt')) }}'
+              ssl_min_protocol_version: '{{ pg_ssl_min_protocol_version | default('TLSv1.2') }}'
+{% endif %}
+              # --- LOGGING ---
+              logging_collector: 'on'
+              log_destination: 'stderr'
+              log_min_duration_statement: 1000
+              log_checkpoints: on
+              log_connections: on
+              log_disconnections: on
+              log_lock_waits: on
+              log_temp_files: 0
+              log_autovacuum_min_duration: 0
+              # --- AUTOVACUUM ---
+              autovacuum: 'on'
+              autovacuum_naptime: 30s
+              autovacuum_vacuum_threshold: 50
+              autovacuum_analyze_threshold: 50
+              autovacuum_vacuum_scale_factor: 0.1
+              autovacuum_analyze_scale_factor: 0.05
+              # --- ARCHIVE ---
+              # No-pgBackRest default: archiving is OFF. Without
+              # pgBackRest nothing consumes the local archive, so WAL
+              # would pile up forever with no cleanup (disk-bloat
+              # risk) and no PITR benefit (no base backups to restore
+              # to). Patroni HA (streaming + pg_rewind) does not need
+              # archiving. If playbooks/04_Configure_Pgbackrest.yml is run, it
+              # re-enables archive_mode and sets the pgbackrest
+              # archive-push/archive-get commands.
+              archive_mode: "off"
+              archive_timeout: 600s
+
+  initdb:
+    - encoding: UTF8
+    - data-checksums
+
+  pg_hba:
+    # Telco-grade Phase 5: no `trust`, no 0.0.0.0/0. Rules are
+    # subnet-scoped (pg_hba_subnets) and become hostssl when
+    # pg_ssl is enabled. (Rendered as a single interpolation
+    # because the rule list is built in tasks/render.yml.)
+{{ pg_hba_bootstrap_block }}
+
+  users:
+    admin:
+      password: "{{ patroni_admin_password }}"
+      options:
+        - createrole
+        - createdb
+    percona:
+      password: "{{ percona_password }}"
+      options:
+        - createrole
+        - createdb
+
+postgresql:
+    cluster_name: "{{ cluster_name }}"
+    listen: 0.0.0.0:5432
+    connect_address: {{ node_ip }}:5432
+    data_dir: {{ data_dir }}
+    bin_dir: {{ pg_bin_dir }}
+    pgpass: /tmp/pgpass0
+    authentication:
+        replication:
+            username: "{{ replicator_username }}"
+            password: "{{ replicator_password }}"
+        superuser:
+            username: postgres
+            password: "{{ postgres_password }}"
+    parameters:
+        unix_socket_directories: "{{ pg_socket_dir }}"
+    create_replica_methods:
+        - basebackup
+    basebackup:
+        checkpoint: 'fast'
+tags:
+    nofailover: false
+    noloadbalance: false
+    clonefrom: false
+    nosync: false

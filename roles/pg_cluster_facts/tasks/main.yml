@@ -1,0 +1,76 @@
+---
+# Read-only discovery of the live cluster. Changes nothing. Sets, on every
+# host of the play (run_once + delegated to one DB node):
+#   pg_cluster_members   list of {name, role, state, lag, timeline, pending_restart}
+#   pg_leader            name of the member holding the leader key ('' if none)
+#   pg_replicas          names of the non-leader members
+#   pg_sync_standbys     names of members Patroni reports as sync/quorum standby
+#   pg_pending_restart   names of members with a pending restart
+#   pg_etcd_healthy      number of etcd endpoints answering `endpoint health`
+#   pg_etcd_total        number of etcd endpoints checked
+# Use tasks_from: assert_healthy to turn these into a go / no-go decision.
+#
+# Why REST and not `patronictl`: the REST API needs no credentials for reads,
+# works from any DB node, and is the same surface HAProxy health-checks.
+- name: Ask each DB node for the Patroni cluster view
+  ansible.builtin.uri:
+    url: "{{ day2_rest_scheme }}://{{ hostvars[item]['ansible_host'] }}:8008/cluster"
+    validate_certs: false
+    timeout: 5
+    return_content: true
+    status_code: [200]
+  register: pg_cluster_probe
+  failed_when: false
+  changed_when: false
+  check_mode: false
+  loop: "{{ groups['pg_nodes'] }}"
+  run_once: true
+  delegate_to: "{{ day2_probe_host | default(groups['pg_nodes'][0]) }}"
+
+- name: Take the first node that answered
+  ansible.builtin.set_fact:
+    pg_cluster_view: >-
+      {{ (pg_cluster_probe.results | selectattr('status', 'defined') | selectattr('status', 'equalto', 200) | list | first | default({})).json | default({}) }}
+  run_once: true
+
+- name: Derive the member lists
+  ansible.builtin.set_fact:
+    pg_cluster_members: "{{ pg_cluster_view.members | default([]) }}"
+    pg_leader: >-
+      {{ (pg_cluster_view.members | default([]) | selectattr('role', 'in', ['leader', 'primary', 'master']) | map(attribute='name') | list | first) | default('') }}
+    pg_replicas: >-
+      {{ pg_cluster_view.members | default([]) | rejectattr('role', 'in', ['leader', 'primary', 'master', 'standby_leader']) | map(attribute='name') | list }}
+    pg_sync_standbys: >-
+      {{ pg_cluster_view.members | default([]) | selectattr('role', 'in', ['sync_standby', 'quorum_standby']) | map(attribute='name') | list }}
+    pg_pending_restart: >-
+      {{ pg_cluster_view.members | default([]) | selectattr('pending_restart', 'defined') | selectattr('pending_restart') | map(attribute='name') | list }}
+  run_once: true
+
+# etcd is checked from a DB node with the same client flags the health
+# monitor uses, so a TLS-only cluster is judged the way operations see it.
+- name: Check etcd endpoint health
+  ansible.builtin.shell: |
+    set -o pipefail
+    ok=0; total=0
+    for ep in $(echo "{{ etcdctl_endpoints | default('') }}" | tr ',' ' '); do
+      total=$((total+1))
+      if ETCDCTL_API=3 etcdctl {{ etcdctl_tls_args | default('') }} --endpoints="$ep" endpoint health >/dev/null 2>&1; then
+        ok=$((ok+1))
+      fi
+    done
+    echo "$ok $total"
+  args:
+    executable: /bin/bash
+  register: pg_etcd_probe
+  failed_when: false
+  changed_when: false
+  check_mode: false
+  run_once: true
+  delegate_to: "{{ day2_probe_host | default(groups['pg_nodes'][0]) }}"
+  when: etcdctl_endpoints is defined
+
+- name: Record the etcd result
+  ansible.builtin.set_fact:
+    pg_etcd_healthy: "{{ (pg_etcd_probe.stdout | default('0 0')).split()[0] | int }}"
+    pg_etcd_total: "{{ (pg_etcd_probe.stdout | default('0 0')).split()[1] | int }}"
+  run_once: true

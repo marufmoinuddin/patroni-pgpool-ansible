@@ -1,0 +1,37 @@
+---
+# One node's turn in a rolling restart: gate, move leadership away if this node leads,
+# restart PostgreSQL if it has a pending restart, wait until it serves traffic again.
+# Run from a `serial: 1` play over the in-memory group `day2_order` (build_order.yml:
+# replicas first, the leader LAST). Shared by playbooks 10 (converge) and 13 (PITR
+# finish) so the two cannot drift apart.
+#
+# Needs: pg_cluster_facts populated for the cluster (pg_leader), patroni_config facts.
+- name: Resolve this node's Patroni facts
+  ansible.builtin.import_role:
+    name: patroni_config
+    tasks_from: facts
+
+# A pending restart is the very reason for this run, so the gate must allow it.
+- name: Check the cluster before restarting this node
+  ansible.builtin.include_role:
+    name: pg_cluster_facts
+    tasks_from: assert_healthy
+  vars:
+    day2_allow_pending_restart: true
+
+- name: Move leadership away if this node is the leader
+  ansible.builtin.include_role:
+    name: pg_lifecycle
+    tasks_from: switchover_away
+
+- name: Restart this node's PostgreSQL if it has a pending restart
+  ansible.builtin.include_role:
+    name: pg_lifecycle
+    tasks_from: restart_pending
+
+- name: Wait until this node serves traffic again
+  ansible.builtin.include_role:
+    name: pg_lifecycle
+    tasks_from: node_ready
+  vars:
+    day2_expect_role: "{{ 'primary' if node_name == pg_leader else 'replica' }}"

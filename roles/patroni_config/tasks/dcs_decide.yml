@@ -1,0 +1,37 @@
+---
+# Pure decision logic of dcs_apply.yml (inputs: pc_file.content, pc_live.stdout),
+# split out so tests/patroni_config_selftest.yml runs the exact code the role runs.
+# Parameters owned by another playbook must not be flipped back by a converge:
+# playbook 04 enables archiving through the DCS (archive_mode on, archive_command,
+# restore_command) while this file's bootstrap block carries the no-pgBackRest
+# default (archive_mode off). Applying those would silently switch WAL
+# archiving off on a cluster with backups.
+- name: Parse the live DCS configuration
+  ansible.builtin.set_fact:
+    pc_live_cfg: "{{ pc_live.stdout | from_yaml }}"
+  run_once: true
+
+# synchronous_mode_strict is only sent when it is true OR the live DCS already
+# has the key (turning it off must be written explicitly: merge never deletes).
+# Sending `false` when the key was never set would report drift forever and
+# the playbook could never reach changed=0.
+- name: Work out the desired DCS settings
+  ansible.builtin.set_fact:
+    pc_desired: >-
+      {%- set dcs = (pc_file.content | b64decode | from_yaml).bootstrap.dcs -%}
+      {%- set pg = dcs.postgresql -%}
+      {%- set params = {} -%}
+      {%- for k, v in pg.parameters.items() -%}
+      {%- if k not in patroni_dcs_unmanaged_parameters -%}{%- set _ = params.update({k: v}) -%}{%- endif -%}
+      {%- endfor -%}
+      {%- set out = dcs | combine({'postgresql': pg | combine({'parameters': params})}) -%}
+      {%- if (dcs.synchronous_mode_strict | default(false)) or ('synchronous_mode_strict' in pc_live_cfg) -%}
+      {%- set out = out | combine({'synchronous_mode_strict': dcs.synchronous_mode_strict | default(false)}) -%}
+      {%- endif -%}
+      {{ out }}
+  run_once: true
+
+- name: Decide whether the DCS needs an update
+  ansible.builtin.set_fact:
+    pc_dcs_changed: "{{ (pc_live_cfg | combine(pc_desired, recursive=True) | to_json(sort_keys=True)) != (pc_live_cfg | to_json(sort_keys=True)) }}"
+  run_once: true
