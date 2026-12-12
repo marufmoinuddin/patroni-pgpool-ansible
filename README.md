@@ -10,14 +10,14 @@ This repository deploys a **production-grade, 3-node high-availability PostgreSQ
 - **Patroni** — the "brain" that watches the cluster and fails over automatically
 - **etcd** — the distributed consensus store that holds the leader lock
 - **pgpool-II + Watchdog** — the "traffic controller" that gives applications one Virtual IP (VIP)
-  - **CentOS/RHEL:** pgpool-II 4.7 (Percona package, config in `/etc/pgpool-II`, separate `pgpool_watchdog.conf`)
+  - **CentOS/RHEL:** pgpool-II 4.7 (Percona package, config in `/etc/pgpool-II`, watchdog inline in `pgpool.conf`)
   - **Debian/Ubuntu:** pgpool-II 4.7 (PGDG repo, config in `/etc/pgpool2`, watchdog params inline in `pgpool.conf`)
 - **pgBackRest** — backup & point-in-time recovery
 - **PMM** (Percona Monitoring & Management) — dashboards and alerts (**optional, disabled by policy** — playbook 07 is commented out in `site.yml`; see below)
 
 You can deploy everything **automatically with Ansible** (recommended), or **step-by-step by hand** (great for learning exactly what is happening under the hood). Both paths are documented.
 
-> **This architecture has been stress-tested with real fault injection.** 5 consecutive power-loss failovers, an asymmetric network partition test that uncovered and fixed a Patroni `archive-get` hang, a cascading failure test that identified etcd as a write-availability SPOF, and a switchover detection gap (~4 min) that was **fixed and measured** (active `on_role_change` callback + `sr_check_period = 3` → **~3–4 s write-availability gap**, 999/999 confirmed writes survived, 0 lost, no split-brain). See [Validation](docs/operations/validation.md) and [Failure Testing](docs/troubleshooting/failover-testing.md) for the full evidence.
+> **This architecture has been stress-tested with real fault injection.** 5 consecutive power-loss failovers, an asymmetric network partition test that uncovered and fixed a Patroni `archive-get` hang, a cascading failure test that identified etcd as a write-availability SPOF, and a switchover detection gap (~4 min) that was **fixed and measured** (active `on_role_change` callback + `sr_check_period = 3` → **~3–4 s write-availability gap**, 999/999 confirmed writes survived, 0 lost, no split-brain). These results come from a lab campaign on KVM virtual machines; the raw evidence is not included in this repository.
 
 ---
 
@@ -29,22 +29,11 @@ The docs live in `docs/`, organized by topic and indexed in [docs/README.md](doc
 |-------|----------|
 | **Full index** | [Documentation Index](docs/README.md) |
 | **Getting started** | [Quick Start](docs/getting-started/quick-start.md) · [Server Planning](docs/deployment/server-planning.md) |
-| **Architecture & concepts** | [Architecture](docs/concepts/architecture.md) · [HA Concepts](docs/concepts/ha-fundamentals.md) · [Patroni Internals](docs/concepts/patroni-internals.md) · [pgpool-II](docs/concepts/pgpool.md) |
+| **Architecture & concepts** | [Architecture](docs/concepts/architecture.md) · [HA Concepts](docs/concepts/ha-fundamentals.md) · [Patroni Internals](docs/concepts/patroni-internals.md) · [pgpool-II](docs/concepts/pgpool.md) · [Authentication](docs/concepts/authentication.md) |
 | **Deployment** | [Ansible (auto)](docs/deployment/ansible.md) · [Manual (by hand)](docs/deployment/manual.md) · [Repository Contents](docs/deployment/repository-contents.md) |
-| **Operations** | [Daily Commands](docs/operations/operations.md) · [Validation](docs/operations/validation.md) · [Resilience](docs/concepts/resilience.md) · [Security](docs/operations/security.md) · [Production Recommendations](docs/operations/production-recommendations.md) |
-| **Troubleshooting** | [Common Issues](docs/troubleshooting/troubleshooting.md) · [Failure Testing](docs/troubleshooting/failover-testing.md) · [Step 6 Report](docs/solutions/failover-test-report.md) |
-| **Decision guides** | See below |
-| **Improvement plan** | [Telco-Grade Patroni Cluster Improvement Plan](docs/telco-grade-improvement-plan.md) |
+| **Operations** | [Daily Commands](docs/operations/operations.md) · [Resilience](docs/concepts/resilience.md) · [Security](docs/operations/security.md) · [Production Recommendations](docs/operations/production-recommendations.md) |
+| **Troubleshooting** | [Common Issues](docs/troubleshooting/troubleshooting.md) |
 | **References** | [External References](docs/reference/external-references.md) |
-
-### Decision Guides
-
-| Document | When to read it |
-|----------|-----------------|
-| [Patroni + pgpool-II vs Standalone pgpool-II](docs/solutions/patroni-pgpool-vs-standalone-pgpool.md) | Evaluating whether you need Patroni or can run pgpool alone |
-| [Patroni + pgpool-II vs Patroni + HAProxy + PgBouncer](docs/solutions/patroni-pgpool-vs-haproxy-pgbouncer.md) | Choosing your access layer (pgpool all-in-one vs HAProxy + PgBouncer) |
-| [Preferred Primary Node](docs/solutions/preferred-primary-node.md) | Configuring `failover_priority` so db1 is always preferred |
-| [Patroni Promotion Mechanism](docs/solutions/patroni-promotion-mechanism.md) | Deep dive on how failover actually works (leader lock, timeline, lag) |
 
 ---
 
@@ -55,8 +44,9 @@ The docs live in `docs/`, organized by topic and indexed in [docs/README.md](doc
 git clone https://github.com/marufmoinuddin/patroni-pgpool-ansible.git
 cd patroni-pgpool-ansible
 
-# 2. Configure
-cp hosts.ini.example hosts.ini        # → edit IPs
+# 2. Configure (one extra collection is needed: ansible.posix)
+ansible-galaxy collection install -r collections/requirements.yml
+cp hosts.ini.example hosts            # → edit IPs
 cp variables.yaml.example variables.yaml  # → fill in passwords
 ansible-vault encrypt variables.yaml  # → recommended
 
@@ -91,66 +81,48 @@ Backup node (.153): pgBackRest (PMM Server Docker container is optional and disa
 
 ---
 
-## Telco-Grade Improvements (implemented)
+## Hardening and Tuning (implemented)
 
-The [Telco-Grade Patroni Cluster Improvement Plan](docs/telco-grade-improvement-plan.md) is a phased roadmap to a design you can defend for high-volume, low-tolerance workloads. The following phases are implemented in this repository; each is variable-driven and documented in `variables.yaml.example`:
+The playbooks go beyond a basic install and are aimed at high-volume, low-tolerance workloads. The following areas are implemented in this repository; each is variable-driven and documented in `variables.yaml.example`:
 
-| Plan phase | What changed | Where |
+| Area | What changed | Where |
 |------------|--------------|-------|
-| **1 — Dedicated, secured etcd** | Optional TLS (server/peer/client certs, client-cert auth) for etcd, etcdctl, Patroni and the health monitor; auto-compaction, backend quota, heartbeat/election tuning. Dedicated `[etcd_nodes]` group was already supported. | `playbooks/02_Configure_Etcd.yml`, `playbooks/03_Configure_Patroni.yml`, `playbooks/06_Configure_Cluster_Health.yml` |
-| **2 — Patroni tuning, sync replication, failsafe** | `ttl 20 / loop_wait 5 / retry_timeout 5`; `synchronous_mode` with 1 sync standby; `failsafe_mode`; `max_slot_wal_keep_size`; watchdog device restricted to `postgres` mode `0600` (was world-writable `0666`); optional REST API auth/TLS/allowlist. | `playbooks/03_Configure_Patroni.yml` |
-| **4 — PostgreSQL and OS tuning** | `pg_sizing` role computes every value from Ansible CPU/RAM/WAL-volume facts (smallest node wins for cluster-wide settings), refuses unsafe results, applies kernel settings (hugepages, dirty writeback) and pushes parameters to the Patroni DCS. **Auto-tuning algorithm also covers pgpool-II**: `num_init_children` / `max_pool` / `reserved_connections` / `listen_backlog_multiplier` are derived at setup, and PostgreSQL `max_connections` / `work_mem` reconcile with pgpool's worst-case demand (`num_init_children × max_pool`); etcd's backend quota scales with the etcd host's RAM. | `roles/pg_sizing/`, `group_vars/all/sizing*.yml`, `playbooks/08_Apply_Sizing.yml`, `02/03/04` playbooks |
-| **5 — Security hardening (config side)** | Hardened `pg_hba`: the `trust` replication rule and `0.0.0.0/0` catch-alls are gone, replaced by subnet-scoped `scram-sha-256` rules (`pg_hba_subnets`); optional `ssl=on` with `hostssl` rules. | `playbooks/03_Configure_Patroni.yml` |
-| **6 — Backup** | `repo1-retention-full=2` (was 1) + diff retention; async archiving with a bounded push queue; optional AES-256-CBC encryption; optional offsite S3 `repo2`; `pgbackrest check` after stanza creation. | `playbooks/05_Configure_Pgbackrest.yml` |
-| **7 — Observability** | Canary writer (lost-commit + write-gap measurement), canary analyzer, and split-brain probe for every failover test. | `tests/scripts/canary_writer.sh`, `tests/scripts/canary_analyze.sh`, `tests/scripts/splitbrain_probe.sh` |
+| **Dedicated, secured etcd** | Optional TLS (server/peer/client certs, client-cert auth) for etcd, etcdctl, Patroni and the health monitor; auto-compaction, backend quota, heartbeat/election tuning. Dedicated `[etcd_nodes]` group was already supported. | `playbooks/02_Configure_Etcd.yml`, `playbooks/03_Configure_Patroni.yml`, `playbooks/06_Configure_Cluster_Health.yml` |
+| **Patroni tuning, sync replication, failsafe** | `ttl 20 / loop_wait 5 / retry_timeout 5`; `synchronous_mode` with 1 sync standby; `failsafe_mode`; `max_slot_wal_keep_size`; watchdog device restricted to `postgres` mode `0600` (was world-writable `0666`); optional REST API auth/TLS/allowlist. | `playbooks/03_Configure_Patroni.yml` |
+| **PostgreSQL, pgpool and OS tuning** | `playbooks/00_Autotune.yml` measures CPU and RAM (cgroup-aware), storage class, WAL volume, fsync latency, node-to-node RTT, clock skew and NTP sync. `filter_plugins/pg_autotune.py` then derives every PostgreSQL, Patroni, etcd, pgpool-II and kernel value in one pass, before bootstrap. Overrides are optional. | `playbooks/00_Autotune.yml`, `filter_plugins/pg_autotune.py`, `playbooks/02`–`05`, `roles/pg_sizing/` |
+| **Security hardening (config side)** | Hardened `pg_hba`: the `trust` replication rule and `0.0.0.0/0` catch-alls are gone, replaced by subnet-scoped `scram-sha-256` rules (`pg_hba_subnets`); optional `ssl=on` with `hostssl` rules. | `playbooks/03_Configure_Patroni.yml` |
+| **Backup** | `repo1-retention-full=2` (was 1) + diff retention; async archiving with a bounded push queue; optional AES-256-CBC encryption; optional offsite S3 `repo2`; `pgbackrest check` after stanza creation. | `playbooks/05_Configure_Pgbackrest.yml` |
 
-**Deliberately not implemented (yet):** Phase 3 (replacing pgpool-II with HAProxy + PgBouncer) — the plan itself makes that a data-driven decision after the Phase 0 baseline; see [Patroni + pgpool-II vs Patroni + HAProxy + PgBouncer](docs/solutions/patroni-pgpool-vs-haproxy-pgbouncer.md). Phases 0, 8 and 12 (requirements sheet, baseline, chaos campaign, pilot) are lab work — use the canary/probe scripts above and the existing [tests/](tests) harness for them.
+**Deliberately not implemented (yet):** replacing pgpool-II with HAProxy + PgBouncer as the access layer. A requirements sheet, baseline, chaos campaign and pilot are lab work you run yourself before production.
 
-**Sizing note:** `playbooks/03_Configure_Patroni.yml` bootstraps with its own pgtune-style values; run `playbooks/08_Apply_Sizing.yml` afterwards to replace them with the fact-derived sizing (it applies through the DCS, so it survives reboots). Restart-pending parameters must then be rolled one node at a time (`patronictl restart <scope> <member> --pending`, replicas first).
+**Sizing:** every tunable is derived before bootstrap from measured facts (algorithm below). Playbook 06 installs a daily report-only drift timer (live DCS vs derived values) and playbook 05 a weekly backup verification (repository verify on the backup node, scratch restore on the DB nodes). Playbook 08 is a read-only check: DCS drift, the pool sizing input, and etcd certificate expiry. To change a value, re-run `playbooks/00_Autotune.yml` and the affected playbook, then restart pending parameters one node at a time (`patronictl restart <scope> <member> --pending`, replicas first).
 
-**Auto-tuning algorithm** (single source of truth in [group_vars/all/sizing.yml](group_vars/all/sizing.yml)): at setup, Ansible facts (CPU cores, RAM, WAL volume, storage class) plus two workload inputs (`pgpool_max_clients`, `pg_pool_count`) drive every tunable in the stack:
+**Auto-tuning** (formulas in [filter_plugins/pg_autotune.py](filter_plugins/pg_autotune.py)): measured facts in, derived configuration out. The only typed inputs are `autotune_pool_pairs` and the optional `autotune_overrides`.
 
 ```
-pgpool    num_init_children = clamp(pgpool_max_clients, 16, 1024)
-          max_pool = pg_pool_count, reserved_connections = 2
-budget    B_eff = max(3 x cores, num_init_children x max_pool)
-postgres  max_connections = B_eff + 50 (min 100)      <- reconciled with pgpool
-          work_mem = clamp((RAM - shared_buffers) x 0.2 / (B_eff x 3), 4, 256) MB
-          shared_buffers / cache / parallelism / WAL sizes from cores + RAM + WAL volume
-kernel    hugepages from shared_buffers, dirty writeback from RAM
-etcd      backend quota = clamp(25% of host RAM, 2-8 GiB)
-guards    fail the run on: mixed hardware (>10%), access-layer demand
-          > max_connections - 30, memory > 80% RAM
+memory       reserve_os = max(1 GB, 10% RAM); shared_buffers = min(25% RAM, 64 GB)
+             backend_budget = RAM - reserve_os - 512 MB - shared_buffers
+connections  budget = clamp(0.5 x backend_budget / 10 MB, max(100, 3 x cores), max(200, 10 x cores))
+             max_connections = budget + 30
+pgpool       server_budget = 0.8 x budget
+             num_init_children = clamp(server_budget / max_pool, 16, 1024)
+             max_pool = pool_pairs (default 4; playbook 04 recounts the live databases before writing pgpool.conf)
+postgres     core set identical for PostgreSQL 14..19; version-only extras (io_workers on 18+) are emitted separately
+postgres     work_mem = clamp((RAM - shared_buffers) x 0.2 / (9 x cores), 4, 256) MB
+Patroni      RTT p99 <= 20 ms: ttl 20 / loop_wait 5 / retry 5; <= 100 ms: ttl 30 / loop_wait 5 / retry 10
+etcd         heartbeat = clamp(max(RTT, 2 x fsync), 100, 500) ms; election = 10 x heartbeat
+kernel       hugepages from shared_buffers; dirty writeback from each host's RAM
+guards       refuse on: mixed hardware (>10%), RTT > 100 ms, NTP not synced,
+             pgpool demand > max_connections - 30, worst-case memory > 80% RAM
 ```
 
-Raise `pgpool_max_clients` and PostgreSQL `max_connections` follows; shrink the hardware and the guard rails fail the run with a message telling you which input to lower, instead of silently overrunning the database. Patroni timing (`ttl`/`loop_wait`/`retry_timeout`) is deliberately **not** hardware-scaled — it is network-bound (plan section 6); Patroni itself is tuned through the PostgreSQL parameters the algorithm pushes to the DCS. Verify any change with `tests/sizing_selftest.yml` (three hardware profiles + reconciliation, no cluster needed).
+The per-backend memory (10 MB), the 512 MB stack reserve and the connection floor and ceiling are estimates until the lab run measures them. Compute the same values by hand with `python3 tools/pg_autotune.py < facts.json` (manual, Step 0).
 
 ---
 
-## Audit Remediation (2026-12-09)
+## Known Limitations
 
-The [production-focused audit](docs/audits/patroni-pgpool-ansible-audit-2026-12-09.md) found the repository NO-GO for telco production as-is. The validated findings are remediated as follows:
-
-| Audit finding | Remediation |
-|---------------|-------------|
-| **C1/C2/C4** — re-running `site.yml` destroys the cluster and backups | All purge/wipe sections in 01/03/05 are guarded behind `fresh_install: true` (default **false** — re-runs are safe; fresh VMs deploy normally). 03 fails fast with guidance if an existing cluster is detected without the flag. The pgBackRest repository is never deleted by automation. |
-| **C3** — `dcs_namespace` is not a Patroni parameter; DCS cleanup was a no-op | patroni.yml now renders the real `namespace:` key, so DCS keys match the cleanup path. Clusters bootstrapped before the fix keep their keys under `/service/<scope>`. |
-| **H3** — `master_slave_mode`/`master_slave_sub_mode`/`wd_quorum_exit`/`pgpool_watchdog.conf` do not exist in pgpool-II 4.7 | `backend_clustering_mode = streaming_replication` set explicitly; phantom parameters and the dead `pgpool_watchdog.conf` file removed; docs corrected (split-brain VIP protection comes from the watchdog quorum resigning the delegate_ip). |
-| **H4** — Debian VIP never comes up (pgpool runs as postgres; `ip addr add` needs root) | `if_up_cmd`/`if_down_cmd`/`arping_cmd` are sudo-prefixed on Debian (the sudoers grant already existed); `heartbeat_device` left empty when non-root. |
-| **H5** — world-readable secrets | patroni.yml `0600`, pgpool.conf `0640`, password-bearing SQL temp files `0600` and removed after use. |
-| **H9** — sr_check user cannot read `pg_stat_replication` | `GRANT pg_monitor` added to the health-check user creation. |
-| **M1** — watchdog heartbeat unauthenticated | A strong `wd_authkey` is auto-generated on first deploy and reused on re-runs when unset. |
-| **M2** — archive enablement could fail silently | `ignore_errors` removed; `archive_mode`/`archive_command` verified after the restart. |
-| **M3** — transient backend errors escalated to node detach | `failover_on_backend_error = off` (Patroni is the sole failover authority). |
-| **H10** — no scheduled backups | systemd timers: weekly full, daily differential, weekly archive-chain check (all `Persistent=true`). |
-| **E.53** — logs append forever | logrotate (weekly, 8 rotations) for `/var/log/patroni` and pgpool callback logs. |
-| **E.56** — no lag/WAL/disk alerting | The health monitor now checks replication lag, `pg_wal` growth and data-filesystem usage, with thresholds (`health_max_lag_sec`, `health_max_wal_mb`, `health_disk_critical_pct`) and Prometheus metrics. |
-| **H6** — pgpool ran as root on RHEL | pgpool runs as `postgres` on **all** distros (systemd override + `RuntimeDirectory`), VIP commands go through the sudoers grant, `CAP_DAC_OVERRIDE` dropped. |
-| **H1/H2** — TLS machinery existed but was hard to use | `playbooks/09_Generate_TLS.yml` creates a local CA and issues etcd server/peer/client + Patroni REST certificates, then distributes them — enabling `etcd_tls`/`patroni_restapi_tls` is one command plus two variables. The health monitor's REST probe follows the auth/TLS settings. |
-| **M4/M5** — failover window padding | `failover.sh` polls at 2s granularity (same 50s ceiling); `primary_start_timeout: 60` (was the 300s upstream default). |
-| **P2 #22** — no CI | GitHub Actions workflow: blocking syntax-check, yamllint, shellcheck and the sizing self-test; ansible-lint runs advisory with an **honest** ruleset (no skip_list gaming — the lint debt stays visible until paid down). |
-
-Still open (tracked for the next pass): the access-layer capacity redesign (H7's architectural half — the plan's Phase 3 decision, to be made on Phase 0 baseline numbers), the ansible-lint backlog itself (~300 findings, visible in the advisory CI job), and runtime validation of the non-root pgpool and TLS paths on a staging cluster (the audit's §12 items).
+Still open: the access-layer capacity redesign (decide on measured baseline numbers whether pgpool-II stays), the ansible-lint backlog (~300 findings, visible in the advisory CI job), and runtime validation of the non-root pgpool and TLS paths on a staging cluster.
 
 ---
 

@@ -117,8 +117,4 @@ They do not fight over leadership. Patroni is the single source of truth for Pos
 
 ## Further Reading
 
-- [Patroni + pgpool-II vs Standalone pgpool-II](../solutions/patroni-pgpool-vs-standalone-pgpool.md) — decision guide
-- [Patroni + pgpool-II vs Patroni + HAProxy + PgBouncer](../solutions/patroni-pgpool-vs-haproxy-pgbouncer.md) — access layer comparison
-- [Patroni Promotion Mechanism](../solutions/patroni-promotion-mechanism.md) — how failover works internally
-- [Preferred Primary Node](../solutions/preferred-primary-node.md) — configuring failover_priority
 - [Resilience & Self-Healing](resilience.md) — architectural hardening

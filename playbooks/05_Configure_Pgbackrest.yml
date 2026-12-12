@@ -5,12 +5,13 @@
   gather_facts: true
   vars_files:
     - ../variables.yaml
+    - "{{ inventory_dir }}/.autotune/derived.json"
   vars:
     scope: "{{ patroni_scope }}"
     pgversion: "{{ pg_version }}"
     repo_path: "{{ pgbackrest_repo_path }}"
-    data_dir: "{{ '/postgres/data/' ~ pgversion ~ '/' ~ scope if ansible_os_family == 'Debian' else '/var/lib/pgsql/' ~ pgversion ~ '/data/' ~ scope }}"
-    ssh_dir: "{{ '/var/lib/postgresql/.ssh' if ansible_os_family == 'Debian' else '/var/lib/pgsql/.ssh' }}"
+    data_dir: "{{ '/postgres/data/' ~ pgversion ~ '/' ~ scope if ansible_facts.os_family == 'Debian' else '/var/lib/pgsql/' ~ pgversion ~ '/data/' ~ scope }}"
+    ssh_dir: "{{ '/var/lib/postgresql/.ssh' if ansible_facts.os_family == 'Debian' else '/var/lib/pgsql/.ssh' }}"
 
   tasks:
     - name: Gather facts for all pg_nodes
@@ -25,7 +26,7 @@
 
     - name: Get PostgreSQL node hostnames
       set_fact:
-        pg_nodes: "{{ pg_nodes + [{'fqdn': hostvars[item]['ansible_fqdn'] | default(item, true), 'ip': hostvars[item]['ansible_default_ipv4']['address'] | default('unknown', true)}] }}"
+        pg_nodes: "{{ pg_nodes + [{'fqdn': hostvars[item]['ansible_facts.fqdn'] | default(item, true), 'ip': hostvars[item]['ansible_facts.default_ipv4']['address'] | default('unknown', true)}] }}"
       loop: "{{ groups['pg_nodes'] }}"
 
     - name: Set the cluster name, server name, and stanza name
@@ -38,8 +39,8 @@
     - name: Update hosts file with pgBackRest server
       lineinfile:
         path: /etc/hosts
-        regexp: "^\\s*{{ hostvars[srv_name]['ansible_default_ipv4']['address'] }}\\s+{{ srv_name }}(\\s.*)?$"
-        line: "{{ hostvars[srv_name]['ansible_default_ipv4']['address'] }} {{ srv_name }}"
+        regexp: "^\\s*{{ hostvars[srv_name]['ansible_facts.default_ipv4']['address'] }}\\s+{{ srv_name }}(\\s.*)?$"
+        line: "{{ hostvars[srv_name]['ansible_facts.default_ipv4']['address'] }} {{ srv_name }}"
         state: present
 
     - name: Remove PostgreSQL nodes from hosts file
@@ -82,11 +83,11 @@
         name: percona-pgbackrest
         state: present
         update_cache: yes
-      when: ansible_os_family == "Debian"
+      when: ansible_facts.os_family == "Debian"
 
     - name: Enable CRB (CodeReady Builder) repo (RHEL/CentOS)
       ansible.builtin.shell: dnf config-manager --set-enabled crb
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts.os_family == "RedHat"
       changed_when: false
       register: enable_crb
       ignore_errors: true
@@ -96,25 +97,25 @@
         name: epel-release
         state: present
         disable_gpg_check: true
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts.os_family == "RedHat"
 
     - name: Install libssh2 dependency (RHEL/CentOS)
       ansible.builtin.dnf:
         name: libssh2
         state: present
         disable_gpg_check: true
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts.os_family == "RedHat"
 
     - name: Refresh dnf cache after enabling repos (RHEL/CentOS)
       ansible.builtin.dnf:
         update_cache: yes
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts.os_family == "RedHat"
 
     - name: Install pgBackRest (RHEL/CentOS)
       dnf:
         name: percona-pgbackrest
         state: present
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts.os_family == "RedHat"
 
     # Create pgBackRest repository directory
     - name: Create pgBackRest repository directory
@@ -125,7 +126,7 @@
         owner: postgres
         group: postgres
 
-    # Telco-grade Phase 6: async archiving keeps WAL pushes off the commit
+    # async archiving keeps WAL pushes off the commit
     # path. The spool is also where archive-get queues on the repo side.
     - name: Create pgBackRest async-archiving spool directory
       file:
@@ -144,7 +145,7 @@
 
           # Repository configuration
           repo1-path={{ repo_path }}
-          # Telco-grade Phase 6: 2+ fulls retained (was 1) so a bad full never
+          # 2+ fulls retained (was 1) so a bad full never
           # leaves you without a restore point.
           repo1-retention-full={{ pgbackrest_retention_full | default(2) }}
           repo1-retention-diff={{ pgbackrest_retention_diff | default(7) }}
@@ -155,7 +156,7 @@
           repo1-cipher-pass={{ pgbackrest_cipher_pass }}
           {% endif %}
           {% if pgbackrest_repo2_enabled | default(false) | bool %}
-          # Offsite S3-compatible repository (Telco-grade Phase 6)
+          # Offsite S3-compatible repository 
           repo2-type=s3
           repo2-s3-endpoint={{ pgbackrest_repo2_s3_endpoint }}
           repo2-s3-bucket={{ pgbackrest_repo2_s3_bucket }}
@@ -168,7 +169,7 @@
           {% endif %}
 
           # Server options
-          process-max={{ sz_pgbr_process_max | default(8) }}
+          process-max={{ pg_auto.per_host[inventory_hostname].pgbackrest_process_max }}
           log-level-console=info
           log-level-file=info
           start-fast=y
@@ -277,17 +278,18 @@
   become: true
   vars_files:
     - ../variables.yaml
+    - "{{ inventory_dir }}/.autotune/derived.json"
   vars:
     scope: "{{ patroni_scope }}"
     pgversion: "{{ pg_version }}"
-    data_dir: "{{ '/postgres/data/' ~ pgversion ~ '/' ~ scope if ansible_os_family == 'Debian' else '/var/lib/pgsql/' ~ pgversion ~ '/data/' ~ scope }}"
-    ssh_dir: "{{ '/var/lib/postgresql/.ssh' if ansible_os_family == 'Debian' else '/var/lib/pgsql/.ssh' }}"
+    data_dir: "{{ '/postgres/data/' ~ pgversion ~ '/' ~ scope if ansible_facts.os_family == 'Debian' else '/var/lib/pgsql/' ~ pgversion ~ '/data/' ~ scope }}"
+    ssh_dir: "{{ '/var/lib/postgresql/.ssh' if ansible_facts.os_family == 'Debian' else '/var/lib/pgsql/.ssh' }}"
 
   tasks:
     - name: Get pgBackRest node IP and hostname
       set_fact:
         backrest_node: "{{ groups['pg_backrest'][0] }}"
-        backrest_ip: "{{ hostvars[groups['pg_backrest'][0]]['ansible_default_ipv4']['address'] }}"
+        backrest_ip: "{{ hostvars[groups['pg_backrest'][0]]['ansible_facts.default_ipv4']['address'] }}"
 
     # Update hosts file entries
     - name: Remove existing pgBackRest entries
@@ -306,15 +308,15 @@
     - name: Remove existing PostgreSQL node entries
       lineinfile:
         path: /etc/hosts
-        regexp: "^\\s*{{ hostvars[item]['ansible_default_ipv4']['address'] }}\\s+{{ hostvars[item]['ansible_fqdn'] }}(\\s.*)?$"
+        regexp: "^\\s*{{ hostvars[item]['ansible_facts.default_ipv4']['address'] }}\\s+{{ hostvars[item]['ansible_facts.fqdn'] }}(\\s.*)?$"
         state: absent
       loop: "{{ groups['pg_nodes'] }}"
 
     - name: Add all PostgreSQL nodes to hosts file
       lineinfile:
         path: /etc/hosts
-        regexp: "^\\s*{{ hostvars[item]['ansible_default_ipv4']['address'] }}\\s+{{ hostvars[item]['ansible_fqdn'] }}(\\s.*)?$"
-        line: "{{ hostvars[item]['ansible_default_ipv4']['address'] }} {{ hostvars[item]['ansible_fqdn'] }}"
+        regexp: "^\\s*{{ hostvars[item]['ansible_facts.default_ipv4']['address'] }}\\s+{{ hostvars[item]['ansible_facts.fqdn'] }}(\\s.*)?$"
+        line: "{{ hostvars[item]['ansible_facts.default_ipv4']['address'] }} {{ hostvars[item]['ansible_facts.fqdn'] }}"
         state: present
       loop: "{{ groups['pg_nodes'] }}"
 
@@ -343,11 +345,11 @@
         name: percona-pgbackrest
         state: present
         update_cache: yes
-      when: ansible_os_family == "Debian"
+      when: ansible_facts.os_family == "Debian"
 
     - name: Enable CRB (CodeReady Builder) repo (RHEL/CentOS, pg_nodes)
       ansible.builtin.shell: dnf config-manager --set-enabled crb
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts.os_family == "RedHat"
       changed_when: false
       register: enable_crb
       ignore_errors: true
@@ -357,25 +359,25 @@
         name: epel-release
         state: present
         disable_gpg_check: true
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts.os_family == "RedHat"
 
     - name: Install libssh2 dependency (RHEL/CentOS, pg_nodes)
       ansible.builtin.dnf:
         name: libssh2
         state: present
         disable_gpg_check: true
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts.os_family == "RedHat"
 
     - name: Refresh dnf cache after enabling repos (RHEL/CentOS, pg_nodes)
       ansible.builtin.dnf:
         update_cache: yes
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts.os_family == "RedHat"
 
     - name: Install pgBackRest (RHEL/CentOS)
       dnf:
         name: percona-pgbackrest
         state: present
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts.os_family == "RedHat"
 
     # Set up SSH directory and authorized_keys for postgres user
     - name: Create SSH directory for postgres user
@@ -406,7 +408,7 @@
         line: "{{ pgbackrest_pubkey.stdout }}"
         state: present
 
-    # Telco-grade Phase 6: async archiving spool on the archive-push side.
+    # async archiving spool on the archive-push side.
     - name: Create pgBackRest async-archiving spool directory
       file:
         path: "{{ pgbackrest_spool_path | default('/var/spool/pgbackrest') }}"
@@ -430,14 +432,14 @@
           {% endif %}
 
           # General options
-          process-max={{ sz_pgbr_process_max | default(8) }}
+          process-max={{ pg_auto.per_host[inventory_hostname].pgbackrest_process_max }}
           log-level-console=info
           log-level-file=debug
           # Bound protocol reads so a hung/half-dead SSH session fails fast
           # instead of blocking restore_command (and promotion) for ~31min.
           protocol-timeout=30
           {% if pgbackrest_archive_async | default(true) | bool %}
-          # Telco-grade Phase 6: async archiving - WAL pushes stay off the
+          # async archiving - WAL pushes stay off the
           # database commit path. WARNING: once archive-push-queue-max is hit
           # pgBackRest DROPS WAL (PITR gap) - alert on the queue size early.
           archive-async=y
@@ -504,6 +506,64 @@
         group: postgres
         mode: '0600'
 
+    # ---------------------------------------------------------------
+    # Weekly restore test on the DB nodes: restores the newest backup into a
+    # scratch directory, starts it on a private socket and runs SELECT 1.
+    # The script does nothing on the primary and needs free space for a second
+    # copy of the data. See files/pgbackrest_restore_test.sh.
+    # ---------------------------------------------------------------
+    - name: Deploy the restore test script (DB nodes)
+      ansible.builtin.copy:
+        src: ../files/pgbackrest_restore_test.sh
+        dest: /usr/local/sbin/pgbackrest_restore_test.sh
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Deploy the restore test systemd service (DB nodes)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pgbackrest-restore-test.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=pgBackRest restore test (latest backup into a scratch directory)
+          After=network-online.target
+
+          [Service]
+          Type=oneshot
+          User=postgres
+          Environment=STANZA={{ scope }}
+          Environment=MODE=restore
+          Environment=PG_BIN={{ ('/usr/lib/postgresql/' ~ pg_version ~ '/bin') if ansible_facts.os_family == 'Debian' else ('/usr/pgsql-' ~ pg_version ~ '/bin') }}
+          ExecStart=/usr/local/sbin/pgbackrest_restore_test.sh
+          TimeoutStartSec=4h
+          Nice=10
+          IOSchedulingClass=idle
+
+    - name: Deploy the restore test systemd timer (DB nodes)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pgbackrest-restore-test.timer
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Weekly pgBackRest restore test
+
+          [Timer]
+          OnCalendar={{ pgbackrest_restore_test_calendar | default('Sun *-*-* 05:00:00') }}
+          RandomizedDelaySec=1h
+          Persistent=true
+          Unit=pgbackrest-restore-test.service
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: Enable the restore test timer (DB nodes)
+      ansible.builtin.systemd:
+        name: pgbackrest-restore-test.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+
 - name: Update Patroni Configuration for pgBackRest
   hosts: pg_nodes[0]
   become: true
@@ -513,7 +573,7 @@
     scope: "{{ patroni_scope }}"
     pgversion: "{{ pg_version }}"
     patroni_config_file: /etc/patroni/patroni.yml
-    data_dir: "{{ '/postgres/data/' ~ pgversion ~ '/' ~ scope if ansible_os_family == 'Debian' else '/var/lib/pgsql/' ~ pgversion ~ '/data/' ~ scope }}"
+    data_dir: "{{ '/postgres/data/' ~ pgversion ~ '/' ~ scope if ansible_facts.os_family == 'Debian' else '/var/lib/pgsql/' ~ pgversion ~ '/data/' ~ scope }}"
 
   tasks:
     # Aligned with playbooks/03_Configure_Patroni.yml, which ships archive_mode: "off" as
@@ -548,7 +608,7 @@
   vars_files:
     - ../variables.yaml
   vars:
-    ssh_dir: "{{ '/var/lib/postgresql/.ssh' if ansible_os_family == 'Debian' else '/var/lib/pgsql/.ssh' }}"
+    ssh_dir: "{{ '/var/lib/postgresql/.ssh' if ansible_facts.os_family == 'Debian' else '/var/lib/pgsql/.ssh' }}"
   tasks:
     # Fixed SSH key generation approach for PostgreSQL nodes
     - name: Generate SSH key pair for PostgreSQL nodes
@@ -577,7 +637,7 @@
     # Same race-guard as in the pg_nodes play: add all keys in ONE delegated
     # run_once task instead of per-node parallel writes to the shared file.
     - name: Add ALL PostgreSQL node public keys to pgBackRest server authorized_keys
-      authorized_key:
+      ansible.posix.authorized_key:
         user: postgres
         key: "{{ hostvars[item]['pg_node_pubkey'].stdout }}"
         state: present
@@ -628,7 +688,7 @@
     - name: Relabel .ssh directory for SELinux (RHEL/CentOS)
       command: restorecon -Rv {{ ssh_dir }}
       changed_when: false
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts.os_family == "RedHat"
 
 - name: Now start stanza creation
   hosts: pg_backrest
@@ -637,7 +697,7 @@
     - ../variables.yaml
   vars:
     scope: "{{ patroni_scope }}"
-    ssh_dir: "{{ '/var/lib/postgresql/.ssh' if ansible_os_family == 'Debian' else '/var/lib/pgsql/.ssh' }}"
+    ssh_dir: "{{ '/var/lib/postgresql/.ssh' if ansible_facts.os_family == 'Debian' else '/var/lib/pgsql/.ssh' }}"
   tasks:
     # pgBackRest connects OUT to each DB node; add all pg_node host keys to its known_hosts.
     # Use the .home.local fqdns from pg_nodes (matches pgbackrest.conf pgN-host values).
@@ -681,7 +741,7 @@
     - name: Relabel .ssh directory for SELinux (pgBackRest node, RHEL/CentOS)
       command: restorecon -Rv {{ ssh_dir }}
       changed_when: false
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts.os_family == "RedHat"
 
     - name: Create pgBackRest stanza
       command: sudo -iu postgres pgbackrest --stanza={{ scope }} stanza-create
@@ -695,7 +755,7 @@
       ignore_errors: yes
       timeout: 300
 
-    # Telco-grade Phase 6: verify the archive chain end to end after every
+    # verify the archive chain end to end after every
     # configuration change (checks that WAL in the repo is complete).
     - name: Check pgBackRest stanza and archive chain
       command: sudo -iu postgres pgbackrest --stanza={{ scope }} check
@@ -799,3 +859,58 @@
         - pgbackrest-full.timer
         - pgbackrest-diff.timer
         - pgbackrest-check.timer
+
+    # ---------------------------------------------------------------
+    # Weekly repository verification (checksums + WAL archive). The restore
+    # half of the test runs on the DB nodes (see the "Configure PostgreSQL
+    # nodes" play): this host lists the DB nodes as remote pgN-host entries and
+    # has no PostgreSQL binaries, so it cannot restore. A failed run fails the
+    # unit, so `systemctl --failed` shows it.
+    # ---------------------------------------------------------------
+    - name: Deploy the restore test script
+      ansible.builtin.copy:
+        src: ../files/pgbackrest_restore_test.sh
+        dest: /usr/local/sbin/pgbackrest_restore_test.sh
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Deploy the restore test systemd service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pgbackrest-restore-test.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=pgBackRest repository verification
+          After=network-online.target
+
+          [Service]
+          Type=oneshot
+          User=postgres
+          Environment=STANZA={{ scope }}
+          Environment=MODE=verify
+          ExecStart=/usr/local/sbin/pgbackrest_restore_test.sh
+          TimeoutStartSec=4h
+
+    - name: Deploy the restore test systemd timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pgbackrest-restore-test.timer
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Weekly pgBackRest repository verification
+
+          [Timer]
+          OnCalendar={{ pgbackrest_restore_test_calendar | default('Sun *-*-* 05:00:00') }}
+          Persistent=true
+          Unit=pgbackrest-restore-test.service
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: Enable and start the restore test timer
+      ansible.builtin.systemd:
+        name: pgbackrest-restore-test.timer
+        enabled: true
+        state: started
+        daemon_reload: true

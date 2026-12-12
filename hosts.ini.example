@@ -1,3 +1,6 @@
+# ansible_user=root is the documented lab default. The playbooks escalate with
+# become (sudo), so a non-root user with passwordless sudo should also work;
+# that path is not yet exercised by this repo's tests.
 [pg_nodes]
 db1 ansible_host=192.168.122.150 ansible_user=root
 db2 ansible_host=192.168.122.151 ansible_user=root

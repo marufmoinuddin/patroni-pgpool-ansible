@@ -26,8 +26,8 @@
   gather_facts: true
 
   vars:
-    pgpool_conf_dir: "{{ '/etc/pgpool2' if ansible_os_family == 'Debian' else '/etc/pgpool-II' }}"
-    pgpool_service_name: "{{ 'pgpool2' if ansible_os_family == 'Debian' else 'pgpool' }}"
+    pgpool_conf_dir: "{{ '/etc/pgpool2' if ansible_facts.os_family == 'Debian' else '/etc/pgpool-II' }}"
+    pgpool_service_name: "{{ 'pgpool2' if ansible_facts.os_family == 'Debian' else 'pgpool' }}"
     callback_script: /usr/local/sbin/pgpool_role_signal.sh
 
   tasks:

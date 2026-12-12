@@ -30,8 +30,8 @@ See [Server Planning](server-planning.md) for topology and sizing.
 ```bash
 git clone https://github.com/marufmoinuddin/patroni-pgpool-ansible.git
 cd patroni-pgpool-ansible
-cp hosts.ini.example hosts.ini
-vim hosts.ini
+cp hosts.ini.example hosts
+vim hosts
 ```
 
 The inventory looks like this:
@@ -75,7 +75,7 @@ ansible-vault encrypt variables.yaml
 
 | Variable | Description | Example |
 |----------|-------------|---------|
-| `patroni_scope` | Cluster name | `maruf` |
+| `patroni_scope` | Cluster name | `pgcluster` |
 | `postgres_password` | PostgreSQL superuser password | **strong random** |
 | `replicator_password` | Replication user password | **strong random** |
 | `patroni_admin_password` | Patroni REST API admin | **strong random** |
@@ -132,7 +132,7 @@ ansible-playbook -i hosts site.yml
 
 5. **pgBackRest stanza + first backup** — play 05 runs `stanza-create` and an initial `--type=full backup` automatically. Verify them (and schedule ongoing backups):
    ```bash
-   sudo -iu postgres pgbackrest --stanza=maruf info
+   sudo -iu postgres pgbackrest --stanza=pgcluster info
    ```
 
 6. **PMM (optional)** — PMM is **disabled by policy** in `site.yml` (play 07 is commented out). If you re-enable it, the PMM web UI is at `https://192.168.122.153:443` (user `admin` / your chosen password) and you should see 3 PostgreSQL nodes reporting metrics.

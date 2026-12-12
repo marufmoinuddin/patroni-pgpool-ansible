@@ -12,7 +12,7 @@
 | **etcd on 3 dedicated witnesses** (`etcd_group: "etcd_nodes"`) | 1 etcd node, **plus** a DB host crash never touches quorum | DCS and DB failure domains are decoupled |
 | etcd on **5 witnesses** | 2 etcd nodes | Tolerates two concurrent host losses end-to-end |
 
-To use dedicated witnesses: add an `[etcd_nodes]` group (odd member count) to `hosts.ini` and set `etcd_group: "etcd_nodes"` in `variables.yaml`. Playbook `02` targets that group; Patroni on `pg_nodes` then talks to **all** etcd endpoints (`etcd3.hosts`), so a local etcd failure never blinds Patroni.
+To use dedicated witnesses: add an `[etcd_nodes]` group (odd member count) to `hosts` and set `etcd_group: "etcd_nodes"` in `variables.yaml`. Playbook `02` targets that group; Patroni on `pg_nodes` then talks to **all** etcd endpoints (`etcd3.hosts`), so a local etcd failure never blinds Patroni.
 
 ## Fencing: softdog Watchdog (split-brain protection)
 
@@ -38,7 +38,7 @@ To use dedicated witnesses: add an `[etcd_nodes]` group (odd member count) to `h
 
 | Timer | Interval | What it does |
 |-------|----------|--------------|
-| `patroni-self-heal.timer` | 30s | Restarts a **crashed/stopped/failed local** Patroni member. Never touches the leader. Remote crashed members are logged + alerted (manual `patronictl reinit maruf <member>` for corrupt data dirs) |
+| `patroni-self-heal.timer` | 30s | Restarts a **crashed/stopped/failed local** Patroni member. Never touches the leader. Remote crashed members are logged + alerted (manual `patronictl reinit pgcluster <member>` for corrupt data dirs) |
 | `cluster-health.timer` | 60s | Checks etcd quorum, Patroni leader, pgpool watchdog quorum, backend status, VIP presence. Logs to `/var/log/patroni/cluster_health.log`, writes Prometheus textfile metrics for PMM, fires `health_alert_command` on CRITICAL |
 
 Metrics exposed (scraped by PMM's node_exporter textfile collector):
@@ -90,6 +90,4 @@ No HA topology survives every node dying at once — that is disaster recovery, 
 
 ## Further Reading
 
-- [Validation](../operations/validation.md) — the fault-injection evidence behind these fixes
-- [FAILOVER_TESTING.md](../troubleshooting/failover-testing.md) — how to reproduce the tests
 - [Operations Guide](../operations/operations.md) — health timers and event logs

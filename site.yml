@@ -2,6 +2,9 @@
 # Master playbook to deploy the complete Percona Patroni + Pgpool-II HA cluster
 # Run with: ansible-playbook -i hosts site.yml --ask-become-pass
 
+# 00 measures the nodes and derives every PostgreSQL, Patroni, etcd and pgpool
+# value once; playbooks 02-05 read that single file.
+- import_playbook: playbooks/00_Autotune.yml
 - import_playbook: playbooks/01_Install_Percona.yml
 - import_playbook: playbooks/02_Configure_Etcd.yml
 - import_playbook: playbooks/03_Configure_Patroni.yml
@@ -10,9 +13,8 @@
 # PMM is DISABLED BY POLICY (2026-08-11): Docker/PMM alongside
 # ClickHouse/Grafana/VictoriaMetrics saturated br1 (2 vCPU) and wedged its
 # sshd path (Test 2 root cause). Do NOT re-enable without an explicit
-# decision + br1 resize / metrics-stack split. See README §12.8.
+# decision + br1 resize / metrics-stack split. Reference steps: docs/deployment/manual.md (Phase 6).
 #- import_playbook: playbooks/07_Install_Pmm_Monitoring.yml
 - import_playbook: playbooks/06_Configure_Cluster_Health.yml
-# Telco-grade Phase 4: hardware-derived sizing (hugepages, kernel settings,
-# cluster-wide PostgreSQL parameters via the Patroni DCS).
+# Read-only sizing check after install (DCS drift, pool input, certificates).
 - import_playbook: playbooks/08_Apply_Sizing.yml

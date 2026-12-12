@@ -8,7 +8,7 @@
 |------|-------------------------|-----------------------------------|
 | Package manager | `dnf` | `apt` (with `apt update`) |
 | Percona repo | RPM + `percona-release setup ppg-16` | `.deb` + `percona-release setup ppg-16` |
-| PostgreSQL data dir | `/var/lib/pgsql/16/data/maruf` | `/postgres/data/16/maruf` |
+| PostgreSQL data dir | `/var/lib/pgsql/16/data/pgcluster` | `/postgres/data/16/pgcluster` |
 | PostgreSQL bin dir | `/usr/pgsql-16/bin` | `/usr/lib/postgresql/16/bin` |
 | PostgreSQL service | `postgresql-16` (systemd) | `postgresql` (via `pg_ctlcluster`) |
 | Patroni binary | `/usr/bin/patroni` | `/bin/patroni` |
@@ -18,6 +18,81 @@
 | Postgres user home | `/var/lib/pgsql` | `/var/lib/postgresql` |
 
 ---
+
+## Step 0 — Derive the configuration (pg_autotune, do this first)
+
+The Ansible path measures these values with `playbooks/00_Autotune.yml` and writes them to `.autotune/derived.json`. By hand, you run the same calculator (`tools/pg_autotune.py`, same formulas) on facts you read from each node. Every number in Phases 2–5 comes from one run of it, so use one derived file for the whole cluster.
+
+Read these on **each DB node** (db1, db2, db3) and on the **backup node**:
+
+```bash
+nproc                                                    # cores
+free -m | awk '/^Mem:/{print $2}'                        # RAM in MB
+cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo "max 100000"   # cgroup CPU limit ('max' = none)
+cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max    # cgroup memory limit ('max' = none)
+timedatectl show -p NTPSynchronized --value              # must print yes
+df -B1 --output=size,avail /var/lib | tail -1            # data volume: total and free bytes
+lsblk -no PKNAME "$(findmnt -n -o SOURCE --target /var/lib)" | head -1   # parent disk, e.g. nvme0n1
+cat /sys/block/<disk>/queue/rotational                   # 0 = SSD/NVMe, 1 = HDD
+```
+
+Round-trip time, from each DB node to each other DB node:
+
+```bash
+ping -c 20 -i 0.2 -q <other-node-IP> | tail -1 | awk -F'/' '{print $6}'   # max RTT in ms
+```
+
+Two optional measurements make the etcd and clock checks stricter. The Ansible path always takes them; by hand, add them to each node entry when you can:
+
+```bash
+# WAL-style fsync latency in ms (etcd needs the heartbeat to exceed twice this). Run on a DB node:
+dd if=/dev/zero of=/var/lib/.fsync-test bs=4k count=200 oflag=dsync 2>&1 | tail -1 | awk '{printf "%.2f\n", $(NF-3)/200*1000}'; rm -f /var/lib/.fsync-test
+# Clock offset in ms (negative when the clock is behind); the calculator refuses more than 100 ms:
+chronyc tracking | awk '/System time/{v=$4*1000; if ($6=="slow") v=-v; printf "%.3f\n", v}'
+```
+
+Put the results in `fsync_ms` and `clock_skew_ms`. If etcd runs on separate hosts, list them under `witness_nodes` with only `name`, `rtt_max_ms` and `fsync_ms`; their RTT and fsync count toward the limits, their CPU and RAM do not.
+
+Write the facts to a file on your workstation, one entry per node. The backup node goes in `backup_nodes`. Convert bytes to GB for `wal_gb`, `wal_free_gb` and `data_free_gb`. Set `storage` to `nvme`, `ssd` or `hdd`, and set `rtt_max_ms` on each DB node to the largest value it measured:
+
+```json
+{
+  "pg_version": 16,
+  "nodes": [
+    {"name": "db1", "cores": 8, "ram_mb": 32768, "cgroup_cpu_max": "max 100000",
+     "cgroup_mem_max": "max", "storage": "nvme", "wal_gb": 200,
+     "wal_free_gb": 150, "data_free_gb": 300, "ntp_synced": true, "rtt_max_ms": 0.4},
+    {"name": "db2", "...": "same fields, measured on db2"},
+    {"name": "db3", "...": "same fields, measured on db3"}
+  ],
+  "backup_nodes": [
+    {"name": "db-backup", "...": "same fields, measured on the backup node"}
+  ]
+}
+```
+
+Run the calculator from the repository root and keep the output:
+
+```bash
+python3 tools/pg_autotune.py < facts.json > derived.json
+```
+
+If the calculator refuses (for example, mixed hardware or RTT above 100 ms), it prints the cause and exits with status 2. Fix the cause and run it again. It never writes a configuration it cannot defend.
+
+Use `derived.json` in the phases below:
+
+| Derived key | Where it goes |
+|-------------|---------------|
+| `etcd.heartbeat_interval_ms`, `etcd.election_timeout_ms` | Phase 2, etcd unit (`--heartbeat-interval`, `--election-timeout`) |
+| `patroni.ttl`, `patroni.loop_wait`, `patroni.retry_timeout` | Phase 3, `bootstrap.dcs` |
+| `postgresql.*` (`max_connections`, `shared_buffers_mb`, `work_mem_mb`, ...) | Phase 3, `bootstrap.dcs.postgresql.parameters` |
+| `postgresql_extra.*` (only present for newer majors, e.g. `io_workers` on 18+) | Phase 3, same `parameters` block; omit when the object is empty |
+| `per_host.<node>.kernel` | Phase 3, kernel settings (before PostgreSQL starts) |
+| `pgpool.num_init_children`, `pgpool.max_pool`, `pgpool.reserved_connections`, `pgpool.listen_backlog_multiplier` | Phase 4, `pgpool.conf` pooling block |
+| `pgpool.health_check_period`, `pgpool.sr_check_period` | Phase 4, `pgpool.conf` health checks |
+| `per_host.<backup-node>.pgbackrest_process_max` | Phase 5, `pgbackrest.conf` on the backup node |
+
+Keep the derived file. Re-run this step when hardware changes, then apply the changed values to the same files and restart the affected service one node at a time.
 
 ## Phase 0 — OS Preparation (all 4 nodes)
 
@@ -157,7 +232,9 @@ ExecStart=/usr/bin/etcd \
   --listen-client-urls http://${THIS_IP}:2379 \
   --initial-cluster ${CLUSTER} \
   --initial-cluster-state ${CLUSTER_STATE} \
-  --initial-cluster-token ${TOKEN}
+  --initial-cluster-token ${TOKEN} \
+  --heartbeat-interval <etcd.heartbeat_interval_ms from Step 0> \
+  --election-timeout <etcd.election_timeout_ms from Step 0>
 
 Restart=always
 RestartSec=5
@@ -188,7 +265,7 @@ Create `/etc/patroni/patroni.yml` on **each** node. The structure is the same ev
 ```yaml
 # /etc/patroni/patroni.yml  (db1 example)
 namespace: percona_lab
-scope: maruf
+scope: pgcluster
 name: db1                       # db2 / db3 on the other nodes
 
 restapi:
@@ -208,9 +285,11 @@ watchdog:
 
 bootstrap:
   dcs:
-    ttl: 30
-    loop_wait: 10
-    retry_timeout: 10
+    # From Step 0 (patroni.ttl / loop_wait / retry_timeout). RTT up to 20 ms: 20 / 5 / 5.
+    # RTT 20–100 ms: 30 / 5 / 10. loop_wait + 2 x retry_timeout must stay <= ttl.
+    ttl: 20
+    loop_wait: 5
+    retry_timeout: 5
     maximum_lag_on_failover: 1048576
 
     postgresql:
@@ -224,7 +303,14 @@ bootstrap:
         wal_log_hints: "on"
         wal_keep_size: "1GB"
         logging_collector: "on"
-        # max_wal_size is pgtune-calculated dynamically in the playbook (not a fixed 10GB)
+        # Autotuned values from Step 0 (postgresql.* in derived.json). Add them here:
+        #   shared_buffers, effective_cache_size, work_mem, maintenance_work_mem,
+        #   max_connections, wal_buffers, min_wal_size / max_wal_size (from *_gb),
+        #   max_slot_wal_keep_size (from max_slot_wal_keep_size_gb), random_page_cost,
+        #   effective_io_concurrency, max_worker_processes, max_parallel_workers,
+        #   max_parallel_workers_per_gather, max_parallel_maintenance_workers,
+        #   autovacuum_max_workers, jit, and huge_pages: try (switch to on after the lab check)
+        #   Also set: password_encryption: scram-sha-256 (explicit; new passwords become SCRAM verifiers)
         archive_mode: "off"
         archive_timeout: 600s
         # NOTE: no archive_command here — archiving is OFF by default. If you run
@@ -236,10 +322,13 @@ bootstrap:
     - data-checksums
 
   pg_hba:
-    - host replication replicator 127.0.0.1/32 trust
-    - host replication replicator 0.0.0.0/0 scram-sha-256
-    - host all all 0.0.0.0/0 scram-sha-256
-    - host all all ::0/0 scram-sha-256
+    # Mirrors playbook 03: no trust, no 0.0.0.0/0. Replace 192.168.122.0/24
+    # with your DB-node subnet; use hostssl instead of host when TLS is on.
+    - local all all peer
+    - host replication replicator 127.0.0.1/32 scram-sha-256
+    - host replication replicator ::1/128 scram-sha-256
+    - host replication replicator 192.168.122.0/24 scram-sha-256
+    - host all all 192.168.122.0/24 scram-sha-256
 
   users:
     admin:
@@ -262,7 +351,7 @@ postgresql:
   cluster_name: cluster_1
   listen: 0.0.0.0:5432
   connect_address: 192.168.122.150:5432   # this node's IP
-  data_dir: /postgres/data/16/maruf         # DEBIAN PATH — change for RHEL below
+  data_dir: /postgres/data/16/pgcluster         # DEBIAN PATH — change for RHEL below
   bin_dir: /usr/lib/postgresql/16/bin      # DEBIAN PATH — change for RHEL below
   pgpass: /tmp/pgpass0
   authentication:
@@ -294,8 +383,24 @@ tags:
 ```
 
 > 📋 **Path differences for `patroni.yml`:**
-> - **RHEL/CentOS:** `data_dir: /var/lib/pgsql/16/data/maruf`, `bin_dir: /usr/pgsql-16/bin`
-> - **Debian/Ubuntu:** `data_dir: /postgres/data/16/maruf`, `bin_dir: /usr/lib/postgresql/16/bin`
+> - **RHEL/CentOS:** `data_dir: /var/lib/pgsql/16/data/pgcluster`, `bin_dir: /usr/pgsql-16/bin`
+> - **Debian/Ubuntu:** `data_dir: /postgres/data/16/pgcluster`, `bin_dir: /usr/lib/postgresql/16/bin`
+
+#### Kernel settings (apply before PostgreSQL starts)
+
+Hugepages must be allocated before PostgreSQL starts. Write the `per_host.<node>.kernel` values from Step 0 to `/etc/sysctl.d/90-postgres.conf` on each DB node, then load them:
+
+```bash
+cat > /etc/sysctl.d/90-postgres.conf <<'SYSCTL'
+vm.nr_hugepages = <kernel["vm.nr_hugepages"] from Step 0>
+vm.dirty_background_bytes = <kernel["vm.dirty_background_bytes"] from Step 0>
+vm.dirty_bytes = <kernel["vm.dirty_bytes"] from Step 0>
+vm.swappiness = 1
+net.core.somaxconn = 4096
+SYSCTL
+sysctl -p /etc/sysctl.d/90-postgres.conf
+grep HugePages_Total /proc/meminfo     # must equal vm.nr_hugepages; if not, reboot or drain the node
+```
 
 #### Initialize PostgreSQL + systemd unit
 
@@ -343,10 +448,10 @@ mkdir -p /postgres/data/16 /etc/patroni
 chown -R postgres:postgres /postgres
 
 # On PRIMARY (db1) only:
-pg_createcluster 16 maruf -d /postgres/data/16/maruf
+pg_createcluster 16 pgcluster -d /postgres/data/16/pgcluster
 
 # Stop it so Patroni can take over
-pg_ctlcluster 16 maruf stop
+pg_ctlcluster 16 pgcluster stop
 
 # systemd unit (Patroni binary at /bin/patroni)
 cat > /etc/systemd/system/patroni.service <<'EOF'
@@ -404,10 +509,10 @@ patronictl -c /etc/patroni/patroni.yml list
 The full `pgpool.conf` is long — here is the **watchdog-relevant essence** (per node; the `pgpool_node_id` file differs: `0`, `1`, `2`).
 
 > 📋 **Config directory and package version differences:**
-> - **RHEL/CentOS:** `/etc/pgpool-II`, pgpool-II 4.7 (Percona package), watchdog in **separate `pgpool_watchdog.conf`**
+> - **RHEL/CentOS:** `/etc/pgpool-II`, pgpool-II 4.7 (Percona package), watchdog **inline in `pgpool.conf`**
 > - **Debian/Ubuntu:** `/etc/pgpool2`, pgpool-II 4.7 (PGDG repo), watchdog **inline in `pgpool.conf`**
 
-#### RHEL/CentOS (pgpool-II 4.7) — Separate Watchdog Config
+#### RHEL/CentOS (pgpool-II 4.7) — Watchdog in pgpool.conf
 
 ```ini
 # pgpool.conf  (db1 example — key lines)
@@ -418,29 +523,35 @@ socket_dir = '/var/run/postgresql'
 backend_hostname0 = '192.168.122.150'
 backend_port0 = 5432
 backend_weight0 = 1
-backend_data_directory0 = '/var/lib/pgsql/16/data/maruf'   # RHEL PATH
+backend_data_directory0 = '/var/lib/pgsql/16/data/pgcluster'   # RHEL PATH
 backend_flag0 = 'ALLOW_TO_FAILOVER'
 
 backend_hostname1 = '192.168.122.151'
 backend_port1 = 5432
 backend_weight1 = 1
-backend_data_directory1 = '/var/lib/pgsql/16/data/maruf'   # RHEL PATH
+backend_data_directory1 = '/var/lib/pgsql/16/data/pgcluster'   # RHEL PATH
 backend_flag1 = 'ALLOW_TO_FAILOVER'
 
 backend_hostname2 = '192.168.122.152'
 backend_port2 = 5432
 backend_weight2 = 1
-backend_data_directory2 = '/var/lib/pgsql/16/data/maruf'   # RHEL PATH
+backend_data_directory2 = '/var/lib/pgsql/16/data/pgcluster'   # RHEL PATH
 backend_flag2 = 'ALLOW_TO_FAILOVER'
 
+# Pooling (from Step 0, pgpool block in derived.json)
+num_init_children = <pgpool.num_init_children>
+max_pool = <pgpool.max_pool>
+reserved_connections = <pgpool.reserved_connections>
+listen_backlog_multiplier = <pgpool.listen_backlog_multiplier>
+
 # Health checks
-health_check_period = 5
+health_check_period = <pgpool.health_check_period>
 health_check_timeout = 10
 health_check_user = 'pgpool'
 health_check_password = 'CHANGE_ME_HEALTH'
 
 # Streaming replication check
-sr_check_period = 3
+sr_check_period = <pgpool.sr_check_period>
 sr_check_user = 'pgpool'
 sr_check_password = 'CHANGE_ME_HEALTH'
 delay_threshold = 10000000
@@ -451,10 +562,10 @@ pcp_port = 9898
 pcp_socket_dir = '/var/run/postgresql'
 ```
 
-And the watchdog section in **separate `pgpool_watchdog.conf`** (4.7 parameter names):
+And the watchdog section, inside the same `pgpool.conf` (4.7 parameter names):
 
 ```ini
-# pgpool_watchdog.conf (db1 example)
+# watchdog section of pgpool.conf (db1 example)
 use_watchdog = on
 wd_lifecheck_method = heartbeat
 wd_monitoring_interfaces_list = 'eth0'
@@ -508,29 +619,35 @@ socket_dir = '/var/run/postgresql'
 backend_hostname0 = '192.168.122.150'
 backend_port0 = 5432
 backend_weight0 = 1
-backend_data_directory0 = '/postgres/data/16/maruf'   # DEBIAN PATH
+backend_data_directory0 = '/postgres/data/16/pgcluster'   # DEBIAN PATH
 backend_flag0 = 'ALLOW_TO_FAILOVER'
 
 backend_hostname1 = '192.168.122.151'
 backend_port1 = 5432
 backend_weight1 = 1
-backend_data_directory1 = '/postgres/data/16/maruf'   # DEBIAN PATH
+backend_data_directory1 = '/postgres/data/16/pgcluster'   # DEBIAN PATH
 backend_flag1 = 'ALLOW_TO_FAILOVER'
 
 backend_hostname2 = '192.168.122.152'
 backend_port2 = 5432
 backend_weight2 = 1
-backend_data_directory2 = '/postgres/data/16/maruf'   # DEBIAN PATH
+backend_data_directory2 = '/postgres/data/16/pgcluster'   # DEBIAN PATH
 backend_flag2 = 'ALLOW_TO_FAILOVER'
 
+# Pooling (from Step 0, pgpool block in derived.json)
+num_init_children = <pgpool.num_init_children>
+max_pool = <pgpool.max_pool>
+reserved_connections = <pgpool.reserved_connections>
+listen_backlog_multiplier = <pgpool.listen_backlog_multiplier>
+
 # Health checks
-health_check_period = 5
+health_check_period = <pgpool.health_check_period>
 health_check_timeout = 10
 health_check_user = 'pgpool'
 health_check_password = 'CHANGE_ME_HEALTH'
 
 # Streaming replication check
-sr_check_period = 3
+sr_check_period = <pgpool.sr_check_period>
 sr_check_user = 'pgpool'
 sr_check_password = 'CHANGE_ME_HEALTH'
 delay_threshold = 10000000
@@ -579,10 +696,10 @@ arping_cmd = '/usr/sbin/arping -U 192.168.122.200 -w 1 -I enp3s0'
 ```
 
 > 🔑 **Debian vs RHEL parameter differences (both 4.7):**
-> | 4.7 (CentOS, separate file) | 4.7 (Debian, inline) |
+> | 4.7 (CentOS) | 4.7 (Debian) |
 > |-----------------------------|------------------------|
 > | `delegate_ip` | `delegate_IP` (uppercase) |
-> | `pgpool_watchdog.conf` | inline in `pgpool.conf` |
+> | watchdog inline in `pgpool.conf` | watchdog inline in `pgpool.conf` |
 > | (all other watchdog params identical) | |
 
 Per-node files (identical on both distros except config dir):
@@ -606,9 +723,14 @@ chmod 440 /etc/sudoers.d/pgpool-vip
 Create the PCP passfile and pool password file:
 
 ```bash
-# PCP user (pgpool_pcp / your password) — MD5 hash
-# NOTE: the playbook computes this via Ansible's hash('md5') filter (not pg_md5)
-# so passwords containing shell metacharacters like '$' are hashed correctly.
+# PCP user (pgpool_pcp / your password) — MD5 hash.
+# pgpool-II 4.7 accepts ONLY an MD5 hash in pcp.conf (documented format, made with
+# pg_md5). It is the one MD5 use left in the stack and only guards the pcp_* channel:
+# use a long random password that is not reused anywhere, and firewall port 9898
+# to the DB nodes (PCP has no access list; the role-signal script needs it
+# reachable between nodes). The playbook computes the hash with Ansible's
+# hash('md5') filter so passwords containing '$' are hashed correctly.
+# There is no PostgreSQL role for the PCP user any more.
 pg_md5 -p -u pgpool_pcp   # manual alternative → /etc/pgpool-II/pcp.conf
 
 # PostgreSQL user passwords for pgpool (plaintext file works with SCRAM)
@@ -618,7 +740,20 @@ echo "pgpool:CHANGE_ME_PGPOOL"            >> /etc/pgpool-II/pool_passwd
 echo "postgres:CHANGE_ME_POSTGRES"        >> /etc/pgpool-II/pool_passwd
 chown postgres:postgres /etc/pgpool-II/pool_passwd /etc/pgpool-II/pcp.conf
 chmod 0640 /etc/pgpool-II/pool_passwd /etc/pgpool-II/pcp.conf
+
+# Client authentication through pgpool: SCRAM only, no trust, no 0.0.0.0/0.
+# Replace the subnet with your DB-node subnet and add application networks.
+cat > /etc/pgpool-II/pool_hba.conf <<'EOF'
+# TYPE  DATABASE  USER  ADDRESS            METHOD
+local   all       all                      scram-sha-256
+host    all       all   127.0.0.1/32       scram-sha-256
+host    all       all   ::1/128            scram-sha-256
+host    all       all   192.168.122.0/24   scram-sha-256
+EOF
+chown postgres:postgres /etc/pgpool-II/pool_hba.conf
 ```
+
+Optional (the playbook's `pgpool_encrypt_passwords: true`): keep the pgpool passwords AES-encrypted. Create one key, copy the **same** file to every pgpool node as `~postgres/.pgpoolkey` (mode 0600), then write the encrypted strings with `pg_enc -k ~postgres/.pgpoolkey '<password>'`. Prefix the output with `AES` in `pool_passwd` (`user:AES<output>`) and in the `health_check_password` / `sr_check_password` lines of `pgpool.conf`. This path has not been run on a cluster yet; check that pgpool starts and authenticates on every node.
 
 > 📋 **Config dir for these files:**
 > - **RHEL/CentOS:** `/etc/pgpool-II/`
@@ -686,12 +821,14 @@ cat > /etc/pgbackrest.conf <<'EOF'
 [global]
 repo1-path = /postgres/pgbackup
 repo1-retention-archive-type = full
-repo1-retention-full = 1
+process-max = <per_host.db-backup.pgbackrest_process_max from Step 0>
+repo1-retention-full = 2
+repo1-retention-diff = 7
 
-[maruf]
+[pgcluster]
 pg1-host = db1                          # hostname (the playbook uses node fqdn)
 pg1-host-user = postgres
-pg1-path = /postgres/data/16/maruf      # DEBIAN PATH — change for RHEL
+pg1-path = /postgres/data/16/pgcluster      # DEBIAN PATH — change for RHEL
 pg1-port = 5432
 EOF
 
@@ -702,23 +839,127 @@ repo1-host = db-backup                  # hostname of the backup node
 repo1-host-user = postgres
 protocol-timeout = 30                   # fail fast on a hung SSH session
 
-[maruf]
-pg1-path = /postgres/data/16/maruf      # DEBIAN PATH — change for RHEL
+[pgcluster]
+pg1-path = /postgres/data/16/pgcluster      # DEBIAN PATH — change for RHEL
 EOF
 ```
 
 > 📋 **pgBackRest `pg1-path` values:**
-> - **RHEL/CentOS:** `/var/lib/pgsql/16/data/maruf`
-> - **Debian/Ubuntu:** `/postgres/data/16/maruf`
+> - **RHEL/CentOS:** `/var/lib/pgsql/16/data/pgcluster`
+> - **Debian/Ubuntu:** `/postgres/data/16/pgcluster`
 
 ```bash
 # Create the stanza, then the first full backup (on the backup node)
-sudo -iu postgres pgbackrest --stanza=maruf stanza-create
-sudo -iu postgres pgbackrest --stanza=maruf --type=full backup
-sudo -iu postgres pgbackrest --stanza=maruf info
+sudo -iu postgres pgbackrest --stanza=pgcluster stanza-create
+sudo -iu postgres pgbackrest --stanza=pgcluster --type=full backup
+sudo -iu postgres pgbackrest --stanza=pgcluster info
 ```
 
-> When you run pgBackRest (play 05), it re-enables `archive_mode` and sets the `archive_command` to `pgbackrest --stanza=maruf archive-push …/pg_wal/%f` (and `restore_command` to `pgbackrest … archive-get`). Archiving must be enabled **before** the first backup for a complete PITR chain.
+> When you run pgBackRest (play 05), it re-enables `archive_mode` and sets the `archive_command` to `pgbackrest --stanza=pgcluster archive-push …/pg_wal/%f` (and `restore_command` to `pgbackrest … archive-get`). Archiving must be enabled **before** the first backup for a complete PITR chain.
+
+### Phase 5b — Backup verification timers (optional but recommended)
+
+Playbook 05 deploys two weekly jobs, both from `files/pgbackrest_restore_test.sh`. The same file runs in two modes because the **backup node cannot restore** (its `pgbackrest.conf` lists the PG nodes as remote hosts and it has no PostgreSQL binaries).
+
+**On the backup node** (`MODE=verify`: checksums and WAL archive of the repository), as root:
+
+```bash
+install -m 0755 files/pgbackrest_restore_test.sh /usr/local/sbin/pgbackrest_restore_test.sh
+
+cat > /etc/systemd/system/pgbackrest-restore-test.service <<'UNIT'
+[Unit]
+Description=pgBackRest repository verification
+[Service]
+Type=oneshot
+User=postgres
+Environment=STANZA=pgcluster
+Environment=MODE=verify
+ExecStart=/usr/local/sbin/pgbackrest_restore_test.sh
+TimeoutStartSec=4h
+UNIT
+
+cat > /etc/systemd/system/pgbackrest-restore-test.timer <<'UNIT'
+[Unit]
+Description=Weekly pgBackRest repository verification
+[Timer]
+OnCalendar=Sun *-*-* 05:00:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+systemctl daemon-reload && systemctl enable --now pgbackrest-restore-test.timer
+```
+
+**On each PG node** (`MODE=restore`: restore the newest backup into a scratch directory, start it on a private socket, `SELECT 1`, delete it). The script exits 0 without doing anything on the primary, and fails if the filesystem lacks room for a second copy of the data:
+
+```bash
+install -m 0755 files/pgbackrest_restore_test.sh /usr/local/sbin/pgbackrest_restore_test.sh
+
+cat > /etc/systemd/system/pgbackrest-restore-test.service <<'UNIT'
+[Unit]
+Description=pgBackRest restore test (latest backup into a scratch directory)
+[Service]
+Type=oneshot
+User=postgres
+Environment=STANZA=pgcluster
+Environment=MODE=restore
+Environment=PG_BIN=/usr/lib/postgresql/16/bin
+ExecStart=/usr/local/sbin/pgbackrest_restore_test.sh
+TimeoutStartSec=4h
+Nice=10
+IOSchedulingClass=idle
+UNIT
+
+cat > /etc/systemd/system/pgbackrest-restore-test.timer <<'UNIT'
+[Unit]
+Description=Weekly pgBackRest restore test
+[Timer]
+OnCalendar=Sun *-*-* 05:00:00
+RandomizedDelaySec=1h
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+systemctl daemon-reload && systemctl enable --now pgbackrest-restore-test.timer
+```
+
+`PG_BIN` is `/usr/pgsql-16/bin` on RHEL-family hosts. Run once to check: `systemctl start pgbackrest-restore-test.service; journalctl -u pgbackrest-restore-test`.
+
+### Phase 6a — Configuration drift check (PG nodes, optional)
+
+Playbook 06 installs a daily report-only comparison of the live Patroni DCS against the Step 0 derived values. By hand, on each PG node:
+
+```bash
+install -d /etc/patroni && install -m 0640 -o postgres derived.json /etc/patroni/derived.json   # the Step 0 output
+install -m 0755 files/pg_config_drift.py /usr/local/sbin/pg_config_drift.py
+
+cat > /etc/systemd/system/pg-config-drift.service <<'UNIT'
+[Unit]
+Description=Compare live Patroni/PostgreSQL settings with derived configuration
+[Service]
+Type=oneshot
+User=postgres
+ExecStart=/usr/local/sbin/pg_config_drift.py
+UNIT
+
+cat > /etc/systemd/system/pg-config-drift.timer <<'UNIT'
+[Unit]
+Description=Daily configuration drift check
+[Timer]
+OnCalendar=*-*-* 04:15:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+
+systemctl daemon-reload && systemctl enable --now pg-config-drift.timer
+```
+
+A drifted value makes the unit fail (exit 1; exit 2 = check could not run). It never changes the DCS or restarts anything.
+
+### Pool sizing at pgpool time
+
+Playbook 04 counts the connectable non-template databases on the primary and recomputes the pooling values before writing `pgpool.conf`. By hand: re-run Step 0 with `pool_pairs` set to that count (`psql -Atc "select count(*) from pg_database where datallowconn and not datistemplate"`) before filling the pgpool numbers.
 
 ---
 

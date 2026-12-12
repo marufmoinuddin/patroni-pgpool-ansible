@@ -1,0 +1,207 @@
+---
+# =============================================================================
+# 00 Autotune: measure every DB node, then derive PostgreSQL, Patroni, etcd,
+# pgpool-II and kernel settings from those measurements (formulas:
+# filter_plugins/pg_autotune.py). Nothing here is typed by hand except
+# the overrides in group_vars/all/sizing_inputs.yml.
+#
+# Output: <inventory dir>/.autotune/derived.json (gitignored). Every later
+# playbook reads that one file through vars_files, so the values are computed
+# once and are the same before bootstrap, in pgpool, and in the drift check.
+#
+# Run this first (site.yml does). Re-running is safe: it only rewrites the
+# derived file, and the previous one is kept as derived.json.prev so changes
+# show up in the diff.
+# =============================================================================
+- name: Measure DB nodes and the backup host (cgroup limits, storage, WAL, NTP, RTT)
+  hosts: pg_nodes:pg_backrest:etcd_nodes
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Read cgroup CPU and memory limits (cgroup v2; 'max' means no limit)
+      ansible.builtin.shell: |
+        cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo "max 100000"
+        cat /sys/fs/cgroup/memory.max 2>/dev/null || echo "max"
+      args:
+        executable: /bin/bash
+      register: autotune_cgroup
+      changed_when: false
+
+    - name: Choose the data path to measure (OS-specific, falls back to /var/lib)
+      ansible.builtin.set_fact:
+        autotune_data_path: "{{ '/postgres' if ansible_facts.os_family == 'Debian' else '/var/lib/pgsql' }}"
+
+    - name: Measure storage class and the data and WAL volumes
+      ansible.builtin.shell: |
+        p='{{ autotune_data_path }}'; [ -e "$p" ] || p=/var/lib
+        src=$(findmnt -n -o SOURCE --target "$p" | head -1)
+        parent=$(lsblk -no PKNAME "$src" 2>/dev/null | head -1)
+        dev=${parent:-$(basename "$src")}
+        case "$dev" in
+          nvme*) storage=nvme ;;
+          *)
+            if [ ! -r "/sys/block/$dev/queue/rotational" ]; then storage=unknown
+            elif [ "$(cat /sys/block/$dev/queue/rotational)" = 1 ]; then storage=hdd
+            else storage=ssd; fi ;;
+        esac
+        w="$p"; mountpoint -q /pgwal 2>/dev/null && w=/pgwal
+        read dsz dav < <(df -B1 --output=size,avail "$p" | tail -1)
+        read wsz wav < <(df -B1 --output=size,avail "$w" | tail -1)
+        echo "$storage $dsz $dav $wsz $wav"
+      args:
+        executable: /bin/bash
+      register: autotune_volumes
+      changed_when: false
+
+    - name: Measure WAL-style fsync latency (200 synchronous 4 KiB writes; etcd needs this)
+      ansible.builtin.shell: |
+        p='{{ autotune_data_path }}'; [ -d "$p" ] || p=/var/lib
+        f="$p/.autotune-fsync.$$"
+        # The last line of dd output ends with seconds then rate. Divide by 200 writes for ms per write.
+        dd if=/dev/zero of="$f" bs=4k count=200 oflag=dsync 2>&1 | tail -1 | awk '/copied/ && $(NF-3)+0 > 0 {printf "%.2f\n", $(NF-3)/200*1000}'
+        rm -f "$f"
+      args:
+        executable: /bin/bash
+      register: autotune_fsync
+      changed_when: false
+      failed_when: false
+
+    - name: Measure clock offset against NTP (chrony; empty when chrony is not used)
+      ansible.builtin.shell: |
+        chronyc tracking 2>/dev/null | awk '/System time/{v=$4*1000; if ($6=="slow") v=-v; printf "%.3f\n", v}'
+      args:
+        executable: /bin/bash
+      register: autotune_skew
+      changed_when: false
+      failed_when: false
+
+    - name: Check NTP synchronisation
+      ansible.builtin.command: timedatectl show -p NTPSynchronized --value
+      register: autotune_ntp
+      changed_when: false
+      failed_when: false
+
+    - name: Measure round-trip time to the other DB nodes (20 pings each)
+      ansible.builtin.shell: |
+        for h in {{ autotune_peers | join(' ') }}; do
+          ping -c 20 -i 0.2 -q "$h" 2>/dev/null | tail -1 | awk -F'/' '{print $6}'
+        done
+      args:
+        executable: /bin/bash
+      vars:
+        autotune_peers: >-
+          {{ (groups['pg_nodes'] + (groups['etcd_nodes'] | default([])))
+             | reject('equalto', inventory_hostname)
+             | map('extract', hostvars, 'ansible_host') | list }}
+      register: autotune_rtt
+      changed_when: false
+      failed_when: false
+      when: groups['pg_nodes'] | length > 1
+
+    - name: Record this node's measurements for the calculator
+      ansible.builtin.set_fact:
+        autotune_vol: "{{ autotune_volumes.stdout.split() }}"
+        autotune_rtt_samples: "{{ (autotune_rtt.stdout_lines | default([])) | select('match', '^[0-9.]+$') | map('float') | list }}"
+
+    - name: Store the node record used by the calculator
+      ansible.builtin.set_fact:
+        autotune_node:
+          name: "{{ inventory_hostname }}"
+          cores: "{{ ansible_facts.processor_vcpus }}"
+          ram_mb: "{{ ansible_facts.memtotal_mb }}"
+          cgroup_cpu_max: "{{ autotune_cgroup.stdout_lines[0] }}"
+          cgroup_mem_max: "{{ autotune_cgroup.stdout_lines[1] }}"
+          storage: "{{ autotune_vol[0] }}"
+          wal_gb: "{{ (autotune_vol[3] | float / 1073741824) | round(2) }}"
+          wal_free_gb: "{{ (autotune_vol[4] | float / 1073741824) | round(2) }}"
+          data_free_gb: "{{ (autotune_vol[2] | float / 1073741824) | round(2) }}"
+          ntp_synced: "{{ autotune_ntp.stdout | default('') | trim == 'yes' }}"
+          rtt_max_ms: "{{ autotune_rtt_samples | max if autotune_rtt_samples | length > 0 else none }}"
+          # dd prints '... copied, <seconds> s, <rate>': latency per 4 KiB write in ms
+          fsync_ms: "{{ autotune_fsync.stdout | default('') | trim | float if (autotune_fsync.stdout | default('') | trim | length > 0) else none }}"
+          clock_skew_ms: "{{ autotune_skew.stdout | default('') | trim | float if (autotune_skew.stdout | default('') | trim) else none }}"
+
+    - name: Show what was measured on this node
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: {{ autotune_node.cores }} cores, {{ autotune_node.ram_mb }} MB RAM,
+          storage {{ autotune_node.storage }}, WAL {{ autotune_node.wal_gb }} GB,
+          RTT max {{ autotune_node.rtt_max_ms | default('not measured') }} ms,
+          NTP {{ 'yes' if autotune_node.ntp_synced else 'NO' }}
+
+- name: Derive the configuration and write it to the control node
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars_files:
+    - ../variables.yaml
+
+  vars:
+    autotune_inventory_dir: "{{ hostvars[groups['pg_nodes'][0]].inventory_dir }}"
+    autotune_overrides_in_use: "{{ hostvars[groups['pg_nodes'][0]].autotune_overrides | default({}) }}"
+    autotune_pool_pairs_in_use: "{{ hostvars[groups['pg_nodes'][0]].autotune_pool_pairs | default(4) }}"
+
+  tasks:
+    - name: Refuse to continue while example passwords are still in variables.yaml
+      ansible.builtin.assert:
+        that:
+          - (autotune_secret_values | select('search', 'CHANGE_ME') | list | length) == 0
+        fail_msg: >-
+          variables.yaml still contains CHANGE_ME placeholder passwords. Set real values
+          (and encrypt the file with ansible-vault) before deploying.
+        quiet: true
+      vars:
+        autotune_secret_values:
+          - "{{ postgres_password | default('') }}"
+          - "{{ replicator_password | default('') }}"
+          - "{{ patroni_admin_password | default('') }}"
+          - "{{ percona_password | default('') }}"
+          - "{{ pgpool_password | default('') }}"
+          - "{{ pcp_password | default('') }}"
+          - "{{ pgpool_admin_password | default('') }}"
+
+    - name: Run the calculator over the measured nodes
+      ansible.builtin.set_fact:
+        autotune_result: >-
+          {{ {'nodes': groups['pg_nodes'] | map('extract', hostvars, 'autotune_node') | list,
+              'backup_nodes': groups['pg_backrest'] | default([]) | map('extract', hostvars, 'autotune_node') | list,
+              'witness_nodes': groups['etcd_nodes'] | default([]) | map('extract', hostvars, 'autotune_node') | list,
+              'pool_pairs': autotune_pool_pairs_in_use | int,
+              'pg_version': pg_version | default(16) | string}
+             | pg_autotune(autotune_overrides_in_use) }}
+
+    - name: Ensure the derived-file directory exists
+      ansible.builtin.file:
+        path: "{{ autotune_inventory_dir }}/.autotune"
+        state: directory
+        mode: '0700'
+
+    - name: Keep the previous derived file for comparison
+      ansible.builtin.copy:
+        src: "{{ autotune_inventory_dir }}/.autotune/derived.json"
+        dest: "{{ autotune_inventory_dir }}/.autotune/derived.json.prev"
+        remote_src: true
+        mode: '0600'
+      failed_when: false
+
+    - name: Write the derived configuration
+      ansible.builtin.copy:
+        dest: "{{ autotune_inventory_dir }}/.autotune/derived.json"
+        content: "{{ {'pg_auto': autotune_result} | to_nice_json }}\n"
+        mode: '0600'
+
+    - name: Summarise the derived configuration
+      ansible.builtin.debug:
+        msg:
+          - "=== pg_autotune {{ autotune_result.formula_version }}: {{ autotune_result.inputs.cores }} cores / {{ autotune_result.inputs.ram_mb }} MB (smallest node) ==="
+          - "RTT p99 {{ autotune_result.inputs.rtt_p99_ms }} ms ({{ autotune_result.inputs.rtt_source }}) -> Patroni profile {{ autotune_result.patroni.profile }}"
+          - "max_connections {{ autotune_result.postgresql.max_connections }}  shared_buffers {{ autotune_result.postgresql.shared_buffers_mb }}MB  work_mem {{ autotune_result.postgresql.work_mem_mb }}MB"
+          - "pgpool num_init_children {{ autotune_result.pgpool.num_init_children }}  max_pool {{ autotune_result.pgpool.max_pool }}"
+          - "Patroni ttl {{ autotune_result.patroni.ttl }} / loop_wait {{ autotune_result.patroni.loop_wait }} / retry_timeout {{ autotune_result.patroni.retry_timeout }}"
+          - "etcd heartbeat {{ autotune_result.etcd.heartbeat_interval_ms }} ms / election {{ autotune_result.etcd.election_timeout_ms }} ms"
+          - "PostgreSQL {{ autotune_result.inputs.pg_version }}; version-only settings: {{ autotune_result.postgresql_extra | to_json }}"
+          - "Overrides in use: {{ autotune_result.inputs.overrides | to_json }}"
+          - "Notes: {{ autotune_result.inputs.notes | to_json }}"
+          - "Written to {{ autotune_inventory_dir }}/.autotune/derived.json"

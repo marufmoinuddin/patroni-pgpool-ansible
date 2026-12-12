@@ -5,6 +5,7 @@
   gather_facts: true
   vars_files:
     - ../variables.yaml
+    - "{{ inventory_dir }}/.autotune/derived.json"
 
   tasks:
     - name: Set OS-specific paths (Debian/Ubuntu)
@@ -15,7 +16,7 @@
         pg_socket_dir: "/var/run/postgresql"
         pg_service: "postgresql"
         pg_ctl: "/usr/bin/pg_ctlcluster"
-      when: ansible_os_family == "Debian"
+      when: ansible_facts.os_family == "Debian"
 
     - name: Set OS-specific paths (RHEL/CentOS)
       set_fact:
@@ -25,7 +26,7 @@
         pg_socket_dir: "/var/run/postgresql"
         pg_service: "postgresql-{{ pg_version }}"
         pg_ctl: "/usr/pgsql-{{ pg_version }}/bin/pg_ctl"
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts.os_family == "RedHat"
 
     # ============================================================
     # DCS namespace + etcd member resolution. `dcs_namespace` is our
@@ -76,113 +77,28 @@
 
 
     # ============================================================
-    # PG TUNE: Calculate optimal PostgreSQL parameters based on VM resources
-    # Inspired by https://github.com/le0pard/pgtune
+    # PG TUNE is no longer computed here. Every PostgreSQL, Patroni and
+    # pgpool value comes from .autotune/derived.json (pg_autotune, see
+    # playbooks/00_Autotune.yml and filter_plugins/pg_autotune.py).
     # ============================================================
-    - name: Gather system memory and CPU facts for pgtune calculation
-      setup:
-        filter: ansible_*memory*,ansible_processor*
-
-    - name: Calculate base values (step 1)
-      set_fact:
-        # Memory in MB
-        total_ram_mb: "{{ ansible_memtotal_mb }}"
-        cpu_cores: "{{ ansible_processor_cores | default(ansible_processor_vcpus | default(4)) }}"
-        # Map variables.yaml vars to playbook vars
-        scope: "{{ patroni_scope }}"
-        # Intermediate: cpu * 50 (as integer)
-        _cpu50: "{{ (ansible_processor_cores | default(4) * 50) | int }}"
-
-    - name: Calculate memory-based settings (step 2)
-      set_fact:
-        # pgtune calculations - use ternary/if for min/max to avoid Jinja2 list issues
-        pg_shared_buffers_mb: "{{ (ansible_memtotal_mb * 0.25) | int if ((ansible_memtotal_mb * 0.25) | int) < 32768 else 32768 }}"
-        pg_effective_cache_size_mb: "{{ (ansible_memtotal_mb * 0.75) | int }}"
-        pg_maintenance_work_mem_mb: "{{ 512 if ansible_memtotal_mb <= 4096 else (1024 if ansible_memtotal_mb <= 16384 else 2048) }}"
-        # WAL sizes
-        pg_min_wal_size_mb: 1024
-        pg_max_wal_size_mb: "{{ 4096 if (ansible_memtotal_mb * 0.05 | int) > 4096 else (1024 if (ansible_memtotal_mb * 0.05 | int) < 1024 else (ansible_memtotal_mb * 0.05 | int)) }}"
-        # Parallel settings
-        pg_max_worker_processes: "{{ ansible_processor_cores | default(4) if ansible_processor_cores | default(4) < 8 else 8 }}"
-        pg_max_parallel_workers_per_gather: "{{ (ansible_processor_cores | default(4) // 2) if (ansible_processor_cores | default(4) // 2) < 4 else 4 }}"
-        pg_max_parallel_workers: "{{ ansible_processor_cores | default(4) if ansible_processor_cores | default(4) < 8 else 8 }}"
-
-    - name: Calculate max_connections (step 3a - needs _cpu50 from step 1)
-      set_fact:
-        # max(100, cpu*50) - explicit int casting
-        _max100_cpu50: "{{ 100 if (_cpu50 | int) < 100 else (_cpu50 | int) }}"
-
-    - name: Calculate max_connections (step 3b - needs _max100_cpu50 from step 3a)
-      set_fact:
-        # Auto-tuning algorithm (group_vars/all/sizing.yml): PostgreSQL must be
-        # able to serve pgpool's documented worst-case server-connection demand
-        # (num_init_children x max_pool) plus a 50-connection reserve, so
-        # max_connections = max(100, cpu x 50, num_init_children x max_pool + 50).
-        # The old hard cap of 200 silently violated that on the default lab
-        # sizing (64 x 4 = 256); the pg_sizing guard rails now bound it instead.
-        pg_max_connections: "{{ [(_max100_cpu50 | int), (sz_pgpool_num_init_children | int) * (sz_pgpool_max_pool | int) + 50, 100] | max }}"
-
-    - name: Calculate derived parameters (step 4a - needs pg_max_connections, pg_shared_buffers_mb)
-      set_fact:
-        # work_mem intermediate calculation - explicit int casting
-        _work_mem_raw_kb: "{{ (ansible_memtotal_mb * 1024 * 0.25) / ( (pg_max_connections | int) * 2 ) | int }}"
-        # wal_buffers: 3% of shared_buffers
-        _wal_3pct: "{{ ((pg_shared_buffers_mb | int) * 1024 * 0.03) | int }}"
-
-    - name: Calculate derived parameters (step 4b - needs _wal_3pct, _work_mem_raw_kb from step 4a)
-      set_fact:
-        # wal_buffers: min(16MB, 3% of shared_buffers) - use ternary to avoid min filter
-        pg_wal_buffers_kb: "{{ _wal_3pct if (_wal_3pct | int) < 16384 else 16384 }}"
-        # Storage-aware settings (assume SSD for cloud VMs)
-        pg_random_page_cost: 1.1
-        pg_effective_io_concurrency: 200
-        # Checkpoint
-        pg_checkpoint_completion_target: 0.9
-        # JIT (PG 11+)
-        pg_jit: "{{ 'on' if (ansible_processor_cores | default(4)) >= 4 else 'off' }}"
-
-    - name: Calculate work_mem (step 5a - needs _work_mem_raw_kb from step 4b)
-      set_fact:
-        # work_mem: ensure total work_mem * max_connections * 2 < 25% RAM - use ternary
-        _min_work: "{{ 4096 if (_work_mem_raw_kb | int) < 4096 else (_work_mem_raw_kb | int) }}"
-
-    - name: Calculate work_mem (step 5b - needs _min_work from step 5a)
-      set_fact:
-        pg_work_mem_kb: "{{ 262144 if (_min_work | int) > 262144 else (_min_work | int) }}"
-
-    - name: Display calculated PostgreSQL parameters
-      debug:
+    - name: Show the autotuned PostgreSQL values used for bootstrap
+      ansible.builtin.debug:
         msg:
-          - "=== PG TUNE CALCULATED PARAMETERS ==="
-          - "Total RAM: {{ total_ram_mb }} MB"
-          - "CPU Cores: {{ cpu_cores }}"
-          - "shared_buffers: {{ pg_shared_buffers_mb }} MB"
-          - "effective_cache_size: {{ pg_effective_cache_size_mb }} MB"
-          - "maintenance_work_mem: {{ pg_maintenance_work_mem_mb }} MB"
-          - "work_mem: {{ pg_work_mem_kb }} kB"
-          - "max_connections: {{ pg_max_connections }}"
-          - "wal_buffers: {{ pg_wal_buffers_kb }} kB"
-          - "min_wal_size: {{ pg_min_wal_size_mb }} MB"
-          - "max_wal_size: {{ pg_max_wal_size_mb }} MB"
-          - "checkpoint_completion_target: {{ pg_checkpoint_completion_target }}"
-          - "random_page_cost: {{ pg_random_page_cost }}"
-          - "effective_io_concurrency: {{ pg_effective_io_concurrency }}"
-          - "max_worker_processes: {{ pg_max_worker_processes }}"
-          - "max_parallel_workers_per_gather: {{ pg_max_parallel_workers_per_gather }}"
-          - "max_parallel_workers: {{ pg_max_parallel_workers }}"
-          - "jit: {{ pg_jit }}"
-          - "=========================================="
+          - "=== pg_autotune {{ pg_auto.formula_version }} for this cluster ==="
+          - "shared_buffers {{ pg_auto.postgresql.shared_buffers_mb }}MB  work_mem {{ pg_auto.postgresql.work_mem_mb }}MB  max_connections {{ pg_auto.postgresql.max_connections }}"
+          - "Patroni ttl {{ pg_auto.patroni.ttl }} / loop_wait {{ pg_auto.patroni.loop_wait }} / retry_timeout {{ pg_auto.patroni.retry_timeout }}"
+      run_once: true
 
     - name: Set cluster facts
       set_fact:
-        node_name: "{{ ansible_hostname }}"
-        node_ip: "{{ ansible_default_ipv4.address }}"
+        node_name: "{{ ansible_facts.hostname }}"
+        node_ip: "{{ ansible_facts.default_ipv4.address }}"
         is_primary: "{{ inventory_hostname == groups['pg_nodes'][0] }}"
 
     - name: Display OS-specific paths
       debug:
         msg:
-          - "OS Family: {{ ansible_os_family }}"
+          - "OS Family: {{ ansible_facts.os_family }}"
           - "Data dir: {{ data_dir }}"
           - "Bin dir: {{ pg_bin_dir }}"
           - "Service: {{ pg_service }}"
@@ -211,7 +127,7 @@
           bootstrap playbook: re-running it destroys the cluster. Set fresh_install:
           true in variables.yaml to intentionally rebuild, or apply configuration
           changes through the Patroni DCS instead (patronictl edit-config /
-          playbooks/08_Apply_Sizing.yml).
+          re-run playbooks/00_Autotune.yml, then the affected playbook).
       when: >
         (not (fresh_install | default(false) | bool))
         and (existing_install.results | selectattr('stat.exists', 'equalto', true) | list | length > 0)
@@ -235,7 +151,7 @@
           ansible.builtin.shell: |
             sudo pg_dropcluster {{ pg_version }} "{{ patroni_scope }}"
           ignore_errors: true
-          when: ansible_os_family == "Debian"
+          when: ansible_facts.os_family == "Debian"
 
         - name: Remove the PostgreSQL cluster (RHEL/CentOS - remove data dir)
           ansible.builtin.file:
@@ -243,26 +159,26 @@
             state: absent
             force: yes
           ignore_errors: true
-          when: ansible_os_family == "RedHat"
+          when: ansible_facts.os_family == "RedHat"
 
         # PostgreSQL Initialization - ONLY ON PRIMARY
         - name: Create PostgreSQL cluster using pg_createcluster on primary node only (Debian/Ubuntu)
           ansible.builtin.command: sudo pg_createcluster {{ pg_version }} {{ patroni_scope }} -d {{ data_dir }}
-          when: ansible_os_family == "Debian" and is_primary
+          when: ansible_facts.os_family == "Debian" and is_primary
 
         # Stop the PostgreSQL cluster
         - name: Stop the PostgreSQL cluster (Debian/Ubuntu)
           ansible.builtin.shell: |
             sudo /usr/bin/pg_ctlcluster "{{ pg_version }}-{{ patroni_scope }}" stop
           ignore_errors: true
-          when: ansible_os_family == "Debian"
+          when: ansible_facts.os_family == "Debian"
 
         - name: Stop the PostgreSQL cluster (RHEL/CentOS)
           ansible.builtin.systemd:
             name: "{{ pg_service }}"
             state: stopped
           ignore_errors: true
-          when: ansible_os_family == "RedHat"
+          when: ansible_facts.os_family == "RedHat"
 
         - name: Remove all configuration and data files
           ansible.builtin.file:
@@ -385,7 +301,7 @@
       ansible.builtin.copy:
         dest: /etc/udev/rules.d/99-watchdog.rules
         content: |
-          # Telco-grade plan Phase 2: the previous MODE="0666" rule made the
+          # the previous MODE="0666" rule made the
           # fencing device world-writable. Only postgres (the Patroni runtime
           # user) needs to feed /dev/watchdog.
           KERNEL=="watchdog*", OWNER="postgres", GROUP="postgres", MODE="0600"
@@ -435,6 +351,11 @@
           {%- endfor -%}
           {{ rules }}
 
+    - name: Apply kernel settings for this host (hugepages, writeback) before PostgreSQL starts
+      ansible.builtin.include_role:
+        name: pg_sizing
+        tasks_from: kernel
+
     - name: Create Patroni configuration file
       ansible.builtin.blockinfile:
         path: "/etc/patroni/patroni.yml"
@@ -456,7 +377,7 @@
               listen: 0.0.0.0:8008
               connect_address: {{ node_ip }}:8008
           {% if patroni_restapi_auth | default(false) | bool %}
-              # Telco-grade plan Phase 2: basic auth on the REST API. patronictl
+              # basic auth on the REST API. patronictl
               # picks the credentials up from this file automatically.
               authentication:
                   username: {{ patroni_admin_username }}
@@ -466,7 +387,7 @@
               allowlist: [{{ patroni_restapi_allowlist | join(', ') }}]
           {% endif %}
           {% if patroni_restapi_tls | default(false) | bool %}
-              # Telco-grade plan Phase 2: TLS on the REST API. Health checkers
+              # TLS on the REST API. Health checkers
               # (HAProxy/LB) must then present a client certificate when
               # verify_client is 'required'.
               certfile: {{ patroni_restapi_certfile | default('/etc/patroni/tls/server.pem') }}
@@ -499,12 +420,12 @@
 
           bootstrap:
             dcs:
-                # Telco-grade plan Phase 2: faster, quorum-safe failover.
+                # faster, quorum-safe failover.
                 # Constraint: loop_wait + 2 x retry_timeout <= ttl (5 + 10 = 15
                 # <= 20). Validate on your network before going lower.
-                ttl: {{ patroni_ttl | default(20) }}
-                loop_wait: {{ patroni_loop_wait | default(5) }}
-                retry_timeout: {{ patroni_retry_timeout | default(5) }}
+                ttl: {{ pg_auto.patroni.ttl }}
+                loop_wait: {{ pg_auto.patroni.loop_wait }}
+                retry_timeout: {{ pg_auto.patroni.retry_timeout }}
                 maximum_lag_on_failover: {{ patroni_maximum_lag_on_failover | default(1048576) }}
                 # Only the synchronous standby is promotable, so acknowledged
                 # commits survive failover. Non-strict (default) falls back to
@@ -529,23 +450,31 @@
                     # for a telco RTO). 30-60s recommended, validated by testing.
                     primary_start_timeout: {{ patroni_primary_start_timeout | default(60) }}
                     parameters:
-                        # --- PG TUNE CALCULATED PARAMETERS ---
-                        shared_buffers: "{{ pg_shared_buffers_mb }}MB"
-                        effective_cache_size: "{{ pg_effective_cache_size_mb }}MB"
-                        maintenance_work_mem: "{{ pg_maintenance_work_mem_mb }}MB"
-                        work_mem: "{{ pg_work_mem_kb }}kB"
-                        max_connections: {{ pg_max_connections }}
-                        wal_buffers: "{{ pg_wal_buffers_kb }}kB"
-                        min_wal_size: "{{ pg_min_wal_size_mb }}MB"
-                        max_wal_size: "{{ pg_max_wal_size_mb }}MB"
-                        checkpoint_completion_target: {{ pg_checkpoint_completion_target }}
-                        random_page_cost: {{ pg_random_page_cost }}
-                        effective_io_concurrency: {{ pg_effective_io_concurrency }}
-                        max_worker_processes: {{ pg_max_worker_processes }}
-                        max_parallel_workers_per_gather: {{ pg_max_parallel_workers_per_gather }}
-                        max_parallel_workers: {{ pg_max_parallel_workers }}
+                        # --- AUTOTUNED PARAMETERS (pg_autotune, .autotune/derived.json) ---
+                        shared_buffers: "{{ pg_auto.postgresql.shared_buffers_mb }}MB"
+                        effective_cache_size: "{{ pg_auto.postgresql.effective_cache_size_mb }}MB"
+                        maintenance_work_mem: "{{ pg_auto.postgresql.maintenance_work_mem_mb }}MB"
+                        work_mem: "{{ pg_auto.postgresql.work_mem_mb }}MB"
+                        max_connections: {{ pg_auto.postgresql.max_connections }}
+                        wal_buffers: "{{ pg_auto.postgresql.wal_buffers_mb }}MB"
+                        min_wal_size: "{{ pg_auto.postgresql.min_wal_size_gb }}GB"
+                        max_wal_size: "{{ pg_auto.postgresql.max_wal_size_gb }}GB"
+                        checkpoint_completion_target: {{ pg_auto.postgresql.checkpoint_completion_target }}
+                        random_page_cost: {{ pg_auto.postgresql.random_page_cost }}
+                        effective_io_concurrency: {{ pg_auto.postgresql.effective_io_concurrency }}
+                        max_worker_processes: {{ pg_auto.postgresql.max_worker_processes }}
+                        max_parallel_workers_per_gather: {{ pg_auto.postgresql.max_parallel_workers_per_gather }}
+                        max_parallel_workers: {{ pg_auto.postgresql.max_parallel_workers }}
+                        max_parallel_maintenance_workers: {{ pg_auto.postgresql.max_parallel_maintenance_workers }}
+                        autovacuum_max_workers: {{ pg_auto.postgresql.autovacuum_max_workers }}
                         parallel_leader_participation: on
-                        jit: {{ pg_jit }}
+                        # New passwords are stored as SCRAM verifiers (explicit, not the default)
+                        password_encryption: scram-sha-256
+                        jit: {{ pg_auto.postgresql.jit }}
+                        # Settings that exist only in newer majors (empty line when none apply)
+                        {{ ('io_workers: ' ~ pg_auto.postgresql_extra.io_workers) if pg_auto.postgresql_extra.io_workers is defined else '' }}
+                        # Start with try; switch to on once the hugepage formula is confirmed on the lab.
+                        huge_pages: try
                         # --- REPLICATION SETTINGS ---
                         wal_level: replica
                         hot_standby: "on"
@@ -553,17 +482,17 @@
                         max_replication_slots: 20
                         wal_log_hints: "on"
                         wal_keep_size: "1GB"
-                        # Telco-grade Phase 2: cap WAL retained for a dead
+                        # cap WAL retained for a dead
                         # replica's slot so it cannot fill the primary's disk
                         # (a replica that exceeds it needs patronictl reinit).
-                        max_slot_wal_keep_size: "{{ pg_max_slot_wal_keep_size | default('100GB') }}"
+                        max_slot_wal_keep_size: "{{ pg_auto.postgresql.max_slot_wal_keep_size_gb }}GB"
                         {% if patroni_synchronous_mode | default(true) | bool %}
                         # Each commit waits for the sync standby's flush.
                         # Keep replicas within 1-2 ms round-trip.
                         synchronous_commit: 'on'
                         {% endif %}
                         {% if pg_ssl | default(false) | bool %}
-                        # --- TLS (Phase 5) ---
+                        # --- TLS ---
                         ssl: 'on'
                         ssl_min_protocol_version: '{{ pg_ssl_min_protocol_version | default('TLSv1.2') }}'
                         {% endif %}
@@ -601,14 +530,12 @@
                 - encoding: UTF8
                 - data-checksums
 
-            pg_hba:
-              # Telco-grade Phase 5: no `trust`, no 0.0.0.0/0. Rules are
-              # subnet-scoped (pg_hba_subnets) and become hostssl when
-              # pg_ssl is enabled. (Rendered as a single interpolation
-              # because Ansible's templar concatenates the whitespace
-              # preceding a Jinja loop tag into every iteration, which
-              # breaks list indentation.)
-          {{ pg_hba_bootstrap | map('regex_replace', '^(.*)$', '    - "\\1"') | join('\n') }}
+            # no `trust`, no 0.0.0.0/0. Rules are
+            # subnet-scoped (pg_hba_subnets) and become hostssl when
+            # pg_ssl is enabled. Rendered as one JSON flow list (valid YAML):
+            # no backslash escapes, which different ansible-core versions
+            # handle differently inside a literal block.
+            pg_hba: {{ pg_hba_bootstrap | to_json }}
 
             users:
                 admin:
@@ -747,7 +674,7 @@
           User=postgres
           Group=postgres
           ExecStartPre=/usr/local/sbin/wait_for_etcd.sh
-          ExecStart={{ '/usr/bin/patroni' if ansible_os_family == 'RedHat' else '/bin/patroni' }} /etc/patroni/patroni.yml
+          ExecStart={{ '/usr/bin/patroni' if ansible_facts.os_family == 'RedHat' else '/bin/patroni' }} /etc/patroni/patroni.yml
           ExecReload=/bin/kill -s HUP $MAINPID
           KillMode=process
           TimeoutSec=30

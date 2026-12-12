@@ -1,0 +1,32 @@
+---
+# Kernel settings for THIS host, taken from the derived configuration
+# (.autotune/derived.json, per_host.<host>.kernel). Included by
+# playbooks/03_Configure_Patroni.yml before PostgreSQL starts, because
+# hugepages must already be allocated when the server comes up.
+- name: Apply kernel settings (hugepages, dirty writeback, swappiness, somaxconn)
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/90-postgres.conf
+    mode: '0644'
+    content: |
+      # Managed by the pg_sizing role from .autotune/derived.json
+      # (pg_autotune {{ pg_auto.formula_version }}). Do not edit by hand.
+      {% for key, value in pg_auto.per_host[inventory_hostname].kernel.items() %}
+      {{ key }} = {{ value }}
+      {% endfor %}
+  register: sz_sysctl_file
+
+- name: Load kernel settings
+  ansible.builtin.command: sysctl -p /etc/sysctl.d/90-postgres.conf
+  changed_when: false
+  when: sz_sysctl_file.changed
+
+# Huge-page allocation can fail on a fragmented, long-running host. Confirm
+# with: grep HugePages_Total /proc/meminfo (do it at boot or on a drained node).
+- name: Report huge-page allocation
+  ansible.builtin.command: grep -E '^(HugePages_Total|HugePages_Free)' /proc/meminfo
+  register: sz_hugepages
+  changed_when: false
+
+- name: Display huge-page allocation
+  ansible.builtin.debug:
+    var: sz_hugepages.stdout_lines

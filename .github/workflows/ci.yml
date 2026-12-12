@@ -1,0 +1,31 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  offline-checks:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 2.16 is the documented minimum and the lab control node; latest catches deprecations early.
+        ansible: ['ansible-core==2.16.*', 'ansible-core']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install '${{ matrix.ansible }}' pyyaml
+      - run: ansible-galaxy collection install -r collections/requirements.yml
+      - name: Syntax check every playbook
+        run: |
+          for f in site.yml playbooks/*.yml; do
+            ansible-playbook --syntax-check -i hosts.ini.example "$f"
+          done
+      - name: Shellcheck (blocking; currently clean)
+        run: |
+          pip install shellcheck-py
+          shellcheck files/*.sh
+      - name: Advisory lint (non-blocking)
+        continue-on-error: true
+        run: |
+          pip install yamllint ansible-lint shellcheck-py
+          yamllint -d relaxed . || true
+          ansible-lint || true

@@ -1,7 +1,6 @@
 ---
 # =============================================================================
-# Generate the internal CA and TLS certificates (Telco-Grade plan, Phase 1/5;
-# audit H1/H2 enablement).
+# Generate the internal CA and TLS certificates for etcd and the Patroni REST API.
 #
 # Creates a local CA and issues:
 #   * per-etcd-host server/peer certificates (SAN: DNS + IP)

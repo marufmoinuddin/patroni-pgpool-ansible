@@ -5,17 +5,18 @@
   gather_facts: true
   vars_files:
     - ../variables.yaml
+    - "{{ inventory_dir }}/.autotune/derived.json"
   vars:
     # OS-specific paths (computed from variables.yaml vars)
-    data_dir: "{{ '/postgres/data/' ~ pg_version ~ '/' ~ patroni_scope if ansible_os_family == 'Debian' else '/var/lib/pgsql/' ~ pg_version ~ '/data/' ~ patroni_scope }}"
+    data_dir: "{{ '/postgres/data/' ~ pg_version ~ '/' ~ patroni_scope if ansible_facts.os_family == 'Debian' else '/var/lib/pgsql/' ~ pg_version ~ '/data/' ~ patroni_scope }}"
     patroni_config: "/etc/patroni/patroni.yml"
-    pgpool_conf_dir: "{{ '/etc/pgpool2' if ansible_os_family == 'Debian' else '/etc/pgpool-II' }}"
-    pgpool_service_name: "{{ 'pgpool2' if ansible_os_family == 'Debian' else 'pgpool' }}"
-    pgpool_log_dir: "{{ '/var/log/pgpool2' if ansible_os_family == 'Debian' else '/var/log/pgpool' }}"
+    pgpool_conf_dir: "{{ '/etc/pgpool2' if ansible_facts.os_family == 'Debian' else '/etc/pgpool-II' }}"
+    pgpool_service_name: "{{ 'pgpool2' if ansible_facts.os_family == 'Debian' else 'pgpool' }}"
+    pgpool_log_dir: "{{ '/var/log/pgpool2' if ansible_facts.os_family == 'Debian' else '/var/log/pgpool' }}"
     pg_md5_bin: "/usr/bin/pg_md5"
     if_cmd_path: "/usr/sbin"
     arping_path: "/usr/sbin"
-    psql_path: "{{ '/usr/bin/psql' if ansible_os_family == 'Debian' else '/usr/pgsql-' ~ pg_version ~ '/bin/psql' }}"
+    psql_path: "{{ '/usr/bin/psql' if ansible_facts.os_family == 'Debian' else '/usr/pgsql-' ~ pg_version ~ '/bin/psql' }}"
     # Pgpool users (from variables.yaml)
     pgpool_admin_user: "{{ pgpool_admin_user }}"
     pgpool_admin_password: "{{ pgpool_admin_password }}"
@@ -26,7 +27,7 @@
     # Network
     vip: "{{ vip_address }}"
     # NOTE: vip_interface is resolved in the "Set node-specific facts" task
-    # below because ansible_default_ipv4.interface is only available after
+    # below because ansible_facts.default_ipv4.interface is only available after
     # fact gathering (not at play-vars load time).
     vip_cidr: "{{ vip_cidr }}"
     pgpool_port: "{{ pgpool_port }}"
@@ -43,7 +44,7 @@
         # Auto-detect the default NIC (eth0 on CentOS Stream 9, enp3s0 on
         # Debian 12); optional vip_interface_override in variables.yaml
         # forces a specific NIC.
-        vip_interface: "{{ vip_interface_override | default(ansible_default_ipv4.interface) }}"
+        vip_interface: "{{ vip_interface_override | default(ansible_facts.default_ipv4.interface) }}"
 
     - name: Display node info
       debug:
@@ -51,7 +52,7 @@
           - "Node: {{ node_name }} ({{ node_ip }})"
           - "Index: {{ node_index }}"
           - "Is first: {{ is_first_node }}"
-          - "OS: {{ ansible_os_family }}"
+          - "OS: {{ ansible_facts.os_family }}"
           - "Config dir: {{ pgpool_conf_dir }}"
           - "Service: {{ pgpool_service_name }}"
           - "Data dir: {{ data_dir }}"
@@ -63,7 +64,7 @@
       ansible.builtin.file:
         path: /etc/apt/preferences.d/pgpool2
         state: absent
-      when: ansible_os_family == "Debian"
+      when: ansible_facts.os_family == "Debian"
 
     - name: Add PGDG apt repository for pgpool2 4.7 (Debian/Ubuntu)
       block:
@@ -97,24 +98,24 @@
 
         - name: Add PGDG apt repository
           ansible.builtin.apt_repository:
-            repo: "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt {{ ansible_distribution_release }}-pgdg main"
+            repo: "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt {{ ansible_facts.distribution_release }}-pgdg main"
             state: present
             filename: pgdg
 
         - name: Update apt cache after adding PGDG repo
           ansible.builtin.apt:
             update_cache: yes
-      when: ansible_os_family == "Debian"
+      when: ansible_facts.os_family == "Debian"
 
     - name: Install Pgpool-II (Debian/Ubuntu) — pinned to PGDG 4.7.x
       apt:
         name:
-        - "pgpool2=4.7.2-1.pgdg{{ ansible_distribution_major_version }}+1"
-        - "libpgpoolpcp3=4.7.2-1.pgdg{{ ansible_distribution_major_version }}+1"
-        - "postgresql-{{ pg_version }}-pgpool2=4.7.2-1.pgdg{{ ansible_distribution_major_version }}+1"
+        - "pgpool2=4.7.2-1.pgdg{{ ansible_facts.distribution_major_version }}+1"
+        - "libpgpoolpcp3=4.7.2-1.pgdg{{ ansible_facts.distribution_major_version }}+1"
+        - "postgresql-{{ pg_version }}-pgpool2=4.7.2-1.pgdg{{ ansible_facts.distribution_major_version }}+1"
         state: present
         update_cache: yes
-      when: ansible_os_family == "Debian"
+      when: ansible_facts.os_family == "Debian"
 
     - name: Install Pgpool-II (RHEL/CentOS)
       dnf:
@@ -122,7 +123,7 @@
           - percona-pgpool-II-pg{{ pg_version }}
           - percona-pgpool-II-pg{{ pg_version }}-extensions
         state: present
-      when: ansible_os_family == "RedHat"
+      when: ansible_facts.os_family == "RedHat"
 
     - name: Ensure Pgpool log directory exists
       file:
@@ -139,7 +140,7 @@
         owner: postgres
         group: postgres
         mode: '0755'
-      when: ansible_os_family == "Debian"
+      when: ansible_facts.os_family == "Debian"
 
     # Ensure pid directory exists (Debian pgpool2 fails without it)
     - name: Ensure Pgpool pid directory exists (Debian)
@@ -149,7 +150,7 @@
         owner: postgres
         group: postgres
         mode: '0755'
-      when: ansible_os_family == "Debian"
+      when: ansible_facts.os_family == "Debian"
 
     # ============================================================
     # 2. CREATE PGROOL USERS IN POSTGRESQL (ON PRIMARY)
@@ -214,30 +215,6 @@
           run_once: true
           ignore_errors: true
 
-        - name: Create pcp user (for PCP commands) - SQL file
-          ansible.builtin.copy:
-            dest: /tmp/pcp_user.sql
-            mode: '0600'   # AUDIT H5: contains superuser passwords
-            content: |
-              DO $body$
-              BEGIN
-                IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{{ pcp_user }}') THEN
-                  CREATE ROLE {{ pcp_user }} WITH LOGIN SUPERUSER PASSWORD '{{ pcp_password }}';
-                ELSE
-                  ALTER ROLE {{ pcp_user }} WITH LOGIN SUPERUSER PASSWORD '{{ pcp_password }}';
-                END IF;
-              END
-              $body$;
-          delegate_to: "{{ patroni_leader }}"
-          run_once: true
-
-        - name: Run pcp user creation SQL
-          ansible.builtin.shell: |
-            su - postgres -c "{{ psql_path }} -f /tmp/pcp_user.sql"
-          delegate_to: "{{ patroni_leader }}"
-          run_once: true
-          ignore_errors: true
-
         - name: Create health check user (pgpool) - SQL file
           ansible.builtin.copy:
             dest: /tmp/health_check_user.sql
@@ -275,32 +252,104 @@
             state: absent
           loop:
             - /tmp/pgpool_admin.sql
-            - /tmp/pcp_user.sql
             - /tmp/health_check_user.sql
           delegate_to: "{{ patroni_leader }}"
           run_once: true
       when: is_first_node
 
     # ============================================================
-    # 3. AUTH FILES: pool_passwd (PLAINTEXT for SCRAM), pcp.conf
+    # 3. AUTH FILES: pool_passwd, pcp.conf, pool_hba.conf
     # ============================================================
-    # Pgpool 4.7 + PostgreSQL 16 uses SCRAM-SHA-256:
-    # pool_passwd must contain PLAINTEXT passwords (NOT md5 hashes).
-    - name: Create pool_passwd file (plaintext for SCRAM)
-      copy:
+    # ============================================================
+    # pgpool password handling.
+    # Default: pool_passwd and the pgpool.conf check passwords hold the
+    # passwords as plain text (mode 0640), which pgpool needs to complete
+    # the SCRAM exchange with PostgreSQL.
+    # pgpool_encrypt_passwords: true stores them AES-256 encrypted instead
+    # (pg_enc, one shared key in the postgres user's ~/.pgpoolkey). Off by
+    # default because it has not been run on a cluster yet.
+    # ============================================================
+    - name: Find the postgres home directory (AES key location)
+      ansible.builtin.getent:
+        database: passwd
+        key: postgres
+      when: pgpool_encrypt_passwords | default(false) | bool
+
+    - name: Read or generate the shared pgpool AES key (first node)
+      ansible.builtin.shell: |
+        set -o pipefail
+        F="{{ getent_passwd.postgres[4] }}/.pgpoolkey"
+        if [ -s "$F" ]; then cat "$F"; else openssl rand -hex 32; fi
+      register: pgpool_key_lookup
+      changed_when: false
+      no_log: true
+      run_once: true
+      delegate_to: "{{ groups['pg_nodes'][0] }}"
+      when: pgpool_encrypt_passwords | default(false) | bool
+
+    - name: Install the AES key on every pgpool node
+      ansible.builtin.copy:
+        dest: "{{ getent_passwd.postgres[4] }}/.pgpoolkey"
+        content: "{{ pgpool_key_lookup.stdout | trim }}\n"
+        owner: postgres
+        group: postgres
+        mode: '0600'
+      no_log: true
+      when: pgpool_encrypt_passwords | default(false) | bool
+
+    # The encrypted strings are stored in a root-only file next to a hash of
+    # their inputs, so re-runs reuse them instead of producing new ciphertext
+    # (which would rewrite pgpool.conf and restart pgpool every time).
+    - name: Encrypt the pgpool passwords (cached by a hash of the inputs)
+      ansible.builtin.shell: |
+        set -o pipefail
+        S="{{ pgpool_conf_dir }}/.pgpool_secrets.json"
+        KEY="{{ getent_passwd.postgres[4] }}/.pgpoolkey"
+        STAMP=$(printf '%s' "$PW_ADMIN|$PW_HC|$PW_PG|$(cat "$KEY")" | sha256sum | cut -d' ' -f1)
+        if [ -f "$S" ] && grep -q "\"stamp\": \"$STAMP\"" "$S"; then cat "$S"; exit 0; fi
+        ENC=$(command -v pg_enc) || { echo "pg_enc not found" >&2; exit 1; }
+        A=$("$ENC" -k "$KEY" "$PW_ADMIN" | tail -1)
+        H=$("$ENC" -k "$KEY" "$PW_HC" | tail -1)
+        P=$("$ENC" -k "$KEY" "$PW_PG" | tail -1)
+        [ -n "$A" ] && [ -n "$H" ] && [ -n "$P" ] || { echo "pg_enc produced no output" >&2; exit 1; }
+        umask 077
+        printf '{"stamp": "%s", "admin": "AES%s", "hc": "AES%s", "pg": "AES%s"}\n' "$STAMP" "$A" "$H" "$P" > "$S"
+        cat "$S"
+      args:
+        executable: /bin/bash
+      environment:
+        PW_ADMIN: "{{ pgpool_admin_password }}"
+        PW_HC: "{{ health_check_password }}"
+        PW_PG: "{{ postgres_password }}"
+      register: pgpool_secrets_raw
+      changed_when: false
+      no_log: true
+      when: pgpool_encrypt_passwords | default(false) | bool
+
+    - name: Choose the password values written to pool_passwd and pgpool.conf
+      ansible.builtin.set_fact:
+        pgpool_secret_admin: "{{ (pgpool_secrets_raw.stdout | from_json).admin if (pgpool_encrypt_passwords | default(false) | bool) else pgpool_admin_password }}"
+        pgpool_secret_hc: "{{ (pgpool_secrets_raw.stdout | from_json).hc if (pgpool_encrypt_passwords | default(false) | bool) else health_check_password }}"
+        pgpool_secret_pg: "{{ (pgpool_secrets_raw.stdout | from_json).pg if (pgpool_encrypt_passwords | default(false) | bool) else postgres_password }}"
+      no_log: true
+
+    - name: Create pool_passwd file
+      ansible.builtin.copy:
         dest: "{{ pgpool_conf_dir }}/pool_passwd"
         content: |
-          {{ pgpool_admin_user }}:{{ pgpool_admin_password }}
-          {{ health_check_user }}:{{ health_check_password }}
-          postgres:{{ postgres_password }}
+          {{ pgpool_admin_user }}:{{ pgpool_secret_admin }}
+          {{ health_check_user }}:{{ pgpool_secret_hc }}
+          postgres:{{ pgpool_secret_pg }}
         owner: postgres
         group: postgres
         mode: '0640'
+      no_log: true
       notify: restart pgpool
 
-    # pcp.conf: requires MD5-hashed password (pgpool 4.x)
-    # NOTE: hash computed via Ansible filter (NOT shell pg_md5) so passwords
-    # containing shell metacharacters like '$' are hashed correctly.
+    # pcp.conf: pgpool 4.7 only accepts an MD5 hash here (documented format,
+    # made with pg_md5). This is the one MD5 use left in the stack; it only
+    # guards the local pcp_* channel, so use a long random pcp_password that
+    # is not reused anywhere else, and keep port 9898 firewalled to the DB nodes.
     - name: Create pcp.conf (MD5-hashed password)
       ansible.builtin.copy:
         dest: "{{ pgpool_conf_dir }}/pcp.conf"
@@ -308,6 +357,7 @@
         owner: postgres
         group: postgres
         mode: '0640'
+      no_log: true
       notify: restart pgpool
 
     # .pcppass: plaintext credentials so pcp_* commands run non-interactively
@@ -331,17 +381,22 @@
         mode: '0644'
       notify: restart pgpool
 
-    # pool_hba.conf: governs client auth through Pgpool (scram, no hostssl)
+    # pool_hba.conf: client authentication through pgpool. SCRAM everywhere,
+    # including the local socket (it was `trust`, which let any local OS user
+    # connect through pgpool as any database user). Client networks are the
+    # DB subnets plus the optional pgpool_client_subnets (application hosts).
     - name: Create pool_hba.conf
-      copy:
+      ansible.builtin.copy:
         dest: "{{ pgpool_conf_dir }}/pool_hba.conf"
         content: |
-          # Pgpool-II Host Based Authentication
+          # Pgpool-II Host Based Authentication (generated; SCRAM only)
           # TYPE  DATABASE        USER            ADDRESS                 METHOD
-          local   all             all                                     trust
+          local   all             all                                     scram-sha-256
           host    all             all             127.0.0.1/32            scram-sha-256
-          host    all             all             192.168.122.0/24        scram-sha-256
-          host    all             all             0.0.0.0/0               scram-sha-256
+          host    all             all             ::1/128                 scram-sha-256
+          {% for net in (pg_hba_subnets | default(['192.168.122.0/24'])) + (pgpool_client_subnets | default([])) %}
+          host    all             all             {{ net }}            scram-sha-256
+          {% endfor %}
         owner: postgres
         group: postgres
         mode: '0644'
@@ -373,6 +428,40 @@
     - name: Distribute the resolved watchdog auth key to all nodes
       ansible.builtin.set_fact:
         wd_authkey_resolved: "{{ (watchdog_authkey | default('')) if (watchdog_authkey | default('') | length > 0) else (hostvars[groups['pg_nodes'][0]]['wd_authkey_lookup'].stdout | trim) }}"
+
+    # ------------------------------------------------------------------
+    # Pool sizing from the live cluster. 00 used autotune_pool_pairs because
+    # nothing was running yet. Now the databases exist, so count them; when the
+    # count differs, recompute pgpool (and only pgpool's view of) the derived
+    # values in memory. Run 00 again to persist the new count in derived.json.
+    # ------------------------------------------------------------------
+    - name: Count connectable non-template databases on this node (pool sizing input)
+      ansible.builtin.command: >-
+        psql -X -At -h /var/run/postgresql -U postgres -d postgres
+        -c "select count(*) from pg_database where not datistemplate and datallowconn"
+      become: true
+      become_user: postgres
+      register: pool_db_count
+      changed_when: false
+      failed_when: false
+
+    - name: Recompute the derived values with the live database count
+      ansible.builtin.set_fact:
+        pg_auto: >-
+          {{ (pg_auto.inputs.facts | combine({'pool_pairs': (pool_db_count.stdout | trim | int)}))
+             | pg_autotune(autotune_overrides | default({})) }}
+      when:
+        - pool_db_count.rc == 0
+        - pool_db_count.stdout | trim | length > 0
+        - (pool_db_count.stdout | trim | int) >= 1
+        - (pool_db_count.stdout | trim | int) != (pg_auto.inputs.pool_pairs | int)
+
+    - name: Show the pool sizing used for pgpool
+      ansible.builtin.debug:
+        msg: >-
+          max_pool={{ pg_auto.pgpool.max_pool }}, num_init_children={{ pg_auto.pgpool.num_init_children }}
+          (live databases: {{ pool_db_count.stdout | default('unknown') | trim }}, derived.json used
+          {{ (pg_auto.inputs.facts.pool_pairs | default('?')) }} at setup)
 
     - name: Configure pgpool.conf
       copy:
@@ -437,10 +526,10 @@
           backend_clustering_mode = streaming_replication
 
           # Health check configuration
-          health_check_period = 5
+          health_check_period = {{ pg_auto.pgpool.health_check_period }}
           health_check_timeout = 10
           health_check_user = '{{ health_check_user }}'
-          health_check_password = '{{ health_check_password }}'
+          health_check_password = '{{ pgpool_secret_hc }}'
           health_check_database = 'postgres'
           health_check_max_retries = 3
           health_check_retry_delay = 1
@@ -456,9 +545,9 @@
           # The Patroni on_role_change callback (03) now closes most of that
           # gap; 3s bounds the residual window. Overhead: 1 trivial query /
           # backend / 3s - negligible.
-          sr_check_period = 3
+          sr_check_period = {{ pg_auto.pgpool.sr_check_period }}
           sr_check_user = '{{ health_check_user }}'
-          sr_check_password = '{{ health_check_password }}'
+          sr_check_password = '{{ pgpool_secret_hc }}'
           sr_check_database = 'postgres'
           delay_threshold = 10000000
 
@@ -470,7 +559,7 @@
           # ============================================================
           # WATCHDOG CONFIGURATION - OS-conditional
           # ============================================================
-          {% if ansible_os_family == "Debian" %}
+          {% if ansible_facts.os_family == "Debian" %}
           # Debian PGDG pgpool2 4.7: watchdog params in pgpool.conf
           # (verified against /usr/share/doc/pgpool2/examples/pgpool.conf.sample)
           use_watchdog = on
@@ -538,20 +627,19 @@
           arping_cmd = 'sudo {{ arping_path }}/arping -U {{ vip }} -w 1 -I {{ vip_interface }}'
 
           # ----------------------------------------------------------------------
-          # POOLING SETTINGS (auto-tuned by the sizing algorithm - see
-          # group_vars/all/sizing.yml; override via pgpool_max_clients /
-          # pg_pool_count in variables.yaml or host_vars)
+          # POOLING SETTINGS (derived by pg_autotune from measured CPU and RAM;
+          # see .autotune/derived.json)
           # ----------------------------------------------------------------------
-          # num_init_children: max concurrent child processes = peak
-          # concurrent clients through the VIP (pgpool_max_clients).
-          num_init_children = {{ sz_pgpool_num_init_children }}
-          # max_pool: max connections per child (per database/user pair).
-          max_pool = {{ sz_pgpool_max_pool }}
-          # Reserved child slots for PCP/admin when all slots are busy.
-          reserved_connections = {{ sz_pgpool_reserved_connections }}
-          # listen_backlog = num_init_children x multiplier (deeper accept
-          # backlog once the child count gets large).
-          listen_backlog_multiplier = {{ sz_pgpool_listen_backlog_multiplier }}
+          # num_init_children: max concurrent client sessions through the VIP.
+          # Derived from the server budget: num_init_children x max_pool stays
+          # under 80% of the connection budget.
+          num_init_children = {{ pg_auto.pgpool.num_init_children }}
+          # max_pool: server connections cached per child (one per database/user pair).
+          max_pool = {{ pg_auto.pgpool.max_pool }}
+          # Reserve a couple of child slots for PCP/admin when all slots are busy.
+          reserved_connections = {{ pg_auto.pgpool.reserved_connections }}
+          # listen_backlog = num_init_children x multiplier (deeper accept queue at high child counts)
+          listen_backlog_multiplier = {{ pg_auto.pgpool.listen_backlog_multiplier }}
           # Connection lifecycle
           child_life_time = 3600
           child_max_connections = 1000

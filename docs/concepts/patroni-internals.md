@@ -1,6 +1,6 @@
 # Patroni Internals — How the Brain Works
 
-> **Scope:** What actually happens inside Patroni: bootstrap, replica join, heartbeat, leader lock expiry, and failover. Pairs with the [Promotion Mechanism](../solutions/patroni-promotion-mechanism.md) document for the high-level story.
+> **Scope:** What actually happens inside Patroni: bootstrap, replica join, heartbeat, leader lock expiry, and failover.
 
 ---
 
@@ -23,14 +23,14 @@ When `systemctl start patroni` runs:
 ## How the First PostgreSQL Node Becomes Primary (Bootstrap)
 
 1. Patroni starts on db1
-2. Reads `patroni.yml` → `scope: "maruf"`, `bootstrap.method: initdb`
+2. Reads `patroni.yml` → `scope: "pgcluster"`, `bootstrap.method: initdb`
 3. Connects to etcd → no existing cluster for this scope
 4. Patroni runs `initdb`:
    - Creates the data directory with encoding UTF8
    - Enables **data checksums** (detects corruption)
    - Sets auth method to `scram-sha-256`
    - Creates users: `postgres` (superuser), `replicator` (replication), `pgpool` (monitoring), `admin` (management)
-5. Patroni writes the initial cluster state to etcd (`/percona_lab/maruf/leader`, `.../members/db1`, `.../config`, `.../history`)
+5. Patroni writes the initial cluster state to etcd (`/percona_lab/pgcluster/leader`, `.../members/db1`, `.../config`, `.../history`)
 6. Patroni starts PostgreSQL as **PRIMARY**
 7. Patroni begins heartbeating the leader lock (renews TTL every `loop_wait` seconds)
 
@@ -44,17 +44,17 @@ When `systemctl start patroni` runs:
    - Streams base backup + WAL to the local data directory
    - Creates `standby.signal` (tells PostgreSQL to start as a replica)
 5. Patroni starts PostgreSQL as **REPLICA**
-6. Patroni registers in etcd: `/percona_lab/maruf/members/db2` → `{role: "replica"}`
+6. Patroni registers in etcd: `/percona_lab/pgcluster/members/db2` → `{role: "replica"}`
 7. Patroni begins streaming replication from the primary
 
 ## How Patroni Communicates with etcd
 
 | Operation | etcd Key | Purpose |
 |-----------|----------|---------|
-| Leader lock | `/percona_lab/maruf/leader` | Key with TTL; only the leader can write it |
-| Member registration | `/percona_lab/maruf/members/<name>` | Node metadata, role, state, timeline |
-| Cluster config | `/percona_lab/maruf/config` | PostgreSQL parameters (dynamic) |
-| Timeline history | `/percona_lab/maruf/history` | Used by `pg_rewind` after failover |
+| Leader lock | `/percona_lab/pgcluster/leader` | Key with TTL; only the leader can write it |
+| Member registration | `/percona_lab/pgcluster/members/<name>` | Node metadata, role, state, timeline |
+| Cluster config | `/percona_lab/pgcluster/config` | PostgreSQL parameters (dynamic) |
+| Timeline history | `/percona_lab/pgcluster/history` | Used by `pg_rewind` after failover |
 | Watches | All keys above | Instant notification of changes |
 
 **Heartbeat loop** (runs every `loop_wait` seconds, default 10s):
@@ -132,6 +132,5 @@ CLIENT ROUTING (pgpool-II):
 
 ## Further Reading
 
-- [Patroni Promotion Mechanism](../solutions/patroni-promotion-mechanism.md) — timelines, history, lag, and the "wait for preferred leader" pattern
 - [Concepts](ha-fundamentals.md) — the mental model (streaming replication, split brain, quorum)
 - [Operations Guide](../operations/operations.md) — daily `patronictl` / `etcdctl` / `pcp_*` commands

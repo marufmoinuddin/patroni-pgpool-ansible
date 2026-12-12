@@ -9,7 +9,7 @@
 | `patroni_admin_password` | Patroni REST API admin | **Strong random** |
 | `percona_password` | Percona monitoring user | **Strong random** |
 | `pgpool_password` | pgpool monitoring user | **Strong random** |
-| `pcp_password` | Pgpool PCP admin | **Strong random** |
+| `pcp_password` | Pgpool PCP admin (stored as an MD5 hash, the only format pgpool 4.7 accepts; see [Authentication](../concepts/authentication.md)) | **Strong random, never reused** |
 | `pmm_admin_password` | PMM web UI admin | **Strong random** |
 | `pg_pmm_user_password` | PMM PostgreSQL monitor user | **Strong random** |
 | SSH (pgBackRest) | auto-generated keys | Already unique per deployment — store securely |

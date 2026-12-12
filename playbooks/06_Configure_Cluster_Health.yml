@@ -19,6 +19,7 @@
   gather_facts: true
   vars_files:
     - ../variables.yaml
+    - "{{ inventory_dir }}/.autotune/derived.json"
   vars:
     dcs_namespace: "{{ dcs_namespace | default(patroni_namespace) }}"
     scope: "{{ patroni_scope }}"
@@ -26,9 +27,9 @@
     etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', ('https' if (etcd_tls | default(false) | bool) else 'http') ~ '://\\1:2379') | join(',') }}"
     # etcdctl client-cert flags for the health monitor when etcd_tls is on
     etcdctl_tls_args: "{{ '--cacert=' ~ (etcd_ca_cert | default('/etc/etcd/tls/ca.crt')) ~ ' --cert=' ~ (etcd_client_cert | default('/etc/etcd/tls/client.crt')) ~ ' --key=' ~ (etcd_client_key | default('/etc/etcd/tls/client.key')) if (etcd_tls | default(false) | bool) else '' }}"
-    pgpool_conf_dir: "{{ '/etc/pgpool2' if ansible_os_family == 'Debian' else '/etc/pgpool-II' }}"
-    pgpool_log_dir: "{{ '/var/log/pgpool2' if ansible_os_family == 'Debian' else '/var/log/pgpool' }}"
-    data_dir: "{{ '/postgres/data/' ~ pg_version ~ '/' ~ patroni_scope if ansible_os_family == 'Debian' else '/var/lib/pgsql/' ~ pg_version ~ '/data/' ~ patroni_scope }}"
+    pgpool_conf_dir: "{{ '/etc/pgpool2' if ansible_facts.os_family == 'Debian' else '/etc/pgpool-II' }}"
+    pgpool_log_dir: "{{ '/var/log/pgpool2' if ansible_facts.os_family == 'Debian' else '/var/log/pgpool' }}"
+    data_dir: "{{ '/postgres/data/' ~ pg_version ~ '/' ~ patroni_scope if ansible_facts.os_family == 'Debian' else '/var/lib/pgsql/' ~ pg_version ~ '/data/' ~ patroni_scope }}"
 
   tasks:
     - name: Ensure log directory exists
@@ -192,7 +193,7 @@
           ETCD_ENDPOINTS="{{ etcd_client_endpoints }}"
           ETCDCTL_TLS_ARGS="{{ etcdctl_tls_args }}"
           VIP="{{ vip_address }}"
-          VIP_IF="{{ vip_interface_override | default(ansible_default_ipv4.interface) }}"
+          VIP_IF="{{ vip_interface_override | default(ansible_facts.default_ipv4.interface) }}"
           PCP_PORT={{ pcp_port }}
           PCP_USER={{ pcp_user }}
           PCPPASS={{ pgpool_conf_dir }}/.pcppass
@@ -455,6 +456,66 @@
         enabled: yes
         state: started
         daemon_reload: yes
+
+    # ================================================================
+    # 2b. CONFIGURATION DRIFT CHECK (report only, daily)
+    # Compares the live Patroni DCS with the derived (autotuned)
+    # configuration. Never writes to the DCS and never restarts anything;
+    # a drifted value makes the unit fail so `systemctl --failed` shows it.
+    # ================================================================
+    - name: Copy the derived configuration to the node (read by the drift check)
+      ansible.builtin.copy:
+        dest: /etc/patroni/derived.json
+        content: "{{ {'pg_auto': pg_auto} | to_nice_json }}\n"
+        owner: postgres
+        group: postgres
+        mode: '0640'
+
+    - name: Deploy the configuration drift check script
+      ansible.builtin.copy:
+        src: ../files/pg_config_drift.py
+        dest: /usr/local/sbin/pg_config_drift.py
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Deploy the drift check systemd service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pg-config-drift.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Compare the live Patroni DCS with the derived configuration
+          After=network-online.target patroni.service
+
+          [Service]
+          Type=oneshot
+          User=postgres
+          ExecStart=/usr/bin/python3 /usr/local/sbin/pg_config_drift.py
+
+    - name: Deploy the drift check systemd timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pg-config-drift.timer
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Daily configuration drift check
+
+          [Timer]
+          OnCalendar=*-*-* 04:15:00
+          RandomizedDelaySec=300
+          Persistent=true
+          Unit=pg-config-drift.service
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: Enable and start the drift check timer
+      ansible.builtin.systemd:
+        name: pg-config-drift.timer
+        enabled: true
+        state: started
+        daemon_reload: true
 
     # ================================================================
     # 3. INITIAL HEALTH CHECK

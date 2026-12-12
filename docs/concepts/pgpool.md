@@ -92,7 +92,7 @@ The repo deploys pgpool-II on **both** distro families with OS-conditional confi
 | Package | `percona-pgpool-II-pg16` (4.7) | PGDG `pgpool2` 4.7.2 + `postgresql-16-pgpool2` |
 | Config dir | `/etc/pgpool-II` | `/etc/pgpool2` |
 | Service | `pgpool` | `pgpool2` |
-| Watchdog config | separate `pgpool_watchdog.conf` | inline in `pgpool.conf` |
+| Watchdog config | inline in `pgpool.conf` | inline in `pgpool.conf` |
 | Watchdog params | `heartbeat_hostnameN`, `heartbeat_portN`, `heartbeat_deviceN`, `wd_priority` (unindexed) | same 4.7 names, inline; `delegate_IP` (uppercase) |
 
 > ⚠️ **Debian note:** pgpool-II is installed from **PGDG** (`apt.postgresql.org`) at **4.7.2** — the Percona repo ships no pgpool-II daemon for Debian. The playbooks add the PGDG repo, remove any old apt pin, and install `pgpool2` + `libpgpoolpcp3` + `postgresql-16-pgpool2` (the extension module) pinned to `4.7.2-1.pgdg*`. Do **not** install the native Debian `pgpool2` 4.3.5.
@@ -101,7 +101,5 @@ The repo deploys pgpool-II on **both** distro families with OS-conditional confi
 
 ## Further Reading
 
-- [Patroni + pgpool-II vs Standalone pgpool-II](../solutions/patroni-pgpool-vs-standalone-pgpool.md) — why Patroni underneath matters
-- [Patroni + pgpool-II vs Patroni + HAProxy + PgBouncer](../solutions/patroni-pgpool-vs-haproxy-pgbouncer.md) — access-layer alternatives
 - [Operations Guide](../operations/operations.md) — daily `pcp_*` commands
 - [Resilience & Self-Healing](resilience.md) — watchdog hardening, quorum-gated VIP, active switchover notification

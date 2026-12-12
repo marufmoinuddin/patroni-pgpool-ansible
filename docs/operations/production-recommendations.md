@@ -8,12 +8,12 @@
 6. **Automate ongoing backups** — play 05 runs the initial `stanza-create` + full backup automatically; schedule the ongoing incremental backups:
    ```bash
    # cron on the backup node
-   0 1 * * * sudo -iu postgres pgbackrest --stanza=maruf --type=incr backup
+   0 1 * * * sudo -iu postgres pgbackrest --stanza=pgcluster --type=incr backup
    ```
-7. **Test failover monthly** — run the procedures in [FAILOVER_TESTING.md](../troubleshooting/failover-testing.md) on a schedule. A HA cluster you never test is a false promise.
+7. **Test failover monthly** — rehearse a switchover and a leader kill on a schedule. A HA cluster you never test is a false promise.
 8. **Monitor the monitors** — if you re-enable PMM (play 07, disabled by policy), its alerting should include: Patroni node down, etcd quorum lost, replica lag, backup age, VIP owner changes. Without PMM, use playbook 06's `health_alert_command` hook.
 9. **Keep the deployment reproducible** — the whole point of this repo: one `ansible-playbook` run rebuilds the world. Store your customized `hosts` + vars in Git (secrets in Vault).
-10. **Backup the etcd data too** — etcd holds the cluster brain. With the current playbooks the keys live under `/<namespace>/<scope>` (e.g. `/percona_lab/maruf/*`); clusters bootstrapped before the `namespace:` fix have them under `/service/<scope>`. Check with `etcdctl get --keys-only --prefix /` and include `etcdctl snapshot save` in the backup strategy.
+10. **Backup the etcd data too** — etcd holds the cluster brain. With the current playbooks the keys live under `/<namespace>/<scope>` (e.g. `/percona_lab/pgcluster/*`); clusters bootstrapped before the `namespace:` fix have them under `/service/<scope>`. Check with `etcdctl get --keys-only --prefix /` and include `etcdctl snapshot save` in the backup strategy.
 
 ---
 

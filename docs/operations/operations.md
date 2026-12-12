@@ -17,7 +17,7 @@ patronictl -c /etc/patroni/patroni.yml show-config
 patronictl -c /etc/patroni/patroni.yml switchover
 
 # Restart a node's PostgreSQL (rolling, Patroni-aware)
-patronictl -c /etc/patroni/patroni.yml restart maruf
+patronictl -c /etc/patroni/patroni.yml restart pgcluster
 
 # Failover NOW (promote a specific replica)
 patronictl -c /etc/patroni/patroni.yml failover
@@ -42,11 +42,11 @@ ETCDCTL_API=3 etcdctl --endpoints=http://192.168.122.150:2379 member list
 
 # Inspect Patroni keys
 ETCDCTL_API=3 etcdctl --endpoints=http://192.168.122.150:2379 \
-  get /percona_lab/maruf --prefix
+  get /percona_lab/pgcluster --prefix
 
 # Who is the current leader?
 ETCDCTL_API=3 etcdctl --endpoints=http://192.168.122.150:2379 \
-  get /percona_lab/maruf/leader
+  get /percona_lab/pgcluster/leader
 ```
 
 ## pgpool-II
@@ -73,16 +73,16 @@ journalctl -u pgpool -f
 
 ```bash
 # Backup info
-sudo -iu postgres pgbackrest --stanza=maruf info
+sudo -iu postgres pgbackrest --stanza=pgcluster info
 
 # Full backup
-sudo -iu postgres pgbackrest --stanza=maruf --type=full backup
+sudo -iu postgres pgbackrest --stanza=pgcluster --type=full backup
 
 # Incremental backup
-sudo -iu postgres pgbackrest --stanza=maruf --type=incr backup
+sudo -iu postgres pgbackrest --stanza=pgcluster --type=incr backup
 
 # Restore to a point in time (example)
-sudo -iu postgres pgbackrest --stanza=maruf --type=time \
+sudo -iu postgres pgbackrest --stanza=pgcluster --type=time \
   --target="2026-08-07 12:00:00" restore
 ```
 
@@ -121,4 +121,3 @@ tail -f /var/log/patroni/leader_events.log
 - [Patroni Internals](../concepts/patroni-internals.md) — what these commands actually drive
 - [pgpool-II](../concepts/pgpool.md) — watchdog and VIP under the hood
 - [Troubleshooting](../troubleshooting/troubleshooting.md) — when things go wrong
-- [Validation](validation.md) — measured failover/recovery numbers

@@ -1,0 +1,108 @@
+---
+# Read-only checks (plan decision D5). Nothing in this file changes the
+# cluster. It reports:
+#   * DRIFT: the live Patroni DCS differs from the derived configuration
+#   * the pool sizing input (non-template databases) against pool_pairs used
+#   * etcd certificates that expire within 30 days (when etcd_tls is on)
+# Run through playbooks/08_Apply_Sizing.yml. Changes are made by re-running
+# 00 -> 02/03/04, never by this check.
+
+- name: Read the live Patroni DCS configuration (read-only)
+  ansible.builtin.command: patronictl -c /etc/patroni/patroni.yml show-config
+  become: true
+  become_user: postgres
+  register: sz_dcs
+  changed_when: false
+  failed_when: false
+  run_once: true
+  delegate_to: "{{ groups[sizing_db_group][0] }}"
+
+- name: Say so when the live DCS could not be read (drift not checked)
+  ansible.builtin.debug:
+    msg: "DRIFT CHECK SKIPPED: patronictl show-config failed (rc={{ sz_dcs.rc }}). Check the Patroni install before trusting this run."
+  when: sz_dcs.rc != 0
+  run_once: true
+
+- name: Parse the live DCS configuration
+  ansible.builtin.set_fact:
+    sz_live: "{{ sz_dcs.stdout | from_yaml if (sz_dcs.rc == 0 and sz_dcs.stdout | length > 0) else {} }}"
+  run_once: true
+
+- name: Build the list of values to compare
+  ansible.builtin.set_fact:
+    sz_checks:
+      - {key: 'postgresql.max_connections', want: "{{ pg_auto.postgresql.max_connections }}", have: "{{ sz_live.get('postgresql', {}).get('parameters', {}).get('max_connections') }}"}
+      - {key: 'postgresql.max_worker_processes', want: "{{ pg_auto.postgresql.max_worker_processes }}", have: "{{ sz_live.get('postgresql', {}).get('parameters', {}).get('max_worker_processes') }}"}
+      - {key: 'postgresql.autovacuum_max_workers', want: "{{ pg_auto.postgresql.autovacuum_max_workers }}", have: "{{ sz_live.get('postgresql', {}).get('parameters', {}).get('autovacuum_max_workers') }}"}
+      - {key: 'postgresql.max_parallel_workers', want: "{{ pg_auto.postgresql.max_parallel_workers }}", have: "{{ sz_live.get('postgresql', {}).get('parameters', {}).get('max_parallel_workers') }}"}
+      - {key: 'postgresql.random_page_cost', want: "{{ pg_auto.postgresql.random_page_cost }}", have: "{{ sz_live.get('postgresql', {}).get('parameters', {}).get('random_page_cost') }}"}
+      - {key: 'postgresql.effective_io_concurrency', want: "{{ pg_auto.postgresql.effective_io_concurrency }}", have: "{{ sz_live.get('postgresql', {}).get('parameters', {}).get('effective_io_concurrency') }}"}
+      - {key: 'patroni.ttl', want: "{{ pg_auto.patroni.ttl }}", have: "{{ sz_live.get('ttl') }}"}
+      - {key: 'patroni.loop_wait', want: "{{ pg_auto.patroni.loop_wait }}", have: "{{ sz_live.get('loop_wait') }}"}
+      - {key: 'patroni.retry_timeout', want: "{{ pg_auto.patroni.retry_timeout }}", have: "{{ sz_live.get('retry_timeout') }}"}
+  run_once: true
+
+- name: Report DRIFT between the live DCS and the derived configuration
+  ansible.builtin.debug:
+    msg: "DRIFT {{ item.key }}: derived={{ item.want }} live={{ item.have | default('unset', true) }}"
+  loop: "{{ sz_checks }}"
+  when: (item.want | string) != (item.have | string)
+  run_once: true
+
+- name: Report the pool sizing input (report only, nothing applied)
+  ansible.builtin.command: >-
+    psql -X -At -h /var/run/postgresql -U postgres -d postgres
+    -c "select count(*) from pg_database where not datistemplate and datallowconn"
+  become: true
+  become_user: postgres
+  register: sz_dbs
+  changed_when: false
+  failed_when: false
+  run_once: true
+  delegate_to: "{{ groups[sizing_db_group][0] }}"
+
+- name: Show the pool sizing input against the value used
+  ansible.builtin.debug:
+    msg: >-
+      pool_pairs used: {{ pg_auto.inputs.pool_pairs }}. Connectable non-template databases on
+      this cluster: {{ sz_dbs.stdout | default('unknown', true) | trim }}. If the database count
+      is higher, set autotune_pool_pairs in group_vars/all/sizing_inputs.yml, then re-run 00 and 04.
+  run_once: true
+
+- name: Warn when an etcd server certificate expires within 30 days
+  ansible.builtin.shell: >-
+    openssl x509 -checkend 2592000 -noout -in {{ etcd_server_cert }} || echo EXPIRES_WITHIN_30_DAYS
+  args:
+    executable: /bin/bash
+  register: sz_cert
+  changed_when: false
+  failed_when: false
+  when: etcd_tls | default(false) | bool
+
+- name: Display the certificate warning
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }}: etcd server certificate {{ sz_cert.stdout }}"
+  when: etcd_tls | default(false) | bool and 'EXPIRES' in (sz_cert.stdout | default(''))
+
+# Authentication check: every login role should hold a SCRAM verifier. Roles that
+# were created before password_encryption was scram-sha-256 keep an MD5 hash until
+# their password is set again (ALTER ROLE ... PASSWORD).
+- name: List login roles whose password is not a SCRAM verifier
+  ansible.builtin.command: >-
+    psql -X -At -h /var/run/postgresql -U postgres -d postgres
+    -c "select rolname from pg_authid where rolcanlogin and rolpassword is not null and rolpassword not like 'SCRAM-SHA-256$%' order by 1"
+  become: true
+  become_user: postgres
+  register: sz_nonscram
+  changed_when: false
+  failed_when: false
+  run_once: true
+  delegate_to: "{{ groups[sizing_db_group][0] }}"
+
+- name: Report roles that still use a non-SCRAM password
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'NON-SCRAM PASSWORDS: ' ~ (sz_nonscram.stdout_lines | join(', ')) ~ '. Set each password again to store a SCRAM verifier.'
+         if (sz_nonscram.rc == 0 and sz_nonscram.stdout_lines | length > 0)
+         else ('All login roles use SCRAM.' if sz_nonscram.rc == 0 else 'SCRAM check skipped: psql failed on the first DB node.') }}
+  run_once: true

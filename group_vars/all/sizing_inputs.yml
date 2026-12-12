@@ -1,54 +1,23 @@
 # =============================================================================
-# pg_sizing INPUTS (Telco-Grade Patroni Cluster Improvement Plan, Phase 4)
-#
-# Two kinds of variables drive the sizing role:
-#   * The tunables below describe the WORKLOAD (not the hardware). You set them.
-#   * Everything else is computed in group_vars/all/sizing.yml from Ansible
-#     hardware facts (CPU cores / RAM / WAL volume), so one playbook gives
-#     correct values on an 8-core lab node and a 64-core production node.
-#
-# Every computed value can be overridden: define the same sz_* variable in
-# group_vars/pg_nodes/ or host_vars/<host>/ and it wins over the formula.
+# Autotune inputs. Nothing here describes the hardware: cores, RAM, storage
+# class, WAL volume, cgroup limits and network RTT are all measured by
+# playbooks/00_Autotune.yml. What remains is below.
 # =============================================================================
 
-# Inventory group holding the PostgreSQL/Patroni nodes.
+# Databases x users pooled through pgpool (pgpool max_pool). Default until the
+# 08 check reports the real count of non-template databases. Changing it
+# re-derives num_init_children (run 00 again, then 04).
+autotune_pool_pairs: 4
+
+# Explicit overrides, last resort. Keys are dotted paths into the derived
+# configuration (for example postgresql.work_mem_mb, patroni.ttl). Every
+# override is recorded in derived.json and the invariants are re-checked.
+# rtt_p99_ms overrides the measured RTT (use it when ICMP is blocked).
+# Example:
+#   autotune_overrides:
+#     patroni.ttl: 25
+#     patroni.retry_timeout: 8
+autotune_overrides: {}
+
+# DB group the measurements and the DCS read come from.
 sizing_db_group: pg_nodes
-
-# Storage class of the data volume: nvme | ssd | hdd
-# (drives random_page_cost and effective_io_concurrency)
-pg_storage_type: nvme
-
-# Active server connections per CPU core (the connection budget basis).
-pg_pool_per_core: 3
-
-# Database/user pairs expected to go through a connection pooler. Used only
-# for pool sizing asserts; raise it when you add more pooled applications.
-pg_pool_count: 4
-
-# Max client connections per pooler instance (workload figure, not hardware).
-pg_max_client_conn: 5000
-
-# --- pgpool-II access layer (auto-tuning algorithm) -------------------------
-# Desired peak CONCURRENT client connections through the VIP. Drives
-# num_init_children; PostgreSQL max_connections is then reconciled so it can
-# serve num_init_children x max_pool plus a reserve (pgpool's documented
-# worst case). Lower it on small nodes if the sizing guard rails complain.
-pgpool_max_clients: 64
-
-# pg_pool_count (above) doubles as pgpool's max_pool: server connections
-# cached per child, one per database/user pair.
-
-# shared_buffers: percentage of RAM, capped in MB.
-pg_shared_buffers_pct: 25
-pg_shared_buffers_cap_mb: 65536
-
-# Mount point of the dedicated WAL volume. The smallest WAL volume across the
-# DB group sizes max_wal_size / min_wal_size / max_slot_wal_keep_size. Hosts
-# without this mount fall back to pg_wal_default_gb.
-pg_wal_volume_mount: /pgwal
-pg_wal_default_gb: 200
-
-# Containers / cgroup-limited VMs report the HOST's cores and RAM in Ansible
-# facts. Set these per host (host_vars) to the actual limit when facts lie:
-# sz_cores_override: 8
-# sz_ram_mb_override: 32768

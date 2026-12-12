@@ -24,14 +24,15 @@
   gather_facts: true
   vars_files:
     - ../variables.yaml
+    - "{{ inventory_dir }}/.autotune/derived.json"
   vars:
-    # Telco-grade plan Phase 1: TLS everywhere on the DCS. Off by default so
+    # TLS everywhere on the DCS. Off by default so
     # existing plain-HTTP clusters keep working; enable via etcd_tls: true in
     # variables.yaml after provisioning the certificates (see variables.yaml.example).
     etcd_scheme: "{{ 'https' if (etcd_tls | default(false) | bool) else 'http' }}"
     # Auto-tuning: etcd backend quota scales with this host's RAM (25%,
     # clamped to 2-8 GiB). A variables.yaml definition overrides this.
-    etcd_quota_backend_bytes: "{{ [[(ansible_memtotal_mb | int) * 262144, 2147483648] | max, 8589934592] | min }}"
+    etcd_quota_backend_bytes: "{{ [[(ansible_facts.memtotal_mb | int) * 262144, 2147483648] | max, 8589934592] | min }}"
 
   tasks:
     - name: Verify etcd TLS certificate files exist (when etcd_tls is enabled)
@@ -51,7 +52,7 @@
         msg: >-
           etcd_tls is enabled but certificate files are missing.
           Provision the internal CA and server/peer certificates first
-          (see docs/telco-grade-improvement-plan.md, Phase 1).
+          (run playbooks/09_Generate_TLS.yml).
       when: >
         (etcd_tls | default(false) | bool)
         and (etcd_tls_files.results | selectattr('stat.exists', 'equalto', false) | list | length > 0)
@@ -66,7 +67,7 @@
       ansible.builtin.dnf:
         name: etcd
         state: present
-      when: ansible_os_family == "RedHat" and etcd_check.rc != 0
+      when: ansible_facts.os_family == "RedHat" and etcd_check.rc != 0
 
     - name: Create ETCD data directory
       ansible.builtin.file:
@@ -162,19 +163,19 @@
       register: packaged_etcd_proc
       changed_when: false
       failed_when: false
-      when: ansible_os_family == "Debian"
+      when: ansible_facts.os_family == "Debian"
 
     - name: Stop packaged ETCD instance so the custom unit can take over (Debian)
       ansible.builtin.systemd:
         name: etcd
         state: stopped
-      when: ansible_os_family == "Debian" and packaged_etcd_proc.rc == 0
+      when: ansible_facts.os_family == "Debian" and packaged_etcd_proc.rc == 0
 
     - name: Remove stale packaged etcd data dir (Debian fresh-install residue)
       ansible.builtin.file:
         path: "{{ etcd_data_dir }}/default.etcd"
         state: absent
-      when: ansible_os_family == "Debian" and packaged_etcd_proc.rc == 0
+      when: ansible_facts.os_family == "Debian" and packaged_etcd_proc.rc == 0
 
     - name: Create systemd service file
       ansible.builtin.copy:
@@ -211,8 +212,8 @@
             --auto-compaction-mode={{ etcd_auto_compaction_mode | default('periodic') }} \
             --auto-compaction-retention={{ etcd_auto_compaction_retention | default('1h') }} \
             --quota-backend-bytes={{ etcd_quota_backend_bytes | default(8589934592) }} \
-            --heartbeat-interval={{ etcd_heartbeat_interval | default(100) }} \
-            --election-timeout={{ etcd_election_timeout | default(1000) }}
+            --heartbeat-interval={{ pg_auto.etcd.heartbeat_interval_ms }} \
+            --election-timeout={{ pg_auto.etcd.election_timeout_ms }}
 
           Restart=always
           RestartSec=5

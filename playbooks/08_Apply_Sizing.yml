@@ -1,24 +1,22 @@
 ---
 # =============================================================================
-# Apply hardware-derived PostgreSQL and OS sizing (Telco-Grade Patroni
-# Cluster Improvement Plan, Phase 4 / section 6).
+# 08 Sizing check (plan decision D5: report only, no longer an applier).
 #
-# Runs the pg_sizing role on the DB nodes AFTER Patroni is installed:
-#   * computes every value from Ansible CPU/RAM/WAL-volume facts
-#   * refuses unsafe results (mixed hardware, pools > max_connections,
-#     memory > 80% RAM) instead of writing a risky config
-#   * applies kernel settings (hugepages, dirty writeback, swappiness)
-#   * pushes the cluster-wide PostgreSQL parameters to the Patroni DCS
+# Run 00_Autotune.yml first when you want the check to include current
+# hardware (site.yml already has). It reads the derived file and runs the
+# read-only checks in roles/pg_sizing/tasks/check.yml: DCS drift, pool
+# sizing input, etcd certificate expiry.
 #
-# Re-run after any CPU/RAM change; a nightly `--check --diff` run shows drift
-# between the hardware and the configuration. Restart-pending parameters are
-# applied one node at a time afterwards (see the role header comment).
+# Nothing here writes to the DCS or restarts a service. To apply a change,
+# re-run 00, then 02/03/04 as needed, and restart pending parameters one node
+# at a time (patronictl restart <scope> <member> --pending, replicas first).
 # =============================================================================
-- name: Apply hardware-derived PostgreSQL and OS sizing
+- name: Sizing drift and report checks (read-only)
   hosts: pg_nodes
   become: true
-  gather_facts: true
+  gather_facts: false
   vars_files:
     - ../variables.yaml
+    - "{{ inventory_dir }}/.autotune/derived.json"
   roles:
     - pg_sizing

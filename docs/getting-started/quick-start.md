@@ -14,8 +14,8 @@ cd patroni-pgpool-ansible
 ## 2. Configure the Inventory
 
 ```bash
-cp hosts.ini.example hosts.ini
-vim hosts.ini
+cp hosts.ini.example hosts
+vim hosts
 ```
 
 The inventory has 4 hosts: 3 PostgreSQL/Patroni/etcd/pgpool nodes (`pg_nodes`) and 1 backup node (`pg_backrest`). Replace the IPs with your own and make sure your SSH key is authorized on every node:
@@ -79,7 +79,7 @@ ansible-playbook -i hosts site.yml --ask-vault-pass
 
 5. **pgBackRest stanza + first backup** — play 05 runs `stanza-create` and an initial `--type=full backup` automatically. Verify them (and schedule ongoing backups):
    ```bash
-   sudo -iu postgres pgbackrest --stanza=maruf info
+   sudo -iu postgres pgbackrest --stanza=pgcluster info
    ```
 
 6. **PMM (optional)** — PMM is **disabled by policy** in `site.yml` (play 07 is commented out). If you re-enable it, the PMM web UI is at `https://192.168.122.153:443` (user `admin` / your password) — 3 PostgreSQL nodes reporting.
@@ -95,4 +95,3 @@ Every playbook is safe to re-run: the destructive purge/wipe sections only execu
 - [Ansible Deployment](../deployment/ansible.md) — step-by-step deployment detail
 - [Server Planning](../deployment/server-planning.md) — topology and sizing
 - [Repository Contents](../deployment/repository-contents.md) — playbook sequence and defaults
-- [Validation](../operations/validation.md) — the fault-injection evidence behind this repo
