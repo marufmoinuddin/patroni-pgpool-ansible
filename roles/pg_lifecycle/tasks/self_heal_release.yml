@@ -1,6 +1,0 @@
----
-# Re-enable the Patroni self-heal on the current host (see self_heal_hold.yml).
-- name: Release the Patroni self-heal
-  ansible.builtin.file:
-    path: /etc/patroni/maintenance.flag
-    state: absent

@@ -1,8 +1,0 @@
----
-# Entry point: facts, then render. Day-2 playbooks include facts.yml and
-# render.yml separately when they need to act between the two.
-- name: Gather the Patroni config facts
-  ansible.builtin.import_tasks: facts.yml
-
-- name: Render the Patroni configuration
-  ansible.builtin.import_tasks: render.yml

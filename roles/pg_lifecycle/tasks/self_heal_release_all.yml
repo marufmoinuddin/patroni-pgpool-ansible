@@ -1,8 +1,0 @@
----
-# Release the self-heal hold on every DB node (see self_heal_hold_all.yml).
-- name: Release the Patroni self-heal on every DB node
-  ansible.builtin.file:
-    path: /etc/patroni/maintenance.flag
-    state: absent
-  delegate_to: "{{ item }}"
-  loop: "{{ groups['pg_nodes'] }}"

@@ -1,7 +1,0 @@
----
-# Ansible collections required by the playbooks (install with:
-#   ansible-galaxy collection install -r requirements.yml)
-collections:
-  # authorized_key (playbook 04: pgBackRest SSH user keys)
-  - name: ansible.posix
-    version: ">=1.5.0"

@@ -1,9 +1,0 @@
-# Cluster-wide PostgreSQL parameters rendered by the pg_sizing role and
-# applied with `patronictl edit-config --apply FILE` (Telco-Grade plan,
-# Phase 4). Reaching every node together through the DCS keeps the cluster
-# consistent; restart-pending parameters are applied one node at a time.
-# The parameter lines come from sized_parameters.yml.j2 - the same fragment
-# the bootstrap block in patroni.yml uses.
-postgresql:
-  parameters:
-{{ sz_pg_parameters_yaml | indent(4, true) }}
