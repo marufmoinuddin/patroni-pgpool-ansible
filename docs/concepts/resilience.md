@@ -30,7 +30,7 @@ To use dedicated witnesses: add an `[etcd_nodes]` group (odd member count) to `h
 ## pgpool Watchdog Hardening
 
 - `heartbeat_port` (default `9694`) is now defined everywhere — it **must differ** from `wd_port` (`9000`) or watchdog heartbeats collide.
-- ~~`wd_quorum_exit = on`~~ **removed (audit H3):** the parameter does not exist in pgpool-II 4.7 — it was silently ignored. Split-brain VIP protection comes from the watchdog quorum itself: a leader that loses quorum **resigns the delegate_ip** instead of serving the VIP alone.
+- Split-brain VIP protection comes from the watchdog quorum itself: a leader that loses quorum **resigns the delegate_ip** instead of serving the VIP alone. (`wd_quorum_exit` does not exist in pgpool-II 4.7 and is not set.)
 - `wd_authkey` is configurable via `watchdog_authkey` (identical on all nodes).
 - Duplicate config keys were removed from `pgpool.conf` (last-wins behaviour was a silent trap).
 
@@ -77,14 +77,6 @@ No HA topology survives every node dying at once — that is disaster recovery, 
 > 3. Combination of the above (dedicated witnesses *and* 5 members) for the strongest separation.
 >
 > This is an architectural recommendation for a follow-up decision — **not a blocker** for the current single-host-loss HA guarantees, which are unaffected.
-
-## Known Non-Blockers (follow-up, not required for HA acceptance)
-
-| Item | Status | Action |
-|------|--------|--------|
-| br1 under-provisioned (2 vCPU running ClickHouse + Docker + Grafana + VictoriaMetrics + PMM; thrashes to loadavg 60+; caused the Test 2 sshd wedge) | Open — not a blocker | Resize br1 or split the metrics stack (e.g. PMM server on its own host) |
-| pgbackrest **archive-push** path can silently wedge for hours with no monitoring alert (observed ~2.5h before Test 2) | Open — not a blocker | Add an archive-staleness/backlog check (oldest unarchived WAL age) to the health monitor |
-| PMM monitoring | **Disabled by policy** | PMM stays off on br1; do not redeploy; skip PMM checks in test reports |
 
 ---
 

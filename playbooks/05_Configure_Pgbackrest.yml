@@ -156,7 +156,7 @@
           repo1-cipher-pass={{ pgbackrest_cipher_pass }}
           {% endif %}
           {% if pgbackrest_repo2_enabled | default(false) | bool %}
-          # Offsite S3-compatible repository 
+          # Offsite S3-compatible repository
           repo2-type=s3
           repo2-s3-endpoint={{ pgbackrest_repo2_s3_endpoint }}
           repo2-s3-bucket={{ pgbackrest_repo2_s3_bucket }}

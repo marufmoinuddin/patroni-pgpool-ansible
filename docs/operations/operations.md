@@ -114,6 +114,15 @@ tail -f /var/log/patroni/cluster_health.log
 tail -f /var/log/patroni/leader_events.log
 ```
 
+## Routine
+
+- **Rehearse monthly.** Do a planned switchover and a leader kill on a schedule; a cluster you never test is a false promise.
+- **Lag budget.** `maximum_lag_on_failover` (1 MB by default) stops a far-behind replica from being promoted. Raise it to 100 MB–1 GB for busy workloads if you prefer availability over zero loss.
+- **Back up etcd too.** It holds the cluster state under `/<patroni_namespace>/<patroni_scope>`. Check with `etcdctl get --keys-only --prefix /` and include `etcdctl snapshot save` in the backup plan.
+- **Backups are scheduled by playbook 05** (full, differential and check timers) and verified weekly (`pgbackrest verify` on the backup node, a scratch restore on the DB nodes). Check `systemctl list-timers 'pgbackrest*'` and `systemctl --failed`.
+- **Configuration drift** is reported daily by `pg-config-drift.timer`; a failed unit means a live setting no longer matches the derived configuration.
+- **Applying a changed setting that needs a restart:** re-run playbook 00 and 03, then `patronictl restart <scope> <member> --pending`, replicas first, one at a time.
+
 ---
 
 ## Further Reading

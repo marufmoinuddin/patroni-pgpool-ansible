@@ -16,7 +16,7 @@
 | **pgpool rejects config** | Unindexed `wd_*` params | Pgpool 4.5+ requires `wd_port0/1/2` (indexed); remove bare `wd_port`, `wd_authkey`, etc. |
 | **Debian pgpool2 missing / wrong version** | PGDG repo not added, or an old native 4.3.5 pin left over | Debian uses PGDG pgpool-II 4.7: ensure `/usr/share/keyrings/pgdg.gpg` + the `apt.postgresql.org` repo exist, remove any `/etc/apt/preferences.d/pgpool2` pin, then `apt install pgpool2=4.7.2-1.pgdg* libpgpoolpcp3=4.7.2-1.pgdg* postgresql-16-pgpool2=4.7.2-1.pgdg*` |
 | **Cannot connect via VIP** | VIP on wrong node / pgpool not started | `ip addr` (who owns .200?), `pcp_watchdog_info`, `systemctl status pgpool` |
-| **pool_passwd auth fails** | MD5 vs SCRAM mismatch | This repo uses a plaintext `pool_passwd` + `pool_hba.conf` (SCRAM-safe); keep file perms 0640 |
+| **pool_passwd auth fails** | Wrong or stale password in `pool_passwd`, or a client address missing from `pool_hba.conf` | Everything is SCRAM ([Authentication](../concepts/authentication.md)). `pool_passwd` holds the real passwords (plain, or AES when `pgpool_encrypt_passwords` is on; the key file must be identical on all nodes). Add application networks to `pgpool_client_subnets` and re-run play 04 |
 | **pgBackRest fails** | SSH keys / stanza missing | Run `stanza-create` first; `sudo -iu postgres pgbackrest --stanza=pgcluster info`; check `repo1-host` |
 | **PMM not reachable** | Docker port mapping / firewall (only if PMM re-enabled — play 07 is disabled by policy) | Image listens on 8443 internally → map `-p 443:8443`; open 443 on backup node; iptables FORWARD ACCEPT for 443 |
 | **`patronictl restart` hangs** | Interactive prompt | Use `patronictl restart pgcluster --no-wait` (or `-w` to wait) — never run bare in automation |

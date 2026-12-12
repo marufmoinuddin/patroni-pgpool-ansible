@@ -54,7 +54,7 @@ Without slots, a slow or disconnected replica could cause the primary to recycle
 | **Initiation** | Automatic (Patroni detects failure) | Manual (`patronictl switchover`) |
 | **Data Loss Risk** | Possible (async replication) | Zero (graceful handoff) |
 | **Old Primary** | May still be running (split-brain risk) | Gracefully demoted to replica |
-| **Speed** | Seconds to ~40s (depends on TTL) | Near-instant (with the switchover-signal fix) |
+| **Speed** | About `ttl` + `loop_wait` seconds (25 s with the default LAN profile) | Near-instant (with the switchover-signal fix) |
 
 ## Split Brain
 
@@ -73,14 +73,7 @@ Without slots, a slow or disconnected replica could cause the primary to recycle
 
 ## Leader Election and Distributed Consensus
 
-Patroni uses etcd's **Raft consensus algorithm** for leader election. Simplified:
-
-1. Each Patroni node tries to acquire a lock in etcd: `/percona_lab/pgcluster/leader` (namespace `percona_lab` + scope `pgcluster`)
-2. The lock is a key with a **TTL** (time-to-live, e.g. 30 seconds)
-3. The node that creates the key becomes leader; the others become followers
-4. The leader must **renew the lock** (heartbeat) before the TTL expires
-5. If the leader stops heartbeating (crash, network), the lock expires
-6. Followers race to acquire the expired lock — the winner becomes the new leader
+Patroni elects its leader with a TTL lock in etcd, whose Raft consensus makes sure only one node can hold it. [Patroni Internals](patroni-internals.md) walks through the lock, its expiry and a failover step by step.
 
 ## Why etcd? Because It Provides:
 

@@ -309,7 +309,7 @@ bootstrap:
         #   max_slot_wal_keep_size (from max_slot_wal_keep_size_gb), random_page_cost,
         #   effective_io_concurrency, max_worker_processes, max_parallel_workers,
         #   max_parallel_workers_per_gather, max_parallel_maintenance_workers,
-        #   autovacuum_max_workers, jit, and huge_pages: try (switch to on after the lab check)
+        #   autovacuum_max_workers, jit (off by default), and huge_pages: try (switch to on after the lab check)
         #   Also set: password_encryption: scram-sha-256 (explicit; new passwords become SCRAM verifiers)
         archive_mode: "off"
         archive_timeout: 600s
@@ -957,6 +957,30 @@ systemctl daemon-reload && systemctl enable --now pg-config-drift.timer
 
 A drifted value makes the unit fail (exit 1; exit 2 = check could not run). It never changes the DCS or restarts anything.
 
+### Read-only checks (what playbook 08 does)
+
+Run these from a DB node as `postgres` whenever you want to confirm the cluster still matches the derived configuration. None of them changes anything.
+
+```bash
+# 1. Drift: live Patroni settings against derived.json (the Phase 6a script does this daily)
+sudo -u postgres /usr/local/sbin/pg_config_drift.py
+
+# 2. Pool sizing input: connectable non-template databases against pool_pairs used in Step 0
+psql -X -At -h /var/run/postgresql -U postgres -d postgres \
+  -c "select count(*) from pg_database where not datistemplate and datallowconn"
+#    If it is higher than pool_pairs, re-run Step 0 with the larger value and redo the pgpool numbers.
+
+# 3. Authentication: every login role should hold a SCRAM verifier (no rows = good)
+psql -X -At -h /var/run/postgresql -U postgres -d postgres \
+  -c "select rolname from pg_authid where rolcanlogin and rolpassword is not null and rolpassword not like 'SCRAM-SHA-256\$%' order by 1"
+#    Roles listed here keep an MD5 hash; set their password again (ALTER ROLE ... PASSWORD) to convert it.
+
+# 4. etcd certificates (only when etcd TLS is on): warns when one expires within 30 days
+openssl x509 -checkend 2592000 -noout -in <etcd_cert_dir>/server.crt || echo "EXPIRES WITHIN 30 DAYS"
+```
+
+`<etcd_cert_dir>` is the `etcd_cert_dir` value from your variables.yaml.
+
 ### Pool sizing at pgpool time
 
 Playbook 04 counts the connectable non-template databases on the primary and recomputes the pooling values before writing `pgpool.conf`. By hand: re-run Step 0 with `pool_pairs` set to that count (`psql -Atc "select count(*) from pg_database where datallowconn and not datistemplate"`) before filling the pgpool numbers.
@@ -1033,7 +1057,7 @@ pmm-admin add postgresql --username=pmm --password=CHANGE_ME --skip-connection-c
 
 ## Further Reading
 
-- [Ansible Deployment](ansible.md) — the automated equivalent of all these phases
+- [Quick Start](../getting-started/quick-start.md) — the automated equivalent of all these phases
 - [Repository Contents](repository-contents.md) — where each piece lives in the playbooks
 - [Operations Guide](../operations/operations.md) — daily commands after deployment
 - [Troubleshooting](../troubleshooting/troubleshooting.md) — common issues (especially the Debian pgpool trap)

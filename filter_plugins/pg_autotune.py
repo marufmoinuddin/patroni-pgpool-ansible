@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 
-FORMULA_VERSION = "1.1.0"
+FORMULA_VERSION = "1.1.1"
 
 # PostgreSQL major versions. Every parameter in the core set below exists with the
 # same meaning in all of 14..19. SUPPORTED_MAX is the newest major the calculator
@@ -55,6 +55,10 @@ SUPERUSER_RESERVE = 30         # superuser, replication and Patroni headroom
 POOL_HEADROOM = 0.8            # share of the server budget pgpool may hold
 MEMORY_LIMIT_PCT = 0.8         # worst-case budget must stay under this share of RAM
 WORK_MEM_SHARE = 0.2
+# JIT compilation adds tens of milliseconds to a query's first run and can make latency
+# spikes worse under a pooled OLTP workload, so it is off. Analytics clusters can set
+# autotune_overrides: {postgresql.jit: "on"}.
+JIT = "off"
 DEFAULT_POOL_PAIRS = 4         # until discovery counts databases (see 08 report)
 
 # Patroni profiles keyed by the measured RTT (ms, p99 proxy)
@@ -318,7 +322,7 @@ def compute(facts, overrides=None):
     rpc, eic = STORAGE_PARAMS[storage]
     max_wal = int(_clamp(int(0.25 * wal_gb), 4, 64))
     min_wal = max(1, max_wal // 4)
-    jit = "on" if cores >= 4 else "off"
+    jit = JIT
 
     # 5.4 pgpool-II
     server_budget = int(POOL_HEADROOM * budget)

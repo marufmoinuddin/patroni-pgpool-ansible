@@ -27,5 +27,6 @@
 
 ## Further Reading
 
-- [Production Recommendations](production-recommendations.md) — hardening beyond passwords
+- [Authentication](../concepts/authentication.md) — which path uses which method
+- [Resilience](../concepts/resilience.md) — fencing, witness etcd, self-healing
 - [Server Planning](../deployment/server-planning.md) — firewall/network topology

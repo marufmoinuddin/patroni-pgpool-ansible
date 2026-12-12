@@ -29,7 +29,11 @@ patroni-pgpool-ansible/
 ├── tools/pg_autotune.py            ← Same calculator by hand: facts JSON in, derived JSON out (manual Step 0)
 ├── files/pg_config_drift.py        ← Report-only drift check, live DCS vs derived values (daily timer from play 06)
 ├── files/pgbackrest_restore_test.sh← Weekly verify (backup node) and scratch restore (DB nodes), timers from play 05
-├── .github/workflows/ci.yml        ← Offline CI: syntax-check, shellcheck; lint advisory
+├── tests/test_pg_autotune.py       ← Calculator unit tests (python -m unittest discover -s tests)
+├── tests/test_pg_autotune_fuzz.py  ← Randomised invariant tests for the calculator
+├── tests/test_render_templates.py  ← Renders patroni.yml / pgpool.conf / pgbackrest.conf offline and checks them
+├── tests/lab/                      ← RUNBOOK.md and scripts YOU use on the 3-VM lab (preflight.sh, p8_verify.sh, measure_estimates.sh)
+├── .github/workflows/ci.yml        ← Offline CI (ansible-core 2.16 and latest): syntax-check, unit/render/fuzz tests, self-test, shellcheck; lint advisory
 ├── LICENSE                         ← MIT
 ├── group_vars/all/                 ← autotune_file location, pool pairs and overrides (keep next to the inventory)
 ├── roles/pg_sizing/                ← kernel.yml (applied by 03 before start) and check.yml (read-only, used by 08)
@@ -38,11 +42,11 @@ patroni-pgpool-ansible/
 ├── docs/                           ← All documentation (see docs/README.md for the index)
 │   ├── README.md                   ← Documentation index/TOC
 │   ├── getting-started/ · concepts/ (incl. authentication.md: SCRAM everywhere, the one MD5 use) · deployment/ · operations/
-│   ├── troubleshooting/ · reference/
-└── .github/workflows/ci.yml        ← CI: syntax-check, yamllint, shellcheck (+ advisory ansible-lint)
+│   └── troubleshooting/
+└── .github/workflows/ci.yml        ← CI: syntax-check, unit/render/fuzz tests, self-test, shellcheck (yamllint and ansible-lint advisory)
 ```
 
-> 💡 **Design choice:** every config file is written **inline** in the playbooks (via `copy: content: |`) — no `templates/` directory for the cluster configs. This makes each playbook fully self-contained: you see the exact config being deployed without opening another file. (The sizing role is the exception: its DCS template lives in `roles/pg_sizing/templates/`.)
+> 💡 **Design choice:** every config file is written **inline** in the playbooks (via `copy: content: |`) — no `templates/` directory for the cluster configs. This makes each playbook fully self-contained: you see the exact config being deployed without opening another file. (The `pg_sizing` role holds only read-only checks and the kernel settings; it has no templates.)
 
 > ⚠️ **Path sensitivity:** `group_vars/` must stay next to the inventory file (repo root) for Ansible to auto-load it, and the playbooks reference `../variables.yaml` and `../files/` — keep the root layout as shown.
 
@@ -80,5 +84,5 @@ patroni-pgpool-ansible/
 
 ## Further Reading
 
-- [Ansible Deployment](ansible.md) — run these playbooks
+- [Quick Start](../getting-started/quick-start.md) — run these playbooks
 - [Manual Deployment](manual.md) — what each playbook automates, by hand

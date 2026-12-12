@@ -26,11 +26,11 @@
 | Resource | Minimum | Recommended | Notes |
 |----------|---------|-------------|-------|
 | CPU | 4 vCPU | 8+ vCPU | Patroni + PostgreSQL + etcd + pgpool-II all run here |
-| RAM | 8 GB | 32+ GB | PostgreSQL `shared_buffers` = 25–40% of RAM; etcd needs low-latency memory |
+| RAM | 8 GB | 32+ GB | Memory, connection and pgpool settings are derived from the measured RAM and cores by playbook 00. Nodes must be homogeneous (within 10%); the calculator refuses less than 2 cores or 4 GB |
 | Disk (OS) | 50 GB | 100 GB | Root filesystem |
 | Disk (PostgreSQL data) | 100 GB | 500+ GB NVMe | Separate disk for `/postgres/data` — critical for performance |
 | Disk (etcd) | 10 GB | 50 GB NVMe | Separate disk for `/var/lib/etcd` — etcd is latency-sensitive |
-| Network | 1 Gbps | 10 Gbps | Low latency between nodes is essential for replication and etcd |
+| Network | 1 Gbps | 10 Gbps | Node-to-node RTT sets the Patroni and etcd timing; above 100 ms the calculator refuses to proceed |
 
 ## DNS and Hostname Resolution
 
@@ -51,6 +51,6 @@ All nodes must resolve each other by hostname. Configure via `/etc/hosts` or int
 
 ## Further Reading
 
-- [Ansible Deployment](ansible.md) — the automated path
+- [Quick Start](../getting-started/quick-start.md) — the automated path
 - [Manual Deployment](manual.md) — the hand-by-hand path
 - [Architecture Overview](../concepts/architecture.md) — network endpoints and component roles

@@ -30,7 +30,7 @@ When `systemctl start patroni` runs:
    - Enables **data checksums** (detects corruption)
    - Sets auth method to `scram-sha-256`
    - Creates users: `postgres` (superuser), `replicator` (replication), `pgpool` (monitoring), `admin` (management)
-5. Patroni writes the initial cluster state to etcd (`/percona_lab/pgcluster/leader`, `.../members/db1`, `.../config`, `.../history`)
+5. Patroni writes the initial cluster state to etcd (`/<namespace>/<scope>/leader`, `.../members/db1`, `.../config`, `.../history`)
 6. Patroni starts PostgreSQL as **PRIMARY**
 7. Patroni begins heartbeating the leader lock (renews TTL every `loop_wait` seconds)
 
@@ -44,20 +44,20 @@ When `systemctl start patroni` runs:
    - Streams base backup + WAL to the local data directory
    - Creates `standby.signal` (tells PostgreSQL to start as a replica)
 5. Patroni starts PostgreSQL as **REPLICA**
-6. Patroni registers in etcd: `/percona_lab/pgcluster/members/db2` → `{role: "replica"}`
+6. Patroni registers in etcd: `/<namespace>/<scope>/members/db2` → `{role: "replica"}`
 7. Patroni begins streaming replication from the primary
 
 ## How Patroni Communicates with etcd
 
 | Operation | etcd Key | Purpose |
 |-----------|----------|---------|
-| Leader lock | `/percona_lab/pgcluster/leader` | Key with TTL; only the leader can write it |
-| Member registration | `/percona_lab/pgcluster/members/<name>` | Node metadata, role, state, timeline |
-| Cluster config | `/percona_lab/pgcluster/config` | PostgreSQL parameters (dynamic) |
-| Timeline history | `/percona_lab/pgcluster/history` | Used by `pg_rewind` after failover |
+| Leader lock | `/<namespace>/<scope>/leader` | Key with TTL; only the leader can write it |
+| Member registration | `/<namespace>/<scope>/members/<name>` | Node metadata, role, state, timeline |
+| Cluster config | `/<namespace>/<scope>/config` | PostgreSQL parameters (dynamic) |
+| Timeline history | `/<namespace>/<scope>/history` | Used by `pg_rewind` after failover |
 | Watches | All keys above | Instant notification of changes |
 
-**Heartbeat loop** (runs every `loop_wait` seconds, default 10s):
+**Heartbeat loop** (runs every `loop_wait` seconds, 5 s in the LAN profile):
 - If leader → renew the leader lock TTL
 - If follower → check whether the leader lock has expired
 - Read cluster state from etcd
@@ -67,35 +67,34 @@ When `systemctl start patroni` runs:
 
 ## How Leader Locks Work
 
-In `patroni.yml` `bootstrap.dcs`:
+In `patroni.yml` `bootstrap.dcs` (the values are derived from the measured network latency, not typed by hand):
 
 ```yaml
-ttl: 30           # Lock expires after 30s without renewal
-loop_wait: 10     # Patroni heartbeat interval
-retry_timeout: 10 # Wait before retrying failed operations
+ttl: 20           # lock expires after 20 s without renewal
+loop_wait: 5      # Patroni heartbeat interval
+retry_timeout: 5  # wait before retrying failed operations
 ```
 
-**Scenario: Primary crashes at t=0**
+The LAN profile (RTT up to 20 ms) is `20 / 5 / 5`; a regional profile (up to 100 ms) is `30 / 5 / 10`; above 100 ms the calculator refuses. The rule `loop_wait + 2 × retry_timeout ≤ ttl` always holds.
+
+**Scenario: the primary crashes at t=0 (LAN profile)**
 
 | Time | Event |
 |------|-------|
-| t=0 | db1 (primary) crashes — Patroni stops, no more heartbeats |
-| t=10 | db2 Patroni loop runs, sees the leader lock still valid (expires at t=30) |
-| t=20 | db2 Patroni loop runs, leader lock still valid |
-| t=30 | **Leader lock expires** in etcd (TTL reached) |
-| t=30–40 | db2 (and db3) next loop iteration → both try to acquire the lock |
-| t=30–40 | One wins (Raft consensus), becomes the new leader |
-| t=30–40 | Winner promotes local PostgreSQL to primary |
-| t=30–40 | Winner writes the new leader key to etcd |
-| t=40 | Other node sees the new leader, becomes a replica |
+| t=0 | db1 (primary) crashes: Patroni stops, no more heartbeats |
+| t=5, 10, 15 | db2 and db3 run their loop and see the leader lock still valid (it expires at t=20) |
+| t=20 | **The leader lock expires** in etcd (TTL reached) |
+| t=20–25 | On their next loop db2 and db3 both try to acquire the lock; one wins (Raft consensus) |
+| t=20–25 | The winner promotes its PostgreSQL and writes the new leader key |
+| t=25 | The other node sees the new leader and becomes its replica |
 
-**Failover time ≈ TTL + loop_wait** (30s + 10s = ~40s worst case with these defaults).
+**Failover time ≈ `ttl` + `loop_wait`** (20 s + 5 s = about 25 s worst case with the LAN profile).
 
 ## How Failover Happens — Step by Step
 
 ```
 NORMAL STATE:
-etcd: leader = db1 (TTL=30s, renewed every 10s)
+etcd: leader = db1 (TTL=20s, renewed every 5s)
 db1:  PostgreSQL PRIMARY, Patroni LEADER
 db2:  PostgreSQL REPLICA, Patroni FOLLOWER
 db3:  PostgreSQL REPLICA, Patroni FOLLOWER
@@ -103,10 +102,10 @@ db3:  PostgreSQL REPLICA, Patroni FOLLOWER
 FAILURE:
 1. db1 crashes (power loss, kernel panic, OOM kill)
 2. Patroni on db1 stops → no more leader lock renewals
-3. The etcd leader lock TTL counts down... expires at t=30s
+3. The etcd leader lock TTL counts down... expires at t=20s
 
 ELECTION:
-4. db2 Patroni loop (t=30-40s): detects the expired lock
+4. db2 Patroni loop (t=20-25s): detects the expired lock
 5. db2 attempts to write a new leader key with its identity
 6. etcd Raft consensus: db2 wins (or db3, but only one)
 7. db2 Patroni: "I am leader now"

@@ -7,7 +7,7 @@ Start with the [Quick Start](getting-started/quick-start.md).
 
 | Document | Contents |
 |----------|----------|
-| [Quick Start](getting-started/quick-start.md) | Prerequisites, inventory, variables, first deploy, post-deploy checklist |
+| [Quick Start](getting-started/quick-start.md) | The Ansible path: prerequisites, inventory, variables, deploy, post-deploy checklist |
 | [Server Planning](deployment/server-planning.md) | Hardware/VM sizing and network layout |
 
 ## Concepts
@@ -19,13 +19,13 @@ Start with the [Quick Start](getting-started/quick-start.md).
 | [Patroni Internals](concepts/patroni-internals.md) | Leader election, DCS keys, failover mechanics |
 | [pgpool-II](concepts/pgpool.md) | Pooling, routing, watchdog, VIP |
 | [Resilience](concepts/resilience.md) | Self-healing, watchdog hardening, rejoin behavior |
+| [Authentication](concepts/authentication.md) | Which path uses which method; the one MD5 use |
 
 ## Deployment
 
 | Document | Contents |
 |----------|----------|
-| [Ansible (automated)](deployment/ansible.md) | Playbook-by-playbook walkthrough |
-| [Manual (by hand)](deployment/manual.md) | The same steps as shell commands |
+| [Manual (by hand)](deployment/manual.md) | The same steps as shell commands, including Step 0 (the calculator by hand) |
 | [Repository Contents](deployment/repository-contents.md) | What every file in the repo is for |
 
 ## Operations
@@ -33,8 +33,7 @@ Start with the [Quick Start](getting-started/quick-start.md).
 | Document | Contents |
 |----------|----------|
 | [Daily Commands](operations/operations.md) | Switchover, reinit, status, backups |
-| [Security](operations/security.md) | Secrets, TLS, pg_hba |
-| [Production Recommendations](operations/production-recommendations.md) | Hardening checklist for real deployments |
+| [Security](operations/security.md) | Secrets, exposure, firewall |
 
 ## Troubleshooting
 
@@ -42,8 +41,6 @@ Start with the [Quick Start](getting-started/quick-start.md).
 |----------|----------|
 | [Common Issues](troubleshooting/troubleshooting.md) | Symptoms → causes → fixes |
 
-## References
+## Upstream documentation
 
-| Document | Contents |
-|----------|----------|
-| [External References](reference/external-references.md) | Upstream docs for every component |
+[Patroni](https://patroni.readthedocs.io/) · [Percona Distribution for PostgreSQL](https://docs.percona.com/postgresql/) · [pgpool-II](https://www.pgpool.net/docs/) · [pgBackRest](https://pgbackrest.org/) · [etcd](https://etcd.io/docs/) · [PMM](https://www.percona.com/software/database-tools/percona-monitoring-and-management)

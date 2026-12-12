@@ -54,7 +54,7 @@
 ```
 
 Plus a **backup/monitoring node** (db-backup: 192.168.122.153):
-- **pgBackRest** — receives archived WAL + makes full backups of the cluster
+- **pgBackRest** — receives archived WAL + makes full backups of the cluster; the repository is verified weekly (`pgbackrest verify`)
 - **PMM Server** — monitoring web dashboard (Docker container; **optional, disabled by policy** — play 07 is commented out in `site.yml`)
 
 ---
@@ -63,7 +63,7 @@ Plus a **backup/monitoring node** (db-backup: 192.168.122.153):
 
 | Component | Role | What It Does NOT Do |
 |-----------|------|---------------------|
-| **PostgreSQL 16** | Database engine — stores data, processes queries, streams WAL | Does not decide who is primary; does not fail over automatically |
+| **PostgreSQL** (16 by default) | Database engine — stores data, processes queries, streams WAL | Does not decide who is primary; does not fail over automatically |
 | **Patroni** | Cluster manager — leader election, failover, replication orchestration, config management | Does not route client connections; does not pool connections |
 | **etcd** | Distributed consensus store — holds leader lock, cluster state, configuration | Does not manage PostgreSQL; does not understand SQL |
 | **pgpool-II** | Connection middleware — routing, pooling, read balancing, VIP management | Does not manage PostgreSQL replication; does not elect leaders |
@@ -92,7 +92,7 @@ Plus a **backup/monitoring node** (db-backup: 192.168.122.153):
 |---------|------|----------------------|---------|
 | SSH | 22 | Admin → All nodes | Remote administration |
 | **pgpool-II (VIP)** | **9999** | App servers → VIP | **Client connection endpoint** |
-| PCP (pgpool control) | 9898 | Admin → All nodes | pcp_* admin commands |
+| PCP (pgpool control) | 9898 | Admin → All nodes, and DB node ↔ DB node | pcp_* admin commands; the switchover signal script calls PCP on the other pgpool nodes. PCP has no access list, so firewall it to the DB-node subnet |
 | Watchdog control (wd_port) | 9000 | All nodes ↔ All nodes | pgpool-II watchdog inter-node control |
 | Watchdog heartbeat | 9694 | All nodes ↔ All nodes | pgpool-II watchdog heartbeat lifecheck (must differ from wd_port 9000) |
 | PostgreSQL | 5432 | All nodes ↔ All nodes | Replication + pgpool health checks |
@@ -106,12 +106,42 @@ Plus a **backup/monitoring node** (db-backup: 192.168.122.153):
 
 ---
 
+## Configuration and Verification Planes
+
+Besides the three runtime planes, two planes exist around the cluster. They hold no traffic and no state of their own.
+
+```
+ CONFIGURATION PLANE (before and during deployment)
+
+   measure every node ──► pg_autotune (one pure function) ──► .autotune/derived.json
+   cores, RAM, cgroup      formulas in filter_plugins/         (control node, gitignored)
+   storage, WAL, fsync     pg_autotune.py; refuses unsafe             │
+   RTT, clock, NTP         input instead of guessing                  ▼
+   [playbook 00]                                     playbooks 02 etcd · 03 Patroni/PostgreSQL/kernel
+                                                     04 pgpool · 05 pgBackRest   (all read pg_auto.*)
+
+ VERIFICATION PLANE (after deployment, read-only)
+
+   daily   pg-config-drift.timer          live Patroni DCS  vs  derived.json         [playbook 06]
+   weekly  pgbackrest-restore-test.timer  repository verify (backup node) and a
+                                          scratch restore + SELECT 1 (DB nodes)     [playbook 05]
+   on demand  playbook 08                 drift, pool-size input, non-SCRAM roles,
+                                          etcd certificate expiry
+```
+
+- **One source of values.** The Ansible path measures with playbook 00; the by-hand path runs `tools/pg_autotune.py` on facts you read yourself (manual Step 0). Both use the same formulas, so a value cannot differ between etcd, Patroni, pgpool and the kernel.
+- **Changes go one way.** To change a value you re-run 00 and the affected playbook. Nothing in the verification plane edits the DCS or restarts a service; a failed check only fails a systemd unit, which `systemctl --failed` and the journal show.
+- **Patroni owns the settings that need a restart.** The derived PostgreSQL parameters go into the Patroni DCS. Applying a changed value to a running cluster is a human step, replicas first.
+
+## Authentication
+
+Every database login uses SCRAM-SHA-256: client to PostgreSQL, client to pgpool, pgpool to PostgreSQL, and replication. The one MD5 use is the pgpool PCP admin hash, because pgpool 4.7 accepts only that format in `pcp.conf`. See [Authentication](authentication.md).
+
+---
+
 ## Why This Separation Matters
 
-**Patroni owns the data plane** (which PostgreSQL node is primary, replication, failover, slots, config).
-**pgpool-II owns the access plane** (where clients connect, connection pooling, query routing, VIP).
-
-They do not fight over leadership. Patroni is the single source of truth for PostgreSQL; pgpool-II follows Patroni's lead via streaming replication checks and an active `on_role_change` callback.
+Patroni owns the data plane (which node is primary, replication, failover) and pgpool-II owns the access plane (where clients connect, pooling, routing, the VIP). They never compete for leadership; see [pgpool-II](pgpool.md#why-patroni-manages-postgresql-ha-and-pgpool-ii-sits-in-front).
 
 ---
 
