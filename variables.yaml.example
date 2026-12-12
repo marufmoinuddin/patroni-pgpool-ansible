@@ -92,7 +92,10 @@ patroni_restapi_allowlist: []         # e.g. ["10.0.1.0/24"]
 # pg_hba is hardened by default: no `trust`, no 0.0.0.0/0 - only subnet-scoped
 # scram-sha-256 rules for the subnets below (defaults fit the lab subnet).
 # Set pg_ssl: true to turn every rule into hostssl and enable ssl=on
-# (provision server certificates first; see playbooks/09_Generate_TLS.yml).
+# Run playbooks/09_Generate_TLS.yml first: PostgreSQL and Pgpool then use the per-node certificate in
+# /etc/patroni/tls (override with pg_ssl_cert_file/_key_file/_ca_file and pgpool_ssl_cert/_key/_ca_cert).
+# Pgpool serves TLS to clients and talks TLS to the servers whenever pg_ssl is on (hostssl rules reject
+# a Pgpool that does not). Lab-tested on PostgreSQL 18, see docs/concepts/choosing-a-design.md.
 pg_hba_subnets: ["192.168.122.0/24"]
 pg_ssl: false
 

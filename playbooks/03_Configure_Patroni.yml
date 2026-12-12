@@ -505,6 +505,9 @@
                         {% if pg_ssl | default(false) | bool %}
                         # --- TLS ---
                         ssl: 'on'
+                        ssl_cert_file: '{{ pg_ssl_cert_file | default(patroni_restapi_certfile) }}'
+                        ssl_key_file: '{{ pg_ssl_key_file | default(patroni_restapi_keyfile) }}'
+                        ssl_ca_file: '{{ pg_ssl_ca_file | default(patroni_restapi_cafile) }}'
                         ssl_min_protocol_version: '{{ pg_ssl_min_protocol_version | default('TLSv1.2') }}'
                         {% endif %}
                         # --- LOGGING ---

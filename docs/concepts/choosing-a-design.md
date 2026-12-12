@@ -36,7 +36,7 @@ Where the two are not comparable, the row says so.
 | Manual steps, primary VM lost and returned | 0 | decide, fence, 11, then 12 (+05): three playbook runs and the human's reaction time |
 | Manual steps, standby or VIP node lost and returned | 0 | playbook 13 attach (21 s) after it is back |
 | What the pager person needs at 3 a.m. | `patronictl list`, etcd health (quorum loss makes the cluster read-only), pgBackRest | someone *awake, authorised and with the control host* who can read `pcp_node_info`, decide and run a playbook; knowing never to power the old primary back on unfenced |
-| Known gaps | Debian, PG 14/15/17+, TLS run, etcd witness not run; 20 defects found in the lab (all fixed) | Debian VMs, PG 16/18, TLS (not implemented), network partitions, sync replication, loaded-primary loss not run |
+| Known gaps | Debian, PG 14/15/17, etcd witness not run; defects found in the labs were fixed (the second lab added three TLS ones) | Debian VMs, PG 16, TLS verification/rotation, loaded-primary loss not run; the second lab added TLS and fixed sync replication |
 | PostgreSQL version used | Percona PG 16.16 | PGDG PG 17.12 |
 
 ## Choose A when
@@ -44,7 +44,7 @@ Where the two are not comparable, the row says so.
 * **You need the cluster to heal without a person**: no one can be paged and answer within minutes, or an RTO
   near 30 s is a requirement. B's outage lasts until someone acts, and the lab's 68 s assumed a human reacting in 45 s.
 * **You need near-zero data loss**: A runs quorum sync and was measured at 0 lost commits through crashes and
-  three power-offs; B's synchronous mode (`pg_sync_replication`) has never been run and blocks writes with nobody to promote.
+  three power-offs; B's synchronous mode (`pg_sync_replication`) only worked after a fix found in the second lab and, when the primary is cut off, blocks writes until an operator acts (measured: no write for 218 s).
 * **A returning node must be safe by default**: A fenced and rejoined the old primary on its own, B did not.
 * **You want backups and PITR in the same package** (pgBackRest, archive check, restore test) or TLS (playbook 09).
 * **Your team can run etcd and Patroni** (quorum, `patronictl`, the "etcd quorum loss = read-only" finding) and accepts
@@ -63,11 +63,39 @@ Where the two are not comparable, the row says so.
 * **You want the faster read path and lower footprint** and can accept B's lower safety net. B won the `-S` row and the
   idle-memory row plainly.
 
+## Second lab: PostgreSQL 18, TLS, partitions, watchdog split, soak (same replication mode on both)
+
+The first table compared B's asynchronous replication with A's quorum sync; that was not like for like. The second lab
+(`pgpool-ansible/tests/results/2026-12-13-lab2/SUMMARY.md`) used **PostgreSQL 18.7 on both, TLS required on every client
+connection, and the same replication mode on both** (synchronous: A quorum, B `ANY 1`; asynchronous only where stated).
+
+| | A | B |
+|---|---|---|
+| Read-write pgbench, 16 clients, **synchronous** | 507 tps, 31.5 ms | 528 tps, 30.3 ms |
+| Read-write pgbench, **asynchronous** | **822 tps**, 19.5 ms | 757 tps, 21.1 ms |
+| Select-only pgbench, TLS, 16 clients | 10 066 tps, 1.59 ms | **12 272 tps**, 1.30 ms |
+| Primary cut off from its peers for 120 s (partition) | **22 s** gap, 0 lost, 0 split-brain; isolated leader reset by its watchdog and rejoined | writes unavailable from the cut to the end of the run (218 s), including 90 s after the heal, until an operator attaches or promotes; 0 lost, 0 split-brain |
+| VIP-holding Pgpool node cut off (watchdog split) | 30.5 s gap; **both nodes held the VIP at the +20 s sample**, one after +60 s | 61 s gap; one VIP holder at every sample |
+| 70-minute soak (canary 5/s + 100 tps TPC-B), both clusters at once | 15 499 acked, 0 failed, 0 lost, 0 split-brain, no memory growth | 15 524 acked, 0 failed, 0 lost, 0 split-brain, no memory growth |
+| Client connections held on the servers during the soak | 82-84 | 33 |
+
+Single runs. Differences of a few percent are noise; the solid findings are: synchronous replication costs each design
+about a third of its write throughput; a partitioned primary is handled in 22 s by A and not at all by B without an
+operator; B reads were faster and used fewer server connections.
+
+Defects this lab found in **this repo** and fixed (uncommitted at the time of writing): `pg_ssl: true` could not bootstrap
+(no `ssl_cert_file/key_file/ca_file`), Pgpool kept `ssl = off` behind `hostssl` rules, and playbook 04 discovered the Patroni
+leader over plain `http` with `patroni_restapi_tls: true`. TLS to PostgreSQL and Pgpool was verified on TLSv1.3 on this
+repo's cluster; `verify-full`, certificate rotation and etcd/Patroni REST TLS under failure were not tested.
+In B the lab found that `pg_sync_replication: true` had never taken effect (an invalid `synchronous_standby_names` for
+host names with a hyphen), and that TLS had not been implemented; both are fixed there.
+
 ## What we did not measure
 
-* Debian/Ubuntu on VMs for either design; PostgreSQL versions other than A: 16, B: 17 (A and B differ in version, in
-  replication mode and in vendor packages, so the tps rows are context, not a verdict on either design).
-* TLS in either design under load; network partitions, packet loss or a split watchdog; any soak longer than minutes.
+* Debian/Ubuntu on VMs for either design; PostgreSQL 16/17 in the second lab; the first table mixes versions and replication modes,
+  so use the second table for comparisons.
+* TLS certificate verification, rotation and expiry; asymmetric partitions, packet loss, a split other than one node cut off from its
+  two peers; any soak longer than 70 minutes.
 * A *loaded* primary losing power under B's asynchronous replication (the lost-commit count could be above 0).
 * Human reaction time; B's numbers use a simulated 45 s.
 * A's behaviour under B's tuned timeouts, and B's under A's: A uses `connect_timeout = 10` (milliseconds for pgpool), which

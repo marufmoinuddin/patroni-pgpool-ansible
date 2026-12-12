@@ -162,7 +162,7 @@
       shell: |
         {% for host in groups['pg_nodes'] %}
         ip={{ hostvars[host]['ansible_host'] }}
-        role=$(curl -s --connect-timeout 3 "http://$ip:8008/patroni" 2>/dev/null | python3 -c "import sys, json; data = json.load(sys.stdin); print(data.get('role', ''))" 2>/dev/null)
+        role=$(curl -s -k --connect-timeout 3 "{{ 'https' if (patroni_restapi_tls | default(false) | bool) else 'http' }}://$ip:8008/patroni" 2>/dev/null | python3 -c "import sys, json; data = json.load(sys.stdin); print(data.get('role', ''))" 2>/dev/null)
         if [ "$role" = "primary" ]; then
           echo "{{ host }}"
           exit 0
@@ -489,7 +489,12 @@
           enable_pool_hba = on
           pool_passwd = 'pool_passwd'
           authentication_timeout = 60
-          ssl = off  # Set to 'on' with certs for production
+          ssl = {{ 'on' if (pg_ssl | default(false) | bool) else 'off' }}  # follows pg_ssl: hostssl rules on the servers reject a non-TLS Pgpool
+          {% if pg_ssl | default(false) | bool %}
+          ssl_cert = '{{ pgpool_ssl_cert | default(patroni_restapi_certfile) }}'
+          ssl_key = '{{ pgpool_ssl_key | default(patroni_restapi_keyfile) }}'
+          ssl_ca_cert = '{{ pgpool_ssl_ca_cert | default(patroni_restapi_cafile) }}'
+          {% endif %}
 
           # ----------------------------------------------------------------------
           # LOAD BALANCING
@@ -692,10 +697,7 @@
           # ----------------------------------------------------------------------
           # SSL (Enable for production with certs)
           # ----------------------------------------------------------------------
-          ssl = off
-          # ssl_cert = '/etc/pgpool-II/certs/server.crt'
-          # ssl_key = '/etc/pgpool-II/certs/server.key'
-          # ssl_ca_cert = '/etc/pgpool-II/certs/ca.crt'
+          # (ssl, ssl_cert, ssl_key and ssl_ca_cert are set in the AUTHENTICATION block above)
 
           # ----------------------------------------------------------------------
           # MEMORY/QUERY CACHE

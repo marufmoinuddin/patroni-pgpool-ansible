@@ -142,6 +142,33 @@ class Render(unittest.TestCase):
         self.assertEqual(conf["bootstrap"]["dcs"]["synchronous_mode"], "quorum")
         self.assertEqual(conf["bootstrap"]["dcs"]["postgresql"]["parameters"]["tcp_keepalives_idle"], 30)
 
+    def test_tls_reaches_postgresql_and_pgpool_together(self):
+        """pg_ssl turns every PostgreSQL rule into hostssl, so Pgpool must speak TLS too and the server
+        needs certificate files: found by the lab (bootstrap died with 'could not load server certificate
+        file server.crt', then Pgpool with ssl=off was refused)."""
+        loader = DataLoader()
+        derived = derive(16)
+        block = task_arg(loader, "03_Configure_Patroni.yml", "Create Patroni configuration file",
+                         "ansible.builtin.blockinfile", "block")
+        text = task_arg(loader, "04_Configure_Pgpool.yml", "Configure pgpool.conf", "copy", "content")
+        certs = {"patroni_restapi_certfile": "/c/server.pem", "patroni_restapi_keyfile": "/c/server.key",
+                 "patroni_restapi_cafile": "/c/ca.crt"}
+        for on in (False, True):
+            extra = {**derived, **certs, "pg_ssl": on}
+            params = yaml.safe_load(self.render(block, extra, loader))["bootstrap"]["dcs"]["postgresql"]["parameters"]
+            out = self.render(text, extra, loader)
+            if on:
+                self.assertEqual(params["ssl"], "on")
+                self.assertEqual(params["ssl_cert_file"], "/c/server.pem")
+                self.assertEqual(params["ssl_key_file"], "/c/server.key")
+                self.assertEqual(params["ssl_ca_file"], "/c/ca.crt")
+                self.assertRegex(out, r"(?m)^ssl = on")
+                self.assertIn("ssl_cert = '/c/server.pem'", out)
+            else:
+                self.assertNotIn("ssl", params)
+                self.assertRegex(out, r"(?m)^ssl = off")
+                self.assertNotRegex(out, r"(?m)^ssl_cert")
+
     def test_patroni_has_no_trust_or_world_open_rules(self):
         _, conf = self.patroni(16)
         hba = conf["bootstrap"]["dcs"]["postgresql"]["pg_hba"] if "pg_hba" in conf["bootstrap"]["dcs"].get("postgresql", {}) \
