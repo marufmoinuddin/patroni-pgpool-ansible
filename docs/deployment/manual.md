@@ -23,6 +23,8 @@
 
 The Ansible path measures these values with `playbooks/00_Autotune.yml` and writes them to `.autotune/derived.json`. By hand, you run the same calculator (`tools/pg_autotune.py`, same formulas) on facts you read from each node. Every number in Phases 2–5 comes from one run of it, so use one derived file for the whole cluster.
 
+A VM sold as "4 GB" reports about 3650 MB in `free -m`; the calculator accepts anything from 3584 MB up and refuses less.
+
 Read these on **each DB node** (db1, db2, db3) and on the **backup node**:
 
 ```bash
@@ -306,6 +308,7 @@ bootstrap:
         max_replication_slots: 20
         wal_log_hints: "on"
         wal_keep_size: "1GB"
+        synchronous_commit: "on"      # with synchronous_mode quorum or true; omit when synchronous_mode is false
         # a pgpool node that loses power leaves half-open connections on the servers; without
         # keepalives they stay for 2 hours and eat max_connections after a failover
         tcp_keepalives_idle: 30
@@ -626,6 +629,41 @@ arping_path = '/usr/sbin'
 arping_cmd = '/usr/bin/sudo /usr/sbin/arping -U 192.168.122.200 -w 1 -I eth0'
 ```
 
+#### Remaining `pgpool.conf` settings (RHEL and Debian, same values)
+
+The blocks above hold the lines that differ per node or per distro. Add these too; they are the rest of what playbook 04 writes:
+
+```ini
+enable_pool_hba = on
+pool_passwd = 'pool_passwd'
+authentication_timeout = 60
+ssl = off                                  # 'on' with certificates for production
+load_balance_mode = on
+ignore_leading_white_space = on
+white_function_list = ''
+black_function_list = 'nextval,setval,lastval,currval'
+database_redirect_preference_list = ''
+app_name_redirect_preference_list = ''
+allow_sql_comments = off
+backend_clustering_mode = 'streaming_replication'
+health_check_database = 'postgres'
+health_check_max_retries = 3
+health_check_retry_delay = 1
+connect_timeout = 10
+sr_check_database = 'postgres'
+memory_cache_enabled = off
+log_destination = 'stderr'
+log_line_prefix = '%t [%p]: [%l-1] user=%u,db=%d,app=%a,client=%h '
+log_connections = on
+log_hostname = off
+log_statement = 'ddl'
+log_per_node_statement = on
+log_standby_delay = 'always'
+log_min_messages = 'info'
+pid_file_name = '/var/run/pgpool/pgpool.pid'     # Debian: pgpool2.pid
+logdir = '/var/log/pgpool'                       # Debian: /var/log/pgpool2
+```
+
 #### Debian/Ubuntu (pgpool-II 4.7) — Inline Watchdog Config
 
 ```ini
@@ -802,9 +840,160 @@ search_primary_node_timeout = 10    # keep it short: pgpool cannot re-attach any
 
 Do **not** deploy `failover.sh` or `follow_master.sh`. If an older install has them, delete them.
 
-Only two things connect pgpool to Patroni, and both only read Patroni and tell the local pgpool which node leads: the `on_role_change` callback (`files/pgpool_role_signal.sh`, Phase 3) and an optional timer (`reattach_nodes.sh` in playbook 04, every 5 s as `postgres`) that re-attaches the Patroni Leader when pgpool has it marked down (Patroni restarted PostgreSQL in place, and `auto_failback` only re-attaches standbys) and repeats the role correction if the callback was missed. Neither changes PostgreSQL.
+Only two things connect pgpool to Patroni, and both only read Patroni and tell the local pgpool which node leads: the `on_role_change` callback (`files/pgpool_role_signal.sh`, Phase 3) and the routing-role timer below (`reattach_nodes.sh` in playbook 04, every 5 s as `postgres`) that re-attaches the Patroni Leader when pgpool has it marked down (Patroni restarted PostgreSQL in place, and `auto_failback` only re-attaches standbys) and repeats the role correction if the callback was missed. Neither changes PostgreSQL.
 
 > 📄 The repository's `playbooks/04_Configure_Pgpool.yml` contains the **complete, working** versions of every file above, inline. For a manual deployment, copy them from there — they are battle-tested.
+
+### PostgreSQL roles for pgpool and the routing-role timer
+
+pgpool needs two roles in PostgreSQL. Create them **once, on the current Patroni Leader** (they replicate), using the passwords from `pool_passwd` / `pgpool.conf`. Keep the passwords out of shell history and out of files (the SQL goes to psql on stdin):
+
+```bash
+sudo -u postgres /usr/pgsql-16/bin/psql -h /var/run/postgresql -v ON_ERROR_STOP=1 -X -d postgres <<'SQL'
+CREATE ROLE pgpool_admin WITH LOGIN SUPERUSER PASSWORD 'CHANGE_ME_PGPOOL_ADMIN';
+CREATE ROLE pgpool WITH LOGIN PASSWORD 'CHANGE_ME_HEALTH';
+GRANT pg_monitor TO pgpool;     -- without it pgpool cannot read the standby lag
+SQL
+# Debian: /usr/bin/psql
+```
+
+Each application role that logs in through the VIP also needs a line in `pool_passwd` (see Phase 4, password file), or pgpool answers `pool_passwd file does not contain an entry`.
+
+### The routing-role timer (required)
+
+Patroni, not pgpool, handles a failover. After Patroni restarts the primary in place (a crash or `patronictl restart`), pgpool marks that primary down and `auto_failback` only re-attaches standbys; without this timer the write endpoint stays broken (measured: 64 s, then writes to a replica). The timer runs every 5 s as `postgres`, re-attaches the Patroni Leader when pgpool has it marked down, and repeats the role correction if the callback was missed. It only talks to the local pgpool and never changes PostgreSQL. It needs `jq`.
+
+```bash
+# RHEL paths shown. Debian: /etc/pgpool2 and /var/log/pgpool2
+install -d -o postgres -g postgres -m 0755 /var/log/pgpool      # pgpool's logdir; the script writes reattach.log here
+cat > /etc/pgpool-II/reattach_nodes.sh <<'SCRIPT'
+#!/bin/bash
+# Keep pgpool's view of the primary equal to Patroni's: re-attach the
+# Patroni Leader if pgpool detached it, and correct a routing-role
+# mismatch (pgpool's routing role diverges from the actual primary, pg_role).
+# Runs as postgres (systemd timer), uses .pcppass for PCP auth.
+# Reads Patroni; writes only to the local pgpool (PCP). Never touches
+# PostgreSQL.
+#
+# SAFETY - hardened against thrash:
+#   - Acts ONLY when Patroni (the authoritative leader source,
+#     guaranteed single by etcd lease) confirms this node is
+#     the Leader. A transient sr_check read showing two nodes
+#     as pg_role=primary during a promotion cannot trigger
+#     a promote on the old primary, because Patroni will not
+#     name it Leader.
+#   - Requires the same mismatch to be stable across 2
+#     consecutive timer runs (state file), so a momentary
+#     read during a race window is never acted upon.
+#   - Performs at most ONE correction per run.
+
+PCP_PORT=9898
+PCP_USER=pgpool_pcp
+export PCPPASSFILE=/etc/pgpool-II/.pcppass
+LOG_FILE="/var/log/pgpool/reattach.log"
+STATE_FILE="/var/log/pgpool/reattach_state"
+
+# Authoritative Patroni leader - the single source of truth.
+# patronictl -f json emits one compact JSON array on a single line,
+# so select the Leader directly with jq rather than line-splitting.
+PATRONI_LEADER_IP=""
+PATRONI_LEADER_MEMBER=""
+PATRONI_LEADER_JSON=$(patronictl -c /etc/patroni/patroni.yml list -f json 2>/dev/null | jq -c '.[] | select(.Role == "Leader")' | head -1)
+if [ -n "$PATRONI_LEADER_JSON" ]; then
+    PATRONI_LEADER_IP=$(echo "$PATRONI_LEADER_JSON" | jq -r '.Host')
+    PATRONI_LEADER_MEMBER=$(echo "$PATRONI_LEADER_JSON" | jq -r '.Member')
+fi
+if [ -n "$PATRONI_LEADER_MEMBER" ]; then
+    echo "$(date): Patroni Leader confirmed: $PATRONI_LEADER_MEMBER ($PATRONI_LEADER_IP)"
+else
+    echo "$(date): WARN - could not determine Patroni Leader, skipping role corrections this run"
+fi
+
+# Number of backends to check (exactly matches the pg_nodes group)
+NUM_BACKENDS=3
+NEW_MISMATCH=0
+for idx in $(seq 0 $(( NUM_BACKENDS - 1 ))); do
+    LINE=$(pcp_node_info -h localhost -p $PCP_PORT -U $PCP_USER -w $idx 2>/dev/null)
+    [ -z "$LINE" ] && continue
+    # fields: host port status_code weight status pg_status role pg_role ...
+    STATUS=$(echo "$LINE" | awk '{print $5}')
+    PG_STATUS=$(echo "$LINE" | awk '{print $6}')
+    ROLE=$(echo "$LINE" | awk '{print $7}')
+    PG_ROLE=$(echo "$LINE" | awk '{print $8}')
+    HOST=$(echo "$LINE" | awk '{print $1}')
+
+    # The Patroni Leader is up, but pgpool still has it marked down. This
+    # happens when Patroni restarts PostgreSQL in place (crash, restart,
+    # parameter change): pgpool detaches the primary on the failed health
+    # check and auto_failback only re-attaches standbys. Only the confirmed
+    # Leader is attached here; returning standbys are auto_failback's job.
+    if [ "$STATUS" = "down" ] && [ "$PG_STATUS" = "up" ] && [ "$HOST" = "$PATRONI_LEADER_IP" ]; then
+        echo "$(date): Attaching node $idx ($HOST) - confirmed Patroni Leader, backend up, pgpool marks it down"
+        pcp_attach_node -h localhost -p $PCP_PORT -U $PCP_USER -w $idx >> "$LOG_FILE" 2>&1
+        echo "$(date): Attach performed - exiting (one correction per run)"
+        : > "$STATE_FILE"
+        exit 0
+    fi
+
+    # Routing role is stale. Requires ALL of:
+    #   1. backend up and pgpool marks it up
+    #   2. sr_check says pg_role=primary
+    #   3. routing role != primary (the mismatch)
+    #   4. Patroni authoritatively confirms THIS node is Leader
+    #      (blocks the old primary during split-brain window)
+    #   5. same mismatch seen on the previous run (stability)
+    if [ "$STATUS" = "up" ] && [ "$PG_STATUS" = "up" ] && \
+       [ "$PG_ROLE" = "primary" ] && [ "$ROLE" != "primary" ] && \
+       [ "$HOST" = "$PATRONI_LEADER_IP" ]; then
+        if grep -q "^MISMATCH:$idx$" "$STATE_FILE" 2>/dev/null; then
+            echo "$(date): Correcting routing role - node $idx ($HOST) confirmed Patroni Leader ($PATRONI_LEADER_MEMBER), mismatch stable across 2 runs"
+            pcp_promote_node -h localhost -p $PCP_PORT -U $PCP_USER -w $idx >> "$LOG_FILE" 2>&1
+            echo "$(date): Role correction performed - exiting (one correction per run)"
+            : > "$STATE_FILE"
+            exit 0
+        else
+            echo "$(date): Node $idx ($HOST) pg_role=primary but routing role=$ROLE - mismatch observed, awaiting confirmation run"
+            echo "MISMATCH:$idx" > "$STATE_FILE"
+            NEW_MISMATCH=1
+        fi
+    fi
+done
+
+# No stable mismatch recorded this run - reset state
+if [ "$NEW_MISMATCH" -eq 0 ]; then
+    : > "$STATE_FILE"
+fi
+exit 0
+SCRIPT
+chown postgres:postgres /etc/pgpool-II/reattach_nodes.sh && chmod 755 /etc/pgpool-II/reattach_nodes.sh
+
+cat > /etc/systemd/system/pgpool-reattach.service <<'UNIT'
+[Unit]
+Description=Sync pgpool routing role with the Patroni leader
+After=network.target
+
+[Service]
+Type=oneshot
+User=postgres
+Group=postgres
+ExecStart=/etc/pgpool-II/reattach_nodes.sh
+UNIT
+
+cat > /etc/systemd/system/pgpool-reattach.timer <<'UNIT'
+[Unit]
+Description=Periodically sync pgpool routing role with the Patroni leader
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=5
+Unit=pgpool-reattach.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+systemctl daemon-reload && systemctl enable --now pgpool-reattach.timer
+```
 
 Run pgpool as `postgres` (the playbook does this on both distros) with a systemd drop-in, then start it on **all three nodes**:
 

@@ -8,7 +8,8 @@
 | `replicator_password` | Streaming replication user | **Strong random** |
 | `patroni_admin_password` | Patroni REST API admin | **Strong random** |
 | `percona_password` | Percona monitoring user | **Strong random** |
-| `pgpool_password` | pgpool monitoring user | **Strong random** |
+| `pgpool_password` | pgpool health-check role (`pg_monitor`) | **Strong random** |
+| `pgpool_app_users` | Application roles that log in through the VIP; their passwords are stored in `pool_passwd` (plain, or AES with `pgpool_encrypt_passwords`) | **Strong random per application**; create the same role in PostgreSQL |
 | `pcp_password` | Pgpool PCP admin (stored as an MD5 hash, the only format pgpool 4.7 accepts; see [Authentication](../concepts/authentication.md)) | **Strong random, never reused** |
 | `pmm_admin_password` | PMM web UI admin | **Strong random** |
 | `pg_pmm_user_password` | PMM PostgreSQL monitor user | **Strong random** |

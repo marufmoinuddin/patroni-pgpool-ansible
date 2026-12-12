@@ -51,6 +51,10 @@ ETCDCTL_API=3 etcdctl --endpoints=http://192.168.122.150:2379 \
 
 ## pgpool-II
 
+The `pcp_*` commands authenticate with the PCP user (`pcp_user`, default `pgpool_pcp`, not a PostgreSQL role) and read the password from `/etc/pgpool-II/.pcppass` (`/etc/pgpool2/.pcppass` on Debian), which only `postgres` can read. Run them as `sudo -u postgres env PCPPASSFILE=/etc/pgpool-II/.pcppass pcp_node_info -h localhost -p 9898 -U pgpool_pcp -w`; the shorter forms below assume that setup.
+
+The quickest view of the backends goes through the VIP with an ordinary role: `psql -h <vip> -p 9999 -U <role> -d postgres -c 'show pool_nodes'` (all `up`, one `primary`, two `standby`). pgpool makes no failover decisions; after a failover Patroni tells it who leads, `auto_failback` re-attaches standbys within about 15 s, and `pgpool-reattach.timer` (every 5 s, log `/var/log/pgpool/reattach.log`) re-attaches a Leader that Patroni restarted in place. Do not detach nodes by hand during normal operation.
+
 ```bash
 # Watchdog cluster status (who is leader, who owns the VIP)
 pcp_watchdog_info -h localhost -p 9898 -U pgpool_pcp -w

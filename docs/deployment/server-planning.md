@@ -25,8 +25,8 @@
 
 | Resource | Minimum | Recommended | Notes |
 |----------|---------|-------------|-------|
-| CPU | 4 vCPU | 8+ vCPU | Patroni + PostgreSQL + etcd + pgpool-II all run here |
-| RAM | 8 GB | 32+ GB | Memory, connection and pgpool settings are derived from the measured RAM and cores by playbook 00. Nodes must be homogeneous (within 10%); the calculator refuses less than 2 cores or 4 GB |
+| CPU | 4 vCPU (lab-tested; 2 is the refusal floor) | 8+ vCPU | Patroni + PostgreSQL + etcd + pgpool-II all run here |
+| RAM | 4 GB (lab-tested) | 32+ GB | Memory, connection and pgpool settings are derived from the measured RAM and cores by playbook 00. Nodes must be homogeneous (within 10%); the calculator refuses less than 2 cores or 3584 MB (a "4 GB" VM reports about 3650 MB and is accepted; on such small hosts `work_mem` is lowered until the worst case fits) |
 | Disk (OS) | 50 GB | 100 GB | Root filesystem |
 | Disk (PostgreSQL data) | 100 GB | 500+ GB NVMe | Separate disk for `/postgres/data` — critical for performance |
 | Disk (etcd) | 10 GB | 50 GB NVMe | Separate disk for `/var/lib/etcd` — etcd is latency-sensitive |

@@ -88,7 +88,7 @@ The LAN profile (RTT up to 20 ms) is `20 / 5 / 5`; a regional profile (up to 100
 | t=20–25 | The winner promotes its PostgreSQL and writes the new leader key |
 | t=25 | The other node sees the new leader and becomes its replica |
 
-**Failover time ≈ `ttl` + `loop_wait`** (20 s + 5 s = about 25 s worst case with the LAN profile).
+**Failover time ≈ `ttl` + `loop_wait`** (20 s + 5 s = about 25 s worst case with the LAN profile). Measured on the lab cluster (writes through the VIP): 26 - 28 s after powering off the primary VM, 5.8 s when only PostgreSQL was killed and Patroni restarted it, 3 - 4 s for a planned switchover. See [Resilience](resilience.md).
 
 ## How Failover Happens — Step by Step
 

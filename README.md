@@ -111,11 +111,11 @@ postgres     work_mem = clamp((RAM - shared_buffers) x 0.2 / (9 x cores), 4, 256
 Patroni      RTT p99 <= 20 ms: ttl 20 / loop_wait 5 / retry 5; <= 100 ms: ttl 30 / loop_wait 5 / retry 10
 etcd         heartbeat = clamp(max(RTT, 2 x fsync), 100, 500) ms; election = 10 x heartbeat
 kernel       hugepages from shared_buffers; dirty writeback from each host's RAM
-guards       refuse on: mixed hardware (>10%), RTT > 100 ms, NTP not synced,
+guards       refuse on: RAM < 3584 MB, mixed hardware (>10%), RTT > 100 ms, NTP not synced,
              pgpool demand > max_connections - 30, worst-case memory > 80% RAM
 ```
 
-The per-backend memory (10 MB), the 512 MB stack reserve and the connection floor and ceiling are estimates until the lab run measures them. Compute the same values by hand with `python3 tools/pg_autotune.py < facts.json` (manual, Step 0).
+The per-backend memory (10 MB), the 512 MB stack reserve and the connection floor and ceiling are estimates. The first lab run measured 12 - 14 MB average resident memory per backend under 16 pgbench clients (RSS includes shared pages), with 1.5 - 1.7 GB still available per 4 GB node and no swap, so the estimate was kept. Compute the same values by hand with `python3 tools/pg_autotune.py < facts.json` (manual, Step 0).
 
 ---
 
