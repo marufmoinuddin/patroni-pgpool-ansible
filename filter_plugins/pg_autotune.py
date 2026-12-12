@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 
-FORMULA_VERSION = "1.1.1"
+FORMULA_VERSION = "1.2.2"
 
 # PostgreSQL major versions. Every parameter in the core set below exists with the
 # same meaning in all of 14..19. SUPPORTED_MAX is the newest major the calculator
@@ -31,7 +31,8 @@ STORAGE_PARAMS = {"nvme": (1.1, 200), "ssd": (1.1, 100), "hdd": (4.0, 2)}
 STORAGE_RANK = {"nvme": 0, "ssd": 1, "hdd": 2}  # higher = less capable
 
 MIN_CORES = 2
-MIN_RAM_MB = 4096
+# A "4 GB" VM reports about 3.6-3.9 GB usable, so the floor sits just below that.
+MIN_RAM_MB = 3584
 MIN_DATA_FREE_GB = 20
 MIN_WAL_FREE_GB = 10
 HOMOGENEITY_RATIO = 1.10       # largest node may exceed the smallest by 10%
@@ -59,6 +60,12 @@ WORK_MEM_SHARE = 0.2
 # spikes worse under a pooled OLTP workload, so it is off. Analytics clusters can set
 # autotune_overrides: {postgresql.jit: "on"}.
 JIT = "off"
+# How long pgpool's main process searches for a primary after it detaches one. While it
+# searches it handles no other failover or attach request, so a long value delays the
+# re-attach of a primary that Patroni restarted in place (lab run 2026-12-12: 60 s gave a
+# 60 s outage). Patroni's election does not need pgpool to wait: the on_role_change
+# callback tells pgpool which node won, and the 5 s timer repairs a missed callback.
+SEARCH_PRIMARY_TIMEOUT_S = 10
 DEFAULT_POOL_PAIRS = 4         # until discovery counts databases (see 08 report)
 
 # Patroni profiles keyed by the measured RTT (ms, p99 proxy)
@@ -320,6 +327,17 @@ def compute(facts, overrides=None):
     work_mem = int(_clamp(int((ram - sb) * WORK_MEM_SHARE / (3 * active)), 4, 256))
     maint = int(_clamp(int(0.05 * ram), 64, 2048))
     rpc, eic = STORAGE_PARAMS[storage]
+    # On a small host the two per-process allowances can push the worst case over the
+    # memory limit (the connection floor is fixed). Shrink them, never below their
+    # minimums, before the invariant check would refuse the host.
+    workers = int(_clamp(cores // 4, 3, 10))
+    limit_mb = ram * MEMORY_LIMIT_PCT
+    fixed = sb + budget * CONN_RESIDENT_MB
+    while work_mem > 4 or maint > 64:
+        if fixed + active * 3 * work_mem + workers * maint <= limit_mb:
+            break
+        work_mem = max(4, int(work_mem * 0.8))
+        maint = max(64, int(maint * 0.8))
     max_wal = int(_clamp(int(0.25 * wal_gb), 4, 64))
     min_wal = max(1, max_wal // 4)
     jit = JIT
@@ -384,7 +402,7 @@ def compute(facts, overrides=None):
             "max_parallel_workers": max(cores // 2, 2),
             "max_parallel_workers_per_gather": int(_clamp(cores // 8, 1, 4)),
             "max_parallel_maintenance_workers": int(_clamp(cores // 4, 2, 8)),
-            "autovacuum_max_workers": int(_clamp(cores // 4, 3, 10)),
+            "autovacuum_max_workers": workers,
             "random_page_cost": rpc,
             "effective_io_concurrency": eic,
             "max_wal_size_gb": max_wal,
@@ -402,6 +420,7 @@ def compute(facts, overrides=None):
             "listen_backlog_multiplier": backlog,
             "health_check_period": ttl // 4,
             "sr_check_period": max(3, loop // 2),
+            "search_primary_node_timeout": SEARCH_PRIMARY_TIMEOUT_S,
         },
         "patroni": {
             "profile": profile,
