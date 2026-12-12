@@ -1,0 +1,132 @@
+---
+# =============================================================================
+# Offline self-test of the pg_autotune calculator (filter_plugins/pg_autotune.py).
+# No cluster is needed: three hardware profiles, expected values computed from
+# the formulas in filter_plugins/pg_autotune.py, and refusal
+# cases. Run with:
+#   ansible-playbook tests/sizing_selftest.yml
+# =============================================================================
+- name: pg_autotune self-test
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    p4_nodes:
+        - {name: s4-1, cores: 4, ram_mb: 8192, cgroup_cpu_max: "max 100000", cgroup_mem_max: "max", storage: nvme, wal_gb: 800, wal_free_gb: 560, data_free_gb: 300, ntp_synced: true, rtt_max_ms: 0.4}
+        - {name: s4-2, cores: 4, ram_mb: 8192, cgroup_cpu_max: "max 100000", cgroup_mem_max: "max", storage: nvme, wal_gb: 800, wal_free_gb: 560, data_free_gb: 300, ntp_synced: true, rtt_max_ms: 0.4}
+        - {name: s4-3, cores: 4, ram_mb: 8192, cgroup_cpu_max: "max 100000", cgroup_mem_max: "max", storage: nvme, wal_gb: 800, wal_free_gb: 560, data_free_gb: 300, ntp_synced: true, rtt_max_ms: 0.4}
+    p16_nodes:
+        - {name: s16-1, cores: 16, ram_mb: 65536, cgroup_cpu_max: "max 100000", cgroup_mem_max: "max", storage: nvme, wal_gb: 800, wal_free_gb: 560, data_free_gb: 300, ntp_synced: true, rtt_max_ms: 0.4}
+        - {name: s16-2, cores: 16, ram_mb: 65536, cgroup_cpu_max: "max 100000", cgroup_mem_max: "max", storage: nvme, wal_gb: 800, wal_free_gb: 560, data_free_gb: 300, ntp_synced: true, rtt_max_ms: 0.4}
+        - {name: s16-3, cores: 16, ram_mb: 65536, cgroup_cpu_max: "max 100000", cgroup_mem_max: "max", storage: nvme, wal_gb: 800, wal_free_gb: 560, data_free_gb: 300, ntp_synced: true, rtt_max_ms: 0.4}
+    p64_nodes:
+        - {name: s64-1, cores: 64, ram_mb: 524288, cgroup_cpu_max: "max 100000", cgroup_mem_max: "max", storage: nvme, wal_gb: 800, wal_free_gb: 560, data_free_gb: 300, ntp_synced: true, rtt_max_ms: 0.4}
+        - {name: s64-2, cores: 64, ram_mb: 524288, cgroup_cpu_max: "max 100000", cgroup_mem_max: "max", storage: nvme, wal_gb: 800, wal_free_gb: 560, data_free_gb: 300, ntp_synced: true, rtt_max_ms: 0.4}
+        - {name: s64-3, cores: 64, ram_mb: 524288, cgroup_cpu_max: "max 100000", cgroup_mem_max: "max", storage: nvme, wal_gb: 800, wal_free_gb: 560, data_free_gb: 300, ntp_synced: true, rtt_max_ms: 0.4}
+
+    mixed_nodes:
+      - {name: m-1, cores: 8, ram_mb: 32768, storage: nvme, wal_gb: 800, wal_free_gb: 560, data_free_gb: 300, ntp_synced: true, rtt_max_ms: 0.4}
+      - {name: m-2, cores: 16, ram_mb: 32768, storage: nvme, wal_gb: 800, wal_free_gb: 560, data_free_gb: 300, ntp_synced: true, rtt_max_ms: 0.4}
+    one_node:
+      - {name: o-1, cores: 8, ram_mb: 32768, storage: nvme, wal_gb: 800, wal_free_gb: 560, data_free_gb: 300, ntp_synced: true, rtt_max_ms: 0.4}
+
+  tasks:
+
+    - name: "4-core profile: run the calculator"
+      ansible.builtin.set_fact:
+        p4: "{{ {'nodes': p4_nodes} | pg_autotune }}"
+
+    - name: "4-core profile: expected values"
+      ansible.builtin.assert:
+        that:
+          - p4.connections.budget == 200
+          - p4.postgresql.max_connections == 230
+          - p4.pgpool.num_init_children == 40
+          - p4.pgpool.num_init_children * p4.pgpool.max_pool <= p4.postgresql.max_connections - 30
+          - p4.postgresql.shared_buffers_mb == 2048
+          - p4.postgresql.work_mem_mb == 34
+          - p4.postgresql.effective_cache_size_mb == 5324
+          - p4.postgresql.maintenance_work_mem_mb == 409
+          - p4.postgresql.max_worker_processes == 8
+          - p4.postgresql.autovacuum_max_workers == 3
+          - p4.per_host['s4-1'].kernel['vm.nr_hugepages'] == 1242
+          - p4.per_host['s4-1'].pgbackrest_process_max == 2
+          - p4.patroni.ttl == 20
+          - p4.etcd.heartbeat_interval_ms == 100
+          - p4.etcd.election_timeout_ms == 1000
+        success_msg: "4-core profile OK"
+
+    - name: "16-core profile: run the calculator"
+      ansible.builtin.set_fact:
+        p16: "{{ {'nodes': p16_nodes} | pg_autotune }}"
+
+    - name: "16-core profile: expected values"
+      ansible.builtin.assert:
+        that:
+          - p16.connections.budget == 200
+          - p16.postgresql.max_connections == 230
+          - p16.pgpool.num_init_children == 40
+          - p16.pgpool.num_init_children * p16.pgpool.max_pool <= p16.postgresql.max_connections - 30
+          - p16.postgresql.shared_buffers_mb == 16384
+          - p16.postgresql.work_mem_mb == 68
+          - p16.postgresql.effective_cache_size_mb == 42598
+          - p16.postgresql.maintenance_work_mem_mb == 2048
+          - p16.postgresql.max_worker_processes == 20
+          - p16.postgresql.autovacuum_max_workers == 4
+          - p16.per_host['s16-1'].kernel['vm.nr_hugepages'] == 9485
+          - p16.per_host['s16-1'].pgbackrest_process_max == 4
+          - p16.patroni.ttl == 20
+          - p16.etcd.heartbeat_interval_ms == 100
+          - p16.etcd.election_timeout_ms == 1000
+        success_msg: "16-core profile OK"
+
+    - name: "64-core profile: run the calculator"
+      ansible.builtin.set_fact:
+        p64: "{{ {'nodes': p64_nodes} | pg_autotune }}"
+
+    - name: "64-core profile: expected values"
+      ansible.builtin.assert:
+        that:
+          - p64.connections.budget == 640
+          - p64.postgresql.max_connections == 670
+          - p64.pgpool.num_init_children == 128
+          - p64.pgpool.num_init_children * p64.pgpool.max_pool <= p64.postgresql.max_connections - 30
+          - p64.postgresql.shared_buffers_mb == 65536
+          - p64.postgresql.work_mem_mb == 159
+          - p64.postgresql.effective_cache_size_mb == 340787
+          - p64.postgresql.maintenance_work_mem_mb == 2048
+          - p64.postgresql.max_worker_processes == 68
+          - p64.postgresql.autovacuum_max_workers == 10
+          - p64.per_host['s64-1'].kernel['vm.nr_hugepages'] == 37748
+          - p64.per_host['s64-1'].pgbackrest_process_max == 16
+          - p64.patroni.ttl == 20
+          - p64.etcd.heartbeat_interval_ms == 100
+          - p64.etcd.election_timeout_ms == 1000
+        success_msg: "64-core profile OK"
+
+    - name: "Refusal: mixed hardware tier is rejected"
+      block:
+        - name: Run the calculator on a mixed tier
+          ansible.builtin.set_fact:
+            p_mixed: "{{ {'nodes': mixed_nodes} | pg_autotune }}"
+      rescue:
+        - name: "The refusal names the cause"
+          ansible.builtin.assert:
+            that:
+              - "'differ by more than 10%' in ansible_failed_result.msg"
+
+    - name: "Refusal: an override that breaks the pgpool invariant is rejected"
+      block:
+        - name: Run the calculator with a bad override
+          ansible.builtin.set_fact:
+            p_bad: "{{ {'nodes': one_node} | pg_autotune({'pgpool.num_init_children': 500}) }}"
+      rescue:
+        - name: "The refusal names the cause"
+          ansible.builtin.assert:
+            that:
+              - "'pgpool worst-case demand' in ansible_failed_result.msg"
+
+    - name: Self-test passed
+      ansible.builtin.debug:
+        msg: "pg_autotune self-test: 3 profiles and 2 refusals OK"

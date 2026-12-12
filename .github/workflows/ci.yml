@@ -19,10 +19,14 @@ jobs:
           for f in site.yml playbooks/*.yml; do
             ansible-playbook --syntax-check -i hosts.ini.example "$f"
           done
+      - name: Unit, render and fuzz tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Sizing self-test
+        run: ansible-playbook -i localhost, tests/sizing_selftest.yml
       - name: Shellcheck (blocking; currently clean)
         run: |
           pip install shellcheck-py
-          shellcheck files/*.sh
+          shellcheck files/*.sh tests/lab/*.sh tests/scripts/*.sh
       - name: Advisory lint (non-blocking)
         continue-on-error: true
         run: |
