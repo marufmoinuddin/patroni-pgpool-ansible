@@ -19,6 +19,7 @@ Start with the [Quick Start](getting-started/quick-start.md).
 | [Patroni Internals](concepts/patroni-internals.md) | Leader election, DCS keys, failover mechanics |
 | [pgpool-II](concepts/pgpool.md) | Pooling, routing, watchdog, VIP |
 | [Resilience](concepts/resilience.md) | Self-healing, watchdog hardening, rejoin behavior |
+| [Choosing a Design](concepts/choosing-a-design.md) | This repo (Patroni, automatic failover) versus the Pgpool-with-a-human sibling: measured comparison and decision criteria |
 | [Authentication](concepts/authentication.md) | Which path uses which method; the one MD5 use |
 
 ## Deployment
