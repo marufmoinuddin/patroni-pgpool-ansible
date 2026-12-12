@@ -57,7 +57,10 @@ patroni_maximum_lag_on_failover: 1048576
 # asynchronous when no sync standby exists - alert on 'no sync standby'.
 # Set patroni_synchronous_mode_strict: true to block writes instead
 # (ledger-grade RPO 0, at the cost of write availability).
-patroni_synchronous_mode: true
+# quorum (default): any patroni_synchronous_node_count standbys may acknowledge, so the loss of one
+# standby does not stall writes. true: one fixed synchronous standby (losing it stalled writes for
+# ~26 s in the lab). false: asynchronous replication.
+patroni_synchronous_mode: quorum
 patroni_synchronous_node_count: 1
 patroni_synchronous_mode_strict: false
 # If etcd becomes unreachable, the primary keeps running as long as it can
@@ -102,6 +105,11 @@ pgpool_client_subnets: []
 # run on a cluster; enable it in the lab and check that pgpool still starts and
 # authenticates on every node.
 pgpool_encrypt_passwords: false
+# Application roles that connect through pgpool. pgpool authenticates clients itself, so every
+# such role needs an entry in pool_passwd (the role must also exist in PostgreSQL, with the
+# same password). The playbook writes the entries; it does not create the roles. Plain text
+# here even when pgpool_encrypt_passwords is on.
+pgpool_app_users: []              # e.g. [{name: app, password: "..."}]
 pg_ssl_min_protocol_version: "TLSv1.2"
 
 # Percona monitoring user (used by Patroni for health checks)

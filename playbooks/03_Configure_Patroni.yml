@@ -42,6 +42,7 @@
     - name: Resolve dcs_namespace alias and etcd member hosts
       set_fact:
         dcs_namespace: "{{ dcs_namespace | default(patroni_namespace) }}"
+        scope: "{{ patroni_scope }}"
         etcd_member_hosts: "{{ groups[etcd_group] if (etcd_group is defined and etcd_group | length > 0) else groups['pg_nodes'] }}"
 
     - name: Build ETCD client endpoint list for Patroni (client-side DCS redundancy)
@@ -432,7 +433,9 @@
                 # asynchronous when no sync standby exists - alert on
                 # 'no sync standby'. Set patroni_synchronous_mode_strict: true
                 # to block writes instead (ledger-grade RPO 0).
-                synchronous_mode: {{ 'true' if (patroni_synchronous_mode | default(true) | bool) else 'false' }}
+                # quorum: any N standbys may acknowledge, so losing one standby does not stall
+                # writes (lab run 2026-12-12: 26 s stall with true, 2.5 s with quorum).
+                synchronous_mode: {{ 'quorum' if ((patroni_synchronous_mode | default('quorum') | string | lower) == 'quorum') else ('true' if ((patroni_synchronous_mode | string | lower) in ['true', 'yes', 'on', '1']) else 'false') }}
                 synchronous_node_count: {{ patroni_synchronous_node_count | default(1) }}
                 {% if patroni_synchronous_mode_strict | default(false) | bool %}
                 synchronous_mode_strict: true
@@ -470,6 +473,14 @@
                         parallel_leader_participation: on
                         # New passwords are stored as SCRAM verifiers (explicit, not the default)
                         password_encryption: scram-sha-256
+                        # Detect clients that vanished without closing the socket (a pgpool
+                        # node that lost power). Without this the dead node's connections
+                        # stay on the server for the OS default of 2 hours and count against
+                        # max_connections: after a failover the new primary refused pgpool
+                        # with "remaining connection slots are reserved" (lab run 2026-12-12).
+                        tcp_keepalives_idle: 30
+                        tcp_keepalives_interval: 5
+                        tcp_keepalives_count: 3
                         jit: {{ pg_auto.postgresql.jit }}
                         # Settings that exist only in newer majors (empty line when none apply)
                         {{ ('io_workers: ' ~ pg_auto.postgresql_extra.io_workers) if pg_auto.postgresql_extra.io_workers is defined else '' }}
@@ -486,7 +497,7 @@
                         # replica's slot so it cannot fill the primary's disk
                         # (a replica that exceeds it needs patronictl reinit).
                         max_slot_wal_keep_size: "{{ pg_auto.postgresql.max_slot_wal_keep_size_gb }}GB"
-                        {% if patroni_synchronous_mode | default(true) | bool %}
+                        {% if (patroni_synchronous_mode | default('quorum') | string | lower) in ['quorum', 'true', 'yes', 'on', '1'] %}
                         # Each commit waits for the sync standby's flush.
                         # Keep replicas within 1-2 ms round-trip.
                         synchronous_commit: 'on'

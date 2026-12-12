@@ -134,6 +134,7 @@
   hosts: localhost
   connection: local
   gather_facts: false
+  become: false   # ansible.cfg turns become on; the control node needs no sudo
 
   vars_files:
     - ../variables.yaml

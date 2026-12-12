@@ -15,7 +15,7 @@
 #   $2 = primary | replica
 #   $3 = cluster scope
 #
-# SAFETY (mirrors the proven reattach_nodes.sh Case 2 model)
+# SAFETY (mirrors the reattach_nodes.sh safety model)
 #   - Acts ONLY on promotion to primary (role=primary).
 #   - Confirms via patronictl that THIS node is the Patroni Leader.
 #     The etcd leader lease is the single authority; this blocks the
@@ -28,9 +28,10 @@
 # Runs as postgres (the Patroni service user); uses .pcppass for PCP
 # auth, exactly like the reattach timer.
 #
-# NOTE: this is an active signal, NOT a replacement for the reattach
-# timer or sr_check. Those remain as the safety net for crash-failover
-# paths where the callback may race pgpool's own failover machinery.
+# NOTE: pgpool is only a pooler. This script reads Patroni and tells the
+# local/peer pgpool (PCP) which node leads; it never changes PostgreSQL.
+# It is an active signal, NOT a replacement for sr_check or the
+# routing-role sync timer, which stay as the safety net if it is missed.
 
 set -u
 

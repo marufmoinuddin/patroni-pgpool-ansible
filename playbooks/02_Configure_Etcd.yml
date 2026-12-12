@@ -133,7 +133,7 @@
 
     - name: Build ETCD client endpoint list (scheme://ip:2379, ...)
       ansible.builtin.set_fact:
-        etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', etcd_scheme ~ '\\1:2379') | join(',') }}"
+        etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', etcd_scheme ~ '://\\1:2379') | join(',') }}"
 
     - name: Display ETCD cluster plan
       ansible.builtin.debug:
@@ -263,7 +263,9 @@
       register: member_list
       changed_when: false
       run_once: true
-      ignore_errors: true
+      retries: 6
+      delay: 5
+      until: member_list.rc == 0
 
     - name: Display cluster member list
       ansible.builtin.debug:
@@ -280,7 +282,9 @@
       register: cluster_health
       changed_when: false
       run_once: true
-      ignore_errors: true
+      retries: 6
+      delay: 5
+      until: cluster_health.rc == 0
 
     - name: Display cluster health
       ansible.builtin.debug:

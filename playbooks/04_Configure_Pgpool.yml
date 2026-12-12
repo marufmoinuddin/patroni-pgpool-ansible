@@ -191,70 +191,50 @@
 
     - name: Create Pgpool users in PostgreSQL (on current primary only)
       block:
-        - name: Create pgpool_admin user - SQL file
-          ansible.builtin.copy:
-            dest: /tmp/pgpool_admin.sql
-            mode: '0600'   # AUDIT H5: contains superuser passwords
-            content: |
+        # The SQL goes to psql on stdin (never to a file), so the passwords do not
+        # touch the disk, and a failure stops the playbook instead of being ignored.
+        - name: Create or update the pgpool_admin role
+          ansible.builtin.command:
+            argv: ["{{ psql_path }}", "-h", "/var/run/postgresql", "-v", "ON_ERROR_STOP=1", "-X", "-d", "postgres", "-f", "-"]
+            stdin: |
               DO $body$
               BEGIN
                 IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{{ pgpool_admin_user }}') THEN
-                  CREATE ROLE {{ pgpool_admin_user }} WITH LOGIN SUPERUSER PASSWORD '{{ pgpool_admin_password }}';
+                  CREATE ROLE {{ pgpool_admin_user }} WITH LOGIN SUPERUSER PASSWORD '{{ pgpool_admin_password | replace("'", "''") }}';
                 ELSE
-                  ALTER ROLE {{ pgpool_admin_user }} WITH LOGIN SUPERUSER PASSWORD '{{ pgpool_admin_password }}';
+                  ALTER ROLE {{ pgpool_admin_user }} WITH LOGIN SUPERUSER PASSWORD '{{ pgpool_admin_password | replace("'", "''") }}';
                 END IF;
               END
               $body$;
+          become_user: postgres
           delegate_to: "{{ patroni_leader }}"
           run_once: true
+          no_log: true
+          changed_when: true
 
-        - name: Run pgpool_admin user creation SQL
-          ansible.builtin.shell: |
-            su - postgres -c "{{ psql_path }} -f /tmp/pgpool_admin.sql"
-          delegate_to: "{{ patroni_leader }}"
-          run_once: true
-          ignore_errors: true
-
-        - name: Create health check user (pgpool) - SQL file
-          ansible.builtin.copy:
-            dest: /tmp/health_check_user.sql
-            mode: '0600'   # AUDIT H5: contains superuser passwords
-            content: |
+        - name: Create or update the health check role (pgpool)
+          ansible.builtin.command:
+            argv: ["{{ psql_path }}", "-h", "/var/run/postgresql", "-v", "ON_ERROR_STOP=1", "-X", "-d", "postgres", "-f", "-"]
+            stdin: |
               DO $body$
               BEGIN
                 IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{{ health_check_user }}') THEN
-                  CREATE ROLE {{ health_check_user }} WITH LOGIN PASSWORD '{{ health_check_password }}';
+                  CREATE ROLE {{ health_check_user }} WITH LOGIN PASSWORD '{{ health_check_password | replace("'", "''") }}';
                 ELSE
-                  ALTER ROLE {{ health_check_user }} WITH LOGIN PASSWORD '{{ health_check_password }}';
+                  ALTER ROLE {{ health_check_user }} WITH LOGIN PASSWORD '{{ health_check_password | replace("'", "''") }}';
                 END IF;
               END
               $body$;
-              -- AUDIT H9: pgpool's sr_check reads pg_stat_replication to
-              -- measure replica lag (delay_threshold). pgpool docs require the
-              -- sr_check user to be a superuser or in pg_monitor; without the
-              -- grant lag is unmeasurable and reads route to stale replicas.
+              -- pgpool's sr_check reads pg_stat_replication to measure replica lag
+              -- (delay_threshold). pgpool docs require the sr_check user to be a
+              -- superuser or in pg_monitor; without the grant lag is unmeasurable
+              -- and reads route to stale replicas.
               GRANT pg_monitor TO {{ health_check_user }};
+          become_user: postgres
           delegate_to: "{{ patroni_leader }}"
           run_once: true
-
-        - name: Run health check user creation SQL
-          ansible.builtin.shell: |
-            su - postgres -c "{{ psql_path }} -f /tmp/health_check_user.sql"
-          delegate_to: "{{ patroni_leader }}"
-          run_once: true
-          ignore_errors: true
-
-        # AUDIT H5: the SQL files above contain superuser passwords - never
-        # leave them on disk.
-        - name: Remove the temporary SQL files
-          ansible.builtin.file:
-            path: "{{ item }}"
-            state: absent
-          loop:
-            - /tmp/pgpool_admin.sql
-            - /tmp/health_check_user.sql
-          delegate_to: "{{ patroni_leader }}"
-          run_once: true
+          no_log: true
+          changed_when: true
       when: is_first_node
 
     # ============================================================
@@ -340,6 +320,9 @@
           {{ pgpool_admin_user }}:{{ pgpool_secret_admin }}
           {{ health_check_user }}:{{ pgpool_secret_hc }}
           postgres:{{ pgpool_secret_pg }}
+          {% for u in pgpool_app_users | default([]) %}
+          {{ u.name }}:{{ u.password }}
+          {% endfor %}
         owner: postgres
         group: postgres
         mode: '0640'
@@ -495,6 +478,9 @@
           backend_weight{{ loop.index0 }} = 1
           backend_data_directory{{ loop.index0 }} = '{{ data_dir }}'
           backend_flag{{ loop.index0 }} = 'ALLOW_TO_FAILOVER'
+          # auto_failback matches a standby in pg_stat_replication to its backend by
+          # application_name. Patroni sets it to the member name (the inventory name).
+          backend_application_name{{ loop.index0 }} = '{{ node }}'
           {% endfor %}
 
           # ----------------------------------------------------------------------
@@ -539,22 +525,35 @@
           # sr_check_user/password to detect the primary; unset values cause
           # "no PostgreSQL user name specified in startup packet" and the
           # pool rejects all client connections).
-          # sr_check_period lowered 10->3 (2026-08-12): on a clean Patroni
-          # switchover pgpool has no active signal (failover_command only
-          # fires on backend-down), so primary re-detection is polling-bound.
-          # The Patroni on_role_change callback (03) now closes most of that
-          # gap; 3s bounds the residual window. Overhead: 1 trivial query /
-          # backend / 3s - negligible.
+          # sr_check_period is short (derived from Patroni's loop_wait) because
+          # pgpool learns about role changes by polling. On a clean Patroni
+          # switchover the Patroni on_role_change callback (03) also tells pgpool
+          # which node leads. Overhead: 1 trivial query / backend / period.
           sr_check_period = {{ pg_auto.pgpool.sr_check_period }}
           sr_check_user = '{{ health_check_user }}'
           sr_check_password = '{{ pgpool_secret_hc }}'
           sr_check_database = 'postgres'
           delay_threshold = 10000000
 
-          # Failover / Failback
-          failover_command = '{{ pgpool_conf_dir }}/failover.sh %d %h %p %D %m %H %M %P %r %R'
+          # ----------------------------------------------------------------------
+          # pgpool is a CONNECTION POOLER here. Patroni alone decides who is
+          # primary and performs every promotion, demotion, rewind and re-clone.
+          # pgpool never runs a command when a backend fails or a primary
+          # changes (all three stay empty) and has no online-recovery settings,
+          # so it cannot touch PostgreSQL and cannot compete with Patroni. It only
+          # reroutes its own connections: it detaches a dead backend, finds the new
+          # primary by itself (sr_check) and re-attaches a standby once it streams.
+          # ----------------------------------------------------------------------
+          failover_command = ''
           failback_command = ''
-          follow_master_command = '{{ pgpool_conf_dir }}/follow_master.sh %d %h %p %D %m %H %M %P %r %R'
+          follow_primary_command = ''
+          # pgpool re-attaches a returning standby itself, but only once it is
+          # streaming from the primary (a blind re-attach could serve stale reads).
+          auto_failback = on
+          auto_failback_interval = 15
+          # Off on purpose: during a Patroni switchover the old and new primary can
+          # briefly look wrong to pgpool; detaching either would fight Patroni.
+          detach_false_primary = off
 
           # ============================================================
           # WATCHDOG CONFIGURATION - OS-conditional
@@ -620,11 +619,14 @@
           # `ip addr add` / `arping` require root. Without the sudo prefix the
           # watchdog can win the election but never bring the VIP up. The
           # sudoers grant (deployed below) allows exactly these commands.
+          # sudo is given as an absolute path: pgpool 4.7 prefixes a bare first word
+          # with if_cmd_path and refuses to start when that file (/usr/sbin/sudo,
+          # which does not exist) is missing. /usr/bin/sudo exists on Debian and RHEL.
           if_cmd_path = '{{ if_cmd_path }}'
-          if_up_cmd = 'sudo {{ if_cmd_path }}/ip addr add {{ vip }}/{{ vip_cidr }} dev {{ vip_interface }} label {{ vip_interface }}:pgpool'
-          if_down_cmd = 'sudo {{ if_cmd_path }}/ip addr del {{ vip }}/{{ vip_cidr }} dev {{ vip_interface }}'
+          if_up_cmd = '/usr/bin/sudo {{ if_cmd_path }}/ip addr add {{ vip }}/{{ vip_cidr }} dev {{ vip_interface }} label {{ vip_interface }}:pgpool'
+          if_down_cmd = '/usr/bin/sudo {{ if_cmd_path }}/ip addr del {{ vip }}/{{ vip_cidr }} dev {{ vip_interface }}'
           arping_path = '{{ arping_path }}'
-          arping_cmd = 'sudo {{ arping_path }}/arping -U {{ vip }} -w 1 -I {{ vip_interface }}'
+          arping_cmd = '/usr/bin/sudo {{ arping_path }}/arping -U {{ vip }} -w 1 -I {{ vip_interface }}'
 
           # ----------------------------------------------------------------------
           # POOLING SETTINGS (derived by pg_autotune from measured CPU and RAM;
@@ -643,7 +645,12 @@
           # Connection lifecycle
           child_life_time = 3600
           child_max_connections = 1000
-          connection_life_time = 0
+          # A pooled server connection is closed after this many idle seconds. 0 (never)
+          # let every child keep a connection to the primary forever, so after the VIP
+          # moved to another pgpool node the old holder's idle connections still counted
+          # against max_connections and the new holder hit "remaining connection slots
+          # are reserved" (lab run 2026-12-12).
+          connection_life_time = 120
           client_idle_limit = 300
           # Reset query to clean session state
           reset_query_list = 'ABORT; DISCARD ALL'
@@ -674,7 +681,13 @@
           # failover_command run - noise and availability risk. pgpool should
           # only reconcile routing; Patroni decides promotions.
           failover_on_backend_error = off
-          search_primary_node_timeout = 10
+          # After detaching a primary pgpool searches for a new one for this long. Keep
+          # it SHORT: the main process handles no other failover or attach request
+          # while it searches, so 60 s meant a primary that Patroni restarted in place
+          # stayed unreachable for 60 s (lab run 2026-12-12). It does not need to
+          # outwait the Patroni election: the on_role_change callback tells pgpool
+          # which node won, and the 5 s timer repairs a missed callback.
+          search_primary_node_timeout = {{ pg_auto.pgpool.search_primary_node_timeout }}
 
           # ----------------------------------------------------------------------
           # SSL (Enable for production with certs)
@@ -703,138 +716,30 @@
       notify: restart pgpool
 
     # ============================================================
-    # 5. DEPLOY FAILOVER SCRIPTS (NO sudo - CS9 has no sudo by default)
+    # 5. NO FAILOVER SCRIPTS (pgpool is only a pooler)
     # ============================================================
-    - name: Deploy failover script
-      copy:
-        dest: "{{ pgpool_conf_dir }}/failover.sh"
-        owner: postgres
-        group: postgres
-        mode: '0755'
-        content: |
-          #!/bin/bash
-          # Failover script for Pgpool-II with Patroni
-          # Called when a backend node fails (runs as postgres user)
-          # Purpose: re-attach the new Patroni primary so pgpool routes writes
-          # to the correct node after a failover.
-
-          FAILED_NODE_ID=$1
-          FAILED_NODE_HOST=$2
-          FAILED_NODE_PORT=$3
-          FAILED_NODE_DATA=$4
-          NEW_MASTER_ID=$5
-          NEW_MASTER_HOST=$6
-          NEW_MASTER_PORT=$7
-          OLD_MASTER_ID=$8
-          NEW_MASTER_DATA=$9
-          OLD_MASTER_DATA=${10}
-
-          LOG_FILE="{{ pgpool_log_dir }}/failover.log"
-          PATRONI_CONFIG="/etc/patroni/patroni.yml"
-          PCP_USER="{{ pcp_user }}"
-          PCP_PORT={{ pcp_port }}
-
-          exec >> "$LOG_FILE" 2>&1
-          echo "$(date): Failover triggered - Failed node: $FAILED_NODE_ID ($FAILED_NODE_HOST), New master: $NEW_MASTER_ID ($NEW_MASTER_HOST)"
-
-          # Wait for Patroni to complete leader election (etcd sync).
-          # Poll until the leader is stable and has a non-empty host IP.
-          # Patroni can report the OLD leader briefly after a hard kill, so
-          # skip any result whose Host is empty or equals the failed node.
-          # AUDIT M4: 2s granularity (25 attempts, same 50s ceiling) so the
-          # script reacts as soon as Patroni elects with the tuned timing
-          # (ttl 20 / loop_wait 5 -> election in ~15-25s) instead of always
-          # waiting in 5s steps.
-          NEW_LEADER=""
-          NEW_LEADER_IP=""
-          for attempt in $(seq 1 25); do
-              sleep 2
-              NEW_LEADER=$(patronictl -c $PATRONI_CONFIG list -f json 2>/dev/null | jq -r '.[] | select(.Role=="Leader") | .Member')
-              NEW_LEADER_IP=$(patronictl -c $PATRONI_CONFIG list -f json 2>/dev/null | jq -r '.[] | select(.Role=="Leader") | .Host')
-              # Accept only a non-empty, non-failed, non-null leader
-              if [ -n "$NEW_LEADER" ] && [ "$NEW_LEADER" != "null" ] && [ -n "$NEW_LEADER_IP" ] && [ "$NEW_LEADER_IP" != "null" ] && [ "$NEW_LEADER_IP" != "$FAILED_NODE_HOST" ]; then
-                  echo "$(date): Leader candidate after poll $attempt: $NEW_LEADER ($NEW_LEADER_IP)"
-                  break
-              fi
-              NEW_LEADER=""
-              NEW_LEADER_IP=""
-          done
-
-          if [ -z "$NEW_LEADER" ]; then
-              echo "$(date): ERROR - could not determine new Patroni leader after 50s; cluster may be without quorum"
-              exit 1
-          fi
-
-          # Map leader IP -> node id using pgpool.conf backend_hostname entries
-          NODE_ID=""
-          for idx in 0 1 2 3 4 5; do
-              B_HOST=$(grep -E "^backend_hostname$idx\s*=" {{ pgpool_conf_dir }}/pgpool.conf | sed -E "s/.*=\s*'([^']+)'.*/\1/")
-              if [ -n "$B_HOST" ] && [ "$B_HOST" = "$NEW_LEADER_IP" ]; then
-                  NODE_ID=$idx
-                  break
-              fi
-          done
-
-          if [ -z "$NODE_ID" ]; then
-              echo "$(date): ERROR - could not map leader $NEW_LEADER ($NEW_LEADER_IP) to a pgpool backend node id"
-              exit 1
-          fi
-
-          echo "$(date): Attaching node $NODE_ID ($NEW_LEADER) as primary"
-          PCPPASSFILE={{ pgpool_conf_dir }}/.pcppass pcp_attach_node -h localhost -U $PCP_USER -p $PCP_PORT $NODE_ID
-
-          # If the failed node is not the old primary, detach it (pgpool usually does this itself)
-          if [ "$FAILED_NODE_ID" != "$OLD_MASTER_ID" ]; then
-              echo "$(date): Detaching failed replica node $FAILED_NODE_ID"
-              PCPPASSFILE={{ pgpool_conf_dir }}/.pcppass pcp_detach_node -h localhost -U $PCP_USER -p $PCP_PORT $FAILED_NODE_ID
-          fi
-
-          exit 0
-
-    - name: Deploy follow_master script
-      copy:
-        dest: "{{ pgpool_conf_dir }}/follow_master.sh"
-        owner: postgres
-        group: postgres
-        mode: '0755'
-        content: |
-          #!/bin/bash
-          # Follow master script for Pgpool-II with Patroni
-
-          FAILED_NODE_ID=$1
-          FAILED_NODE_HOST=$2
-          FAILED_NODE_PORT=$3
-          FAILED_NODE_DATA=$4
-          NEW_MASTER_ID=$5
-          NEW_MASTER_HOST=$6
-          NEW_MASTER_PORT=$7
-          OLD_MASTER_ID=$8
-          NEW_MASTER_DATA=$9
-          OLD_MASTER_DATA=${10}
-
-          LOG_FILE="{{ pgpool_log_dir }}/failover.log"
-          PATRONI_CONFIG="/etc/patroni/patroni.yml"
-
-          exec >> "$LOG_FILE" 2>&1
-          echo "$(date): Follow master triggered - New master: $NEW_MASTER_ID ($NEW_MASTER_HOST)"
-
-          sleep 3
-          NEW_LEADER=$(patronictl -c $PATRONI_CONFIG list -f json 2>/dev/null | jq -r '.[] | select(.Role=="Leader") | .Member')
-          echo "$(date): Confirmed Patroni leader: $NEW_LEADER"
-
-          exit 0
+    # Earlier versions deployed failover.sh and follow_master.sh and set them
+    # as pgpool's failover commands. pgpool now runs nothing on failover, so
+    # remove them from nodes that still have them.
+    - name: Remove the retired pgpool failover scripts
+      ansible.builtin.file:
+        path: "{{ pgpool_conf_dir }}/{{ item }}"
+        state: absent
+      loop:
+        - failover.sh
+        - follow_master.sh
 
     # ============================================================
-    # 5b. AUTO-REATTACH WATCHDOG (systemd timer)
+    # 5b. ROUTING-ROLE SYNC (systemd timer, safety net for the Patroni callback)
     # ============================================================
-    # pgpool never re-attaches a backend node that comes back after
-    # being marked down during failover. This timer periodically
-    # checks pcp_node_info and re-attaches any node whose backend is
-    # up (pg_status=up) but pgpool still marks down (status=down).
-    # The pcp_node_info format is:
+    # Re-attaching a returning standby is pgpool's own job (auto_failback).
+    # This timer repairs the two cases auto_failback cannot: (1) the Patroni Leader
+    # was detached by pgpool (Patroni restarted PostgreSQL in place) and (2) pgpool's
+    # routing role for the Leader is stale because the on_role_change callback (03)
+    # was missed. It reads pgpool and Patroni state and tells ONLY the local pgpool
+    # which node leads. It never changes PostgreSQL. The pcp_node_info format is:
     #   host port status_code weight status pg_status role pg_role ...
-    #   status_code: 2=up, 3=down; status/pg_status: up/down
-    - name: Deploy auto-reattach script
+    - name: Deploy routing-role sync script
       copy:
         dest: "{{ pgpool_conf_dir }}/reattach_nodes.sh"
         owner: postgres
@@ -842,13 +747,14 @@
         mode: '0755'
         content: |
           #!/bin/bash
-          # Re-attach pgpool backend nodes that have recovered but are
-          # still marked down by pgpool (e.g. after a Patroni rejoin),
-          # and correct routing-role mismatches when pgpool's routing
-          # role diverges from the actual Patroni primary (pg_role).
+          # Keep pgpool's view of the primary equal to Patroni's: re-attach the
+          # Patroni Leader if pgpool detached it, and correct a routing-role
+          # mismatch (pgpool's routing role diverges from the actual primary, pg_role).
           # Runs as postgres (systemd timer), uses .pcppass for PCP auth.
+          # Reads Patroni; writes only to the local pgpool (PCP). Never touches
+          # PostgreSQL.
           #
-          # SAFETY (Case 2 role correction) - hardened against thrash:
+          # SAFETY - hardened against thrash:
           #   - Acts ONLY when Patroni (the authoritative leader source,
           #     guaranteed single by etcd lease) confirms this node is
           #     the Leader. A transient sr_check read showing two nodes
@@ -879,7 +785,7 @@
           if [ -n "$PATRONI_LEADER_MEMBER" ]; then
               echo "$(date): Patroni Leader confirmed: $PATRONI_LEADER_MEMBER ($PATRONI_LEADER_IP)"
           else
-              echo "$(date): WARN - could not determine Patroni Leader, skipping Case 2 role corrections this run"
+              echo "$(date): WARN - could not determine Patroni Leader, skipping role corrections this run"
           fi
 
           # Number of backends to check (exactly matches the pg_nodes group)
@@ -895,14 +801,20 @@
               PG_ROLE=$(echo "$LINE" | awk '{print $8}')
               HOST=$(echo "$LINE" | awk '{print $1}')
 
-              # Case 1: backend recovered (pg_status=up) but pgpool marks it down
-              if [ "$STATUS" = "down" ] && [ "$PG_STATUS" = "up" ]; then
-                  echo "$(date): Re-attaching node $idx ($HOST) - backend up, pgpool marked down"
+              # The Patroni Leader is up, but pgpool still has it marked down. This
+              # happens when Patroni restarts PostgreSQL in place (crash, restart,
+              # parameter change): pgpool detaches the primary on the failed health
+              # check and auto_failback only re-attaches standbys. Only the confirmed
+              # Leader is attached here; returning standbys are auto_failback's job.
+              if [ "$STATUS" = "down" ] && [ "$PG_STATUS" = "up" ] && [ "$HOST" = "$PATRONI_LEADER_IP" ]; then
+                  echo "$(date): Attaching node $idx ($HOST) - confirmed Patroni Leader, backend up, pgpool marks it down"
                   pcp_attach_node -h localhost -p $PCP_PORT -U $PCP_USER -w $idx >> "$LOG_FILE" 2>&1
-                  continue
+                  echo "$(date): Attach performed - exiting (one correction per run)"
+                  : > "$STATE_FILE"
+                  exit 0
               fi
 
-              # Case 2: routing role is stale. Requires ALL of:
+              # Routing role is stale. Requires ALL of:
               #   1. backend up and pgpool marks it up
               #   2. sr_check says pg_role=primary
               #   3. routing role != primary (the mismatch)
@@ -932,12 +844,12 @@
           fi
           exit 0
 
-    - name: Deploy auto-reattach systemd service
+    - name: Deploy routing-role sync systemd service
       copy:
         dest: /etc/systemd/system/pgpool-reattach.service
         content: |
           [Unit]
-          Description=Re-attach recovered pgpool backend nodes
+          Description=Sync pgpool routing role with the Patroni leader
           After=network.target
 
           [Service]
@@ -946,22 +858,22 @@
           Group=postgres
           ExecStart={{ pgpool_conf_dir }}/reattach_nodes.sh
 
-    - name: Deploy auto-reattach systemd timer
+    - name: Deploy routing-role sync systemd timer
       copy:
         dest: /etc/systemd/system/pgpool-reattach.timer
         content: |
           [Unit]
-          Description=Periodically re-attach recovered pgpool backend nodes
+          Description=Periodically sync pgpool routing role with the Patroni leader
 
           [Timer]
           OnBootSec=60
-          OnUnitActiveSec=15
+          OnUnitActiveSec=5
           Unit=pgpool-reattach.service
 
           [Install]
           WantedBy=timers.target
 
-    - name: Enable auto-reattach timer
+    - name: Enable routing-role sync timer
       systemd:
         name: pgpool-reattach.timer
         enabled: yes
@@ -1007,9 +919,11 @@
           # /run/pgpool for the pid file, owned by the service user
           RuntimeDirectory=pgpool
           # CAP_NET_ADMIN/RAW let the watchdog's raw-socket paths work without
-          # root; CAP_DAC_OVERRIDE deliberately dropped (non-root needs it for
-          # nothing, and it would defeat file permissions).
-          CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+          # root. Do NOT add CapabilityBoundingSet= here: the VIP commands run
+          # through sudo (setuid root), and a bounding set that lacks the
+          # capabilities sudo needs makes every VIP command fail with
+          # "unable to change to root gid" (found in the first lab run), so the
+          # VIP never comes up. The sudoers grant is limited to ip and arping.
           AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
           # Watchdog ignores SIGTERM during shutdown - force fast stop
           TimeoutStopSec=3

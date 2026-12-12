@@ -26,7 +26,7 @@
 
     - name: Get PostgreSQL node hostnames
       set_fact:
-        pg_nodes: "{{ pg_nodes + [{'fqdn': hostvars[item]['ansible_facts.fqdn'] | default(item, true), 'ip': hostvars[item]['ansible_facts.default_ipv4']['address'] | default('unknown', true)}] }}"
+        pg_nodes: "{{ pg_nodes + [{'fqdn': hostvars[item]['ansible_facts']['fqdn'] | default(item, true), 'ip': hostvars[item]['ansible_facts']['default_ipv4']['address'] | default('unknown', true)}] }}"
       loop: "{{ groups['pg_nodes'] }}"
 
     - name: Set the cluster name, server name, and stanza name
@@ -39,8 +39,8 @@
     - name: Update hosts file with pgBackRest server
       lineinfile:
         path: /etc/hosts
-        regexp: "^\\s*{{ hostvars[srv_name]['ansible_facts.default_ipv4']['address'] }}\\s+{{ srv_name }}(\\s.*)?$"
-        line: "{{ hostvars[srv_name]['ansible_facts.default_ipv4']['address'] }} {{ srv_name }}"
+        regexp: "^\\s*{{ hostvars[srv_name]['ansible_facts']['default_ipv4']['address'] }}\\s+{{ srv_name }}(\\s.*)?$"
+        line: "{{ hostvars[srv_name]['ansible_facts']['default_ipv4']['address'] }} {{ srv_name }}"
         state: present
 
     - name: Remove PostgreSQL nodes from hosts file
@@ -289,7 +289,7 @@
     - name: Get pgBackRest node IP and hostname
       set_fact:
         backrest_node: "{{ groups['pg_backrest'][0] }}"
-        backrest_ip: "{{ hostvars[groups['pg_backrest'][0]]['ansible_facts.default_ipv4']['address'] }}"
+        backrest_ip: "{{ hostvars[groups['pg_backrest'][0]]['ansible_facts']['default_ipv4']['address'] }}"
 
     # Update hosts file entries
     - name: Remove existing pgBackRest entries
@@ -308,15 +308,15 @@
     - name: Remove existing PostgreSQL node entries
       lineinfile:
         path: /etc/hosts
-        regexp: "^\\s*{{ hostvars[item]['ansible_facts.default_ipv4']['address'] }}\\s+{{ hostvars[item]['ansible_facts.fqdn'] }}(\\s.*)?$"
+        regexp: "^\\s*{{ hostvars[item]['ansible_facts']['default_ipv4']['address'] }}\\s+{{ hostvars[item]['ansible_facts']['fqdn'] }}(\\s.*)?$"
         state: absent
       loop: "{{ groups['pg_nodes'] }}"
 
     - name: Add all PostgreSQL nodes to hosts file
       lineinfile:
         path: /etc/hosts
-        regexp: "^\\s*{{ hostvars[item]['ansible_facts.default_ipv4']['address'] }}\\s+{{ hostvars[item]['ansible_facts.fqdn'] }}(\\s.*)?$"
-        line: "{{ hostvars[item]['ansible_facts.default_ipv4']['address'] }} {{ hostvars[item]['ansible_facts.fqdn'] }}"
+        regexp: "^\\s*{{ hostvars[item]['ansible_facts']['default_ipv4']['address'] }}\\s+{{ hostvars[item]['ansible_facts']['fqdn'] }}(\\s.*)?$"
+        line: "{{ hostvars[item]['ansible_facts']['default_ipv4']['address'] }} {{ hostvars[item]['ansible_facts']['fqdn'] }}"
         state: present
       loop: "{{ groups['pg_nodes'] }}"
 
@@ -743,37 +743,50 @@
       changed_when: false
       when: ansible_facts.os_family == "RedHat"
 
+    # These three used to be ignored silently: after the database was
+    # re-bootstrapped (new system-id) the repository still held the old
+    # stanza, all three failed, and the play reported success with no backup.
+    # They still all run, but the play fails afterwards if any of them failed.
     - name: Create pgBackRest stanza
       command: sudo -iu postgres pgbackrest --stanza={{ scope }} stanza-create
+      register: pgbr_stanza_create
       changed_when: false
-      ignore_errors: yes
+      failed_when: false
       timeout: 120
 
     - name: Take initial full backup
       command: sudo -iu postgres pgbackrest --stanza={{ scope }} --type=full backup
+      register: pgbr_full_backup
       changed_when: false
-      ignore_errors: yes
+      failed_when: false
       timeout: 300
 
     # verify the archive chain end to end after every
     # configuration change (checks that WAL in the repo is complete).
     - name: Check pgBackRest stanza and archive chain
       command: sudo -iu postgres pgbackrest --stanza={{ scope }} check
+      register: pgbr_check
       changed_when: false
-      ignore_errors: yes
+      failed_when: false
       timeout: 300
 
-    - name: Print message for stanza creation
-      debug:
-        msg: "You need to create the pgBackRest stanza manually by running: sudo -iu postgres pgbackrest --stanza={{ scope }} stanza-create"
-
-    - name: Print message for full backup creation
-      debug:
-        msg: "After stanza creation, create a full backup manually by running: sudo -iu postgres pgbackrest --stanza={{ scope }} --type=full backup"
-
-    - name: Print message for backup info
-      debug:
-        msg: "After the backup is complete, check the backup status manually by running: sudo -iu postgres pgbackrest --stanza={{ scope }} info"
+    - name: Fail if the stanza, the first backup or the archive check failed
+      assert:
+        that:
+          - pgbr_stanza_create.rc == 0
+          - pgbr_full_backup.rc == 0
+          - pgbr_check.rc == 0
+        fail_msg: |
+          pgBackRest is not working (stanza-create rc={{ pgbr_stanza_create.rc }},
+          backup rc={{ pgbr_full_backup.rc }}, check rc={{ pgbr_check.rc }}).
+          Last output: {{ (pgbr_check.stdout_lines | default([]) | last | default('')) }}
+          If the message says "do not match the database" or "system-id ... do not
+          match", the repository holds a stanza of an earlier cluster (the database was
+          re-bootstrapped). This playbook never touches the repository. If this really is
+          the same repository for the rebuilt cluster, run once on {{ inventory_hostname }}:
+            sudo -iu postgres pgbackrest --stanza={{ scope }} stanza-upgrade
+          (the old backups stay in the repository under the previous db-id), then re-run
+          this playbook. If you do not recognise the repository, stop and look at it first.
 
     # ============================================================
     # AUDIT H10: backups were one-shot with ignore_errors and no

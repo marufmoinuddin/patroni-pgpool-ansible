@@ -45,7 +45,7 @@ if [ "${in_recovery}" != "t" ]; then
     exit 0
 fi
 
-need_kb=$(( $("${PG_BIN}/psql" -X -At -d postgres -c 'select coalesce(sum(pg_database_size(datname)),0)/1024 from pg_database') * 12 / 10 ))
+need_kb=$(( $("${PG_BIN}/psql" -X -At -d postgres -c 'select (coalesce(sum(pg_database_size(datname)),0)/1024)::bigint from pg_database') * 12 / 10 ))
 have_kb="$(df -Pk "${SCRATCH_ROOT}" | awk 'NR==2 {print $4}')"
 if [ "${have_kb}" -lt "${need_kb}" ]; then
     log "FAILED: ${SCRATCH_ROOT} has ${have_kb} KiB free, a restore needs about ${need_kb} KiB"
@@ -72,7 +72,14 @@ log "starting the restored copy on a private socket"
     -o "-c listen_addresses='' -c unix_socket_directories='${SCRATCH}' -c port=5499 -c archive_mode=off -c synchronous_standby_names='' -c hot_standby=off -c shared_buffers=128MB -c huge_pages=off" \
     start
 
-answer="$("${PG_BIN}/psql" -X -At -h "${SCRATCH}" -p 5499 -d postgres -c 'select 1')"
+# With --type=immediate the copy replays to consistency and then promotes itself; until
+# that finishes it refuses connections, so retry instead of failing on the first try.
+answer=""
+for _ in $(seq 1 60); do
+    answer="$("${PG_BIN}/psql" -X -At -h "${SCRATCH}" -p 5499 -d postgres -c 'select 1' 2>/dev/null || true)"
+    [ "${answer}" = "1" ] && break
+    sleep 2
+done
 if [ "${answer}" != "1" ]; then
     log "FAILED: restored instance answered '${answer}' instead of 1"
     exit 1
