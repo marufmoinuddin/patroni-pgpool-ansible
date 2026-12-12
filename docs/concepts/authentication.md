@@ -22,6 +22,10 @@ The PCP user is no longer a PostgreSQL role. Older deployments may still have th
 
 pgpool needs the real passwords to complete the SCRAM exchange, so `pool_passwd` and the `health_check_password` and `sr_check_password` lines hold them, readable by the postgres user only. With `pgpool_encrypt_passwords: true` they are AES-256 encrypted with `pg_enc` instead, using one key shared by all pgpool nodes. That option is off by default because it has not been run on a cluster.
 
+## Application users
+
+pgpool authenticates every client itself, so a role that exists in PostgreSQL but not in `pool_passwd` is refused through the VIP with `pool_passwd file does not contain an entry for "<role>"` (found in the first lab run). List the application roles in `pgpool_app_users` (`name` and `password`) in `variables.yaml` and re-run play 04. The role still has to be created in PostgreSQL with the same password.
+
 ## Checking a running cluster
 
 `playbooks/08_Apply_Sizing.yml` lists every login role whose password is not a SCRAM verifier. Roles created before `password_encryption` was `scram-sha-256` keep an MD5 hash until their password is set again.

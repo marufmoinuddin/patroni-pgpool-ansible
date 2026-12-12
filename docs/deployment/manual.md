@@ -291,6 +291,10 @@ bootstrap:
     loop_wait: 5
     retry_timeout: 5
     maximum_lag_on_failover: 1048576
+    # quorum: any one standby may acknowledge a commit, so losing a standby does not stall writes
+    # (measured: 26 s stall with synchronous_mode: true, 2.5 s with quorum). Needs Patroni 4.0+.
+    synchronous_mode: quorum
+    synchronous_node_count: 1
 
     postgresql:
       use_pg_rewind: true
@@ -302,6 +306,11 @@ bootstrap:
         max_replication_slots: 20
         wal_log_hints: "on"
         wal_keep_size: "1GB"
+        # a pgpool node that loses power leaves half-open connections on the servers; without
+        # keepalives they stay for 2 hours and eat max_connections after a failover
+        tcp_keepalives_idle: 30
+        tcp_keepalives_interval: 5
+        tcp_keepalives_count: 3
         logging_collector: "on"
         # Autotuned values from Step 0 (postgresql.* in derived.json). Add them here:
         #   shared_buffers, effective_cache_size, work_mem, maintenance_work_mem,
@@ -525,24 +534,33 @@ backend_port0 = 5432
 backend_weight0 = 1
 backend_data_directory0 = '/var/lib/pgsql/16/data/pgcluster'   # RHEL PATH
 backend_flag0 = 'ALLOW_TO_FAILOVER'
+backend_application_name0 = 'db1'                  # Patroni member name; auto_failback matches standbys by it
 
 backend_hostname1 = '192.168.122.151'
 backend_port1 = 5432
 backend_weight1 = 1
 backend_data_directory1 = '/var/lib/pgsql/16/data/pgcluster'   # RHEL PATH
 backend_flag1 = 'ALLOW_TO_FAILOVER'
+backend_application_name1 = 'db2'                  # Patroni member name; auto_failback matches standbys by it
 
 backend_hostname2 = '192.168.122.152'
 backend_port2 = 5432
 backend_weight2 = 1
 backend_data_directory2 = '/var/lib/pgsql/16/data/pgcluster'   # RHEL PATH
 backend_flag2 = 'ALLOW_TO_FAILOVER'
+backend_application_name2 = 'db3'                  # Patroni member name; auto_failback matches standbys by it
 
 # Pooling (from Step 0, pgpool block in derived.json)
 num_init_children = <pgpool.num_init_children>
 max_pool = <pgpool.max_pool>
 reserved_connections = <pgpool.reserved_connections>
 listen_backlog_multiplier = <pgpool.listen_backlog_multiplier>
+child_life_time = 3600
+child_max_connections = 1000
+connection_life_time = 120      # NOT 0: idle pooled server connections must expire, or after a VIP move
+                                # the old holder's idle connections eat max_connections on the primary
+client_idle_limit = 300
+reset_query_list = 'ABORT; DISCARD ALL'
 
 # Health checks
 health_check_period = <pgpool.health_check_period>
@@ -602,10 +620,10 @@ heartbeat_device1 = 'eth0'
 # Virtual IP — only active on the watchdog leader
 delegate_ip = '192.168.122.200'
 if_cmd_path = '/usr/sbin'
-if_up_cmd = '/usr/sbin/ip addr add 192.168.122.200/24 dev eth0 label eth0:pgpool'
-if_down_cmd = '/usr/sbin/ip addr del 192.168.122.200/24 dev eth0'
+if_up_cmd = '/usr/bin/sudo /usr/sbin/ip addr add 192.168.122.200/24 dev eth0 label eth0:pgpool'
+if_down_cmd = '/usr/bin/sudo /usr/sbin/ip addr del 192.168.122.200/24 dev eth0'
 arping_path = '/usr/sbin'
-arping_cmd = '/usr/sbin/arping -U 192.168.122.200 -w 1 -I eth0'
+arping_cmd = '/usr/bin/sudo /usr/sbin/arping -U 192.168.122.200 -w 1 -I eth0'
 ```
 
 #### Debian/Ubuntu (pgpool-II 4.7) — Inline Watchdog Config
@@ -621,18 +639,21 @@ backend_port0 = 5432
 backend_weight0 = 1
 backend_data_directory0 = '/postgres/data/16/pgcluster'   # DEBIAN PATH
 backend_flag0 = 'ALLOW_TO_FAILOVER'
+backend_application_name0 = 'db1'                  # Patroni member name; auto_failback matches standbys by it
 
 backend_hostname1 = '192.168.122.151'
 backend_port1 = 5432
 backend_weight1 = 1
 backend_data_directory1 = '/postgres/data/16/pgcluster'   # DEBIAN PATH
 backend_flag1 = 'ALLOW_TO_FAILOVER'
+backend_application_name1 = 'db2'                  # Patroni member name; auto_failback matches standbys by it
 
 backend_hostname2 = '192.168.122.152'
 backend_port2 = 5432
 backend_weight2 = 1
 backend_data_directory2 = '/postgres/data/16/pgcluster'   # DEBIAN PATH
 backend_flag2 = 'ALLOW_TO_FAILOVER'
+backend_application_name2 = 'db3'                  # Patroni member name; auto_failback matches standbys by it
 
 # Pooling (from Step 0, pgpool block in derived.json)
 num_init_children = <pgpool.num_init_children>
@@ -689,10 +710,10 @@ heartbeat_device1 = 'enp3s0'
 # Virtual IP — only active on the watchdog leader
 delegate_IP = '192.168.122.200'
 if_cmd_path = '/usr/sbin'
-if_up_cmd = '/usr/sbin/ip addr add 192.168.122.200/24 dev enp3s0 label enp3s0:pgpool'
-if_down_cmd = '/usr/sbin/ip addr del 192.168.122.200/24 dev enp3s0'
+if_up_cmd = '/usr/bin/sudo /usr/sbin/ip addr add 192.168.122.200/24 dev enp3s0 label enp3s0:pgpool'
+if_down_cmd = '/usr/bin/sudo /usr/sbin/ip addr del 192.168.122.200/24 dev enp3s0'
 arping_path = '/usr/sbin'
-arping_cmd = '/usr/sbin/arping -U 192.168.122.200 -w 1 -I enp3s0'
+arping_cmd = '/usr/bin/sudo /usr/sbin/arping -U 192.168.122.200 -w 1 -I enp3s0'
 ```
 
 > 🔑 **Debian vs RHEL parameter differences (both 4.7):**
@@ -709,7 +730,12 @@ Per-node files (identical on both distros except config dir):
 echo -n "0" > /etc/pgpool-II/pgpool_node_id    # RHEL path
 # echo -n "0" > /etc/pgpool2/pgpool_node_id    # Debian path
 
-# postgres needs to raise the VIP → sudoers entry
+# pgpool runs as postgres, so it raises the VIP through sudo. The VIP commands in
+# pgpool.conf must start with the ABSOLUTE path /usr/bin/sudo: pgpool 4.7 prefixes a
+# bare first word with if_cmd_path and refuses to start when /usr/sbin/sudo is missing.
+# Do not put CapabilityBoundingSet= in the pgpool systemd drop-in: sudo needs
+# CAP_SETUID/SETGID/AUDIT_WRITE, and without them every VIP command fails and the VIP
+# never comes up. AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW is enough.
 cat > /etc/sudoers.d/pgpool-vip <<'EOF'
 postgres ALL=(ALL) NOPASSWD: /usr/sbin/ip, /usr/sbin/arping
 EOF
@@ -738,6 +764,8 @@ pg_md5 -p -u pgpool_pcp   # manual alternative → /etc/pgpool-II/pcp.conf
 echo "pgpool_admin:CHANGE_ME_PGPOOL_ADMIN" > /etc/pgpool-II/pool_passwd
 echo "pgpool:CHANGE_ME_PGPOOL"            >> /etc/pgpool-II/pool_passwd
 echo "postgres:CHANGE_ME_POSTGRES"        >> /etc/pgpool-II/pool_passwd
+# one line per application role that connects through pgpool (same password as in PostgreSQL):
+# echo "app:APP_PASSWORD" >> /etc/pgpool-II/pool_passwd
 chown postgres:postgres /etc/pgpool-II/pool_passwd /etc/pgpool-II/pcp.conf
 chmod 0640 /etc/pgpool-II/pool_passwd /etc/pgpool-II/pcp.conf
 
@@ -759,30 +787,47 @@ Optional (the playbook's `pgpool_encrypt_passwords: true`): keep the pgpool pass
 > - **RHEL/CentOS:** `/etc/pgpool-II/`
 > - **Debian/Ubuntu:** `/etc/pgpool2/`
 
-Deploy the Patroni-aware failover scripts (simplified):
+pgpool is only the **connection pooler**. Patroni alone promotes, demotes and re-clones; pgpool runs no command on failover and has no online-recovery settings. In `pgpool.conf` keep these three empty and set the rest as shown (the playbook derives the timeout from Patroni's timing):
 
-```bash
-# /etc/pgpool-II/failover.sh — on backend failover, query Patroni for the new primary
-cat > /etc/pgpool-II/failover.sh <<'EOF'
-#!/bin/bash
-# pgpool calls this when a backend goes down
-# ... query each Patroni REST API :8008 for the leader ...
-# ... update pgpool backend list to point at the new primary ...
-EOF
-
-# /etc/pgpool-II/follow_master.sh — on primary change, tell replicas to re-follow
-cat > /etc/pgpool-II/follow_master.sh <<'EOF'
-#!/bin/bash
-# Patroni already handles re-following; this script logs the event
-EOF
-
-chmod +x /etc/pgpool-II/failover.sh /etc/pgpool-II/follow_master.sh
-chown pgpool:pgpool /etc/pgpool-II/failover.sh /etc/pgpool-II/follow_master.sh
+```ini
+failover_command = ''
+failback_command = ''
+follow_primary_command = ''
+auto_failback = on                  # pgpool re-attaches a standby itself, once it streams
+auto_failback_interval = 15
+detach_false_primary = off          # a switchover can briefly confuse it; do not let it detach either primary
+failover_on_backend_error = off
+search_primary_node_timeout = 10    # keep it short: pgpool cannot re-attach anything while it searches (measured: 60 gave a 60 s outage after an in-place restart)
 ```
+
+Do **not** deploy `failover.sh` or `follow_master.sh`. If an older install has them, delete them.
+
+Only two things connect pgpool to Patroni, and both only read Patroni and tell the local pgpool which node leads: the `on_role_change` callback (`files/pgpool_role_signal.sh`, Phase 3) and an optional timer (`reattach_nodes.sh` in playbook 04, every 5 s as `postgres`) that re-attaches the Patroni Leader when pgpool has it marked down (Patroni restarted PostgreSQL in place, and `auto_failback` only re-attaches standbys) and repeats the role correction if the callback was missed. Neither changes PostgreSQL.
 
 > 📄 The repository's `playbooks/04_Configure_Pgpool.yml` contains the **complete, working** versions of every file above, inline. For a manual deployment, copy them from there — they are battle-tested.
 
-Start pgpool on **all three nodes**:
+Run pgpool as `postgres` (the playbook does this on both distros) with a systemd drop-in, then start it on **all three nodes**:
+
+```bash
+# RHEL: /etc/systemd/system/pgpool.service.d/override.conf   (Debian: pgpool2.service.d)
+mkdir -p /etc/systemd/system/pgpool.service.d
+cat > /etc/systemd/system/pgpool.service.d/override.conf <<'UNIT'
+[Unit]
+After=network-online.target
+Wants=network-online.target
+[Service]
+Restart=always
+RestartSec=5
+User=postgres
+Group=postgres
+RuntimeDirectory=pgpool
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+TimeoutStopSec=3
+SendSIGKILL=yes
+UNIT
+systemctl daemon-reload
+```
+
 
 ```bash
 # RHEL/CentOS:
@@ -854,6 +899,8 @@ sudo -iu postgres pgbackrest --stanza=pgcluster stanza-create
 sudo -iu postgres pgbackrest --stanza=pgcluster --type=full backup
 sudo -iu postgres pgbackrest --stanza=pgcluster info
 ```
+
+> **Rebuilt the database?** A re-bootstrapped cluster has a new system-id, and `stanza-create`, `backup` and `check` fail with `do not match the database` because the repository still holds the old stanza. Play 05 stops with that message instead of reporting success. If this repository really belongs to the rebuilt cluster, run `sudo -iu postgres pgbackrest --stanza=pgcluster stanza-upgrade` once on the backup node (the old backups stay in the repository under the previous db-id), then take the backup. Do not delete the repository without looking at it first.
 
 > When you run pgBackRest (play 05), it re-enables `archive_mode` and sets the `archive_command` to `pgbackrest --stanza=pgcluster archive-push …/pg_wal/%f` (and `restore_command` to `pgbackrest … archive-get`). Archiving must be enabled **before** the first backup for a complete PITR chain.
 

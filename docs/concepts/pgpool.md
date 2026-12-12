@@ -14,7 +14,7 @@ pgpool-II sits between applications and PostgreSQL. It provides:
 | **Read/Write Splitting** | Sends SELECT to replicas, INSERT/UPDATE/DELETE to the primary (via `load_balance_mode`) |
 | **Primary Detection** | Uses streaming replication checks (`sr_check`) to determine which backend is primary |
 | **Virtual IP (VIP) Management** | The **watchdog** module manages a floating IP — applications connect to the VIP, not to individual nodes |
-| **Failover Detection** | Health checks (`health_check_period`) detect backend failures |
+| **Backend health** | Health checks (`health_check_period`) detect a dead backend so pgpool stops sending queries to it |
 | **PCP (Pgpool Control Protocol)** | Administrative interface for `pcp_*` commands (attach/detach nodes, promote, etc.) |
 
 ## What pgpool-II Does NOT Do
@@ -26,6 +26,19 @@ pgpool-II sits between applications and PostgreSQL. It provides:
 | pg_basebackup / pg_rewind | Patroni |
 | PostgreSQL configuration management | Patroni (via etcd) |
 | Data consistency / split-brain prevention for PostgreSQL | Patroni + etcd |
+| Promoting, demoting or re-cloning any node | Patroni (pgpool runs no command on failover) |
+
+## Who Decides What
+
+pgpool is only the connection pooler here. There is one writer of PostgreSQL state (Patroni), so the two cannot fight.
+
+| Event | Patroni does | pgpool does |
+|-------|--------------|-------------|
+| Primary crashes | Elects and promotes a new primary | Detaches the dead backend and searches for the new primary for `search_primary_node_timeout` (10 s; the Patroni callback tells it who won if the election takes longer, and a long search would block re-attaching a primary Patroni restarted in place) |
+| Clean switchover | Demotes and promotes | Its routing role is corrected by the Patroni `on_role_change` callback (talks only to pgpool via PCP); `sr_check` catches up if the callback is missed |
+| Standby returns | Rebuilds and streams it | `auto_failback = on` re-attaches it once it streams from the primary |
+
+In `pgpool.conf`, `failover_command`, `failback_command` and `follow_primary_command` are empty, `detach_false_primary` is off and there are no online-recovery settings. The Patroni callback and the 5 s sync timer (it re-attaches the Patroni Leader if pgpool detached it after an in-place restart, and repeats the role correction) only tell the local pgpool which node leads; neither changes PostgreSQL. A test (`tests/test_render_templates.py`) fails if a pgpool script gains a command that changes PostgreSQL.
 
 ## Why Patroni Manages PostgreSQL HA, and pgpool-II Sits in Front
 

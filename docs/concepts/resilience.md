@@ -58,7 +58,32 @@ Patroni's `on_role_change` callback (`files/pgpool_role_signal.sh`) eliminates t
 4. **Notification:** Runs `pcp_promote_node` on ALL pgpool nodes (including the VIP-holding watchdog leader, since `pcp_listen_addresses='*'`)
 5. **Pre-flight:** If pgpool marks this node down but backend is up, runs `pcp_attach_node` first (idempotent)
 
-Also reduced `sr_check_period` from 10s → 3s in `playbooks/04_Configure_Pgpool.yml` as a safety net (bounds the residual window; overhead: 1 trivial query/backend/3s — negligible).
+The callback only talks to pgpool; it never changes PostgreSQL. pgpool executes no failover command at all (see [pgpool.md](pgpool.md), "Who Decides What"). `sr_check_period` (derived from Patroni's `loop_wait`, 3 s on the LAN profile) bounds the residual window if the callback is missed. After a clean switchover a read replica can stay detached for up to `auto_failback_interval` (15 s) until pgpool's `auto_failback` re-attaches it (measured: about 11 s); writes are not affected. `auto_failback` only matches a standby to its Patroni member when `backend_application_nameN` equals the member name, which play 04 sets. It never re-attaches a primary, so a 5 s timer on each pgpool node re-attaches the confirmed Patroni Leader if Patroni restarted it in place.
+
+## Measured on a Cluster
+
+Lab run 2026-12-12: 3 DB nodes (4 vCPU, 4 GB), CentOS Stream 9, PostgreSQL 16, Patroni 4.1.5, pgpool-II 4.7.3, a canary writing 5 rows/s through the VIP and a split-brain probe on every node. Write gap is what a client sees through the VIP.
+
+| Event | Write gap |
+|-------|-----------|
+| Clean switchover, idle or under pgbench | 3.4 - 4.2 s |
+| `kill -9` of the primary's postgres (Patroni restarts it) | 5.8 s |
+| Primary detached in pgpool while healthy | 12 s |
+| Power-off of the primary VM | 26 - 28 s |
+| Power-off of the node holding both the VIP and the primary | 22 - 28 s |
+| Power-off of the node holding the VIP only | 22 - 29 s |
+| Power-off of a standby, `synchronous_mode: quorum` | 2.5 s |
+| Power-off of the sync standby, `synchronous_mode: true` | 26.5 s |
+
+Lost acknowledged commits: 0 (6139 acknowledged in the final run). Split-brain samples: 0.
+
+Three settings come from these runs, not from theory:
+
+- **`synchronous_mode: quorum`** (the default). With plain `true`, losing the one sync standby stalls every write until Patroni picks another; with quorum any one of the two standbys is enough.
+- **`tcp_keepalives_*` in the PostgreSQL parameters** (idle 30 s, interval 5 s, count 3). A pgpool node that loses power leaves half-open connections on every PostgreSQL node. With the OS default (2 hours) they used the connection slots and the new primary refused pgpool with "remaining connection slots are reserved".
+- **`search_primary_node_timeout = 10`**. pgpool's main process handles no attach request while it searches for a primary, so a long search (60 s was measured) delays re-attaching the new primary by the same amount.
+
+The 22 - 29 s after losing the VIP holder is pgpool's watchdog detection plus the VIP move. Shortening `wd_heartbeat_deadtime` did not help, so the defaults stay. Not measured: other PostgreSQL versions, Debian, TLS.
 
 ## What About "All Hosts Down"?
 
