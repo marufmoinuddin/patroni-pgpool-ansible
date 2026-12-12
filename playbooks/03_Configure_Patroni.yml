@@ -4,7 +4,7 @@
   become: true
   gather_facts: true
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
 
   tasks:
     - name: Set OS-specific paths (Debian/Ubuntu)
@@ -28,12 +28,15 @@
       when: ansible_os_family == "RedHat"
 
     # ============================================================
-    # RESILIENCE: dcs_namespace alias + etcd member resolution.
-    # `dcs_namespace` was previously UNDEFINED (variables.yaml only ships
-    # patroni_namespace) - patroni.yml rendered `dcs_namespace: ` empty and the
-    # etcd cleanup keys were wrong. Also, Patroni must talk to ALL etcd
-    # endpoints (dedicated witness group if configured, else co-located
-    # pg_nodes) so DCS access survives a local etcd failure.
+    # DCS namespace + etcd member resolution. `dcs_namespace` is our
+    # variable (defaults to patroni_namespace); it is rendered into
+    # patroni.yml as the REAL Patroni `namespace:` key (AUDIT C3: the old
+    # `dcs_namespace:` key was ignored by Patroni, so DCS keys lived under
+    # the default /service/<scope> while the cleanup loop deleted
+    # /<namespace>/<scope> - a no-op. Clusters bootstrapped before this
+    # fix have their keys under /service/<scope>.) Patroni must also talk
+    # to ALL etcd endpoints (dedicated witness group if configured, else
+    # co-located pg_nodes) so DCS access survives a local etcd failure.
     # ============================================================
     - name: Resolve dcs_namespace alias and etcd member hosts
       set_fact:
@@ -43,6 +46,33 @@
     - name: Build ETCD client endpoint list for Patroni (client-side DCS redundancy)
       set_fact:
         etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', '\\1:2379') | join(',') }}"
+        # etcdctl needs full URLs (scheme included), unlike Patroni's etcd3.hosts
+        etcdctl_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', ('https' if (etcd_tls | default(false) | bool) else 'http') ~ '://\\1:2379') | join(',') }}"
+
+    # ============================================================
+    # TELCO-GRADE PHASE 1: when etcd runs with client-cert auth, every
+    # Patroni node needs the CA plus its own client certificate/key,
+    # readable by the postgres user. Refuse to bootstrap without them.
+    # ============================================================
+    - name: Verify etcd client certificates exist on this node (etcd_tls)
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ etcd_ca_cert | default('/etc/etcd/tls/ca.crt') }}"
+        - "{{ etcd_client_cert | default('/etc/etcd/tls/client.crt') }}"
+        - "{{ etcd_client_key | default('/etc/etcd/tls/client.key') }}"
+      register: etcd_client_tls_files
+      when: etcd_tls | default(false) | bool
+
+    - name: Refuse to configure Patroni without etcd client certificates
+      ansible.builtin.fail:
+        msg: >-
+          etcd_tls is enabled but the client certificate files are missing on
+          {{ inventory_hostname }}. Copy the CA and a client cert/key
+          (readable by postgres, e.g. /etc/etcd/tls/) to every DB node first.
+      when: >
+        (etcd_tls | default(false) | bool)
+        and (etcd_client_tls_files.results | selectattr('stat.exists', 'equalto', false) | list | length > 0)
 
 
     # ============================================================
@@ -84,8 +114,13 @@
 
     - name: Calculate max_connections (step 3b - needs _max100_cpu50 from step 3a)
       set_fact:
-        # min(200, max(100, cpu*50)) - explicit int casting
-        pg_max_connections: "{{ 200 if (_max100_cpu50 | int) > 200 else (_max100_cpu50 | int) }}"
+        # Auto-tuning algorithm (group_vars/all/sizing.yml): PostgreSQL must be
+        # able to serve pgpool's documented worst-case server-connection demand
+        # (num_init_children x max_pool) plus a 50-connection reserve, so
+        # max_connections = max(100, cpu x 50, num_init_children x max_pool + 50).
+        # The old hard cap of 200 silently violated that on the default lab
+        # sizing (64 x 4 = 256); the pg_sizing guard rails now bound it instead.
+        pg_max_connections: "{{ [(_max100_cpu50 | int), (sz_pgpool_num_init_children | int) * (sz_pgpool_max_pool | int) + 50, 100] | max }}"
 
     - name: Calculate derived parameters (step 4a - needs pg_max_connections, pg_shared_buffers_mb)
       set_fact:
@@ -153,113 +188,150 @@
           - "Service: {{ pg_service }}"
 
     # Enhanced Cleanup Section
-    - name: Stop all related services
-      ansible.builtin.systemd:
-        name: "{{ item }}"
-        state: stopped
-        enabled: false
-      loop:
-        - patroni
-        - "{{ pg_service }}"
-      ignore_errors: true
-
-    - name: Remove the PostgreSQL cluster (Debian/Ubuntu - pg_dropcluster)
-      ansible.builtin.shell: |
-        sudo pg_dropcluster {{ pg_version }} "{{ patroni_scope }}"
-      ignore_errors: true
-      when: ansible_os_family == "Debian"
-
-    - name: Remove the PostgreSQL cluster (RHEL/CentOS - remove data dir)
-      ansible.builtin.file:
-        path: "{{ data_dir }}"
-        state: absent
-        force: yes
-      ignore_errors: true
-      when: ansible_os_family == "RedHat"
-
-    # PostgreSQL Initialization - ONLY ON PRIMARY
-    - name: Create PostgreSQL cluster using pg_createcluster on primary node only (Debian/Ubuntu)
-      ansible.builtin.command: sudo pg_createcluster {{ pg_version }} {{ patroni_scope }} -d {{ data_dir }}
-      when: ansible_os_family == "Debian" and is_primary
-
-    # Stop the PostgreSQL cluster
-    - name: Stop the PostgreSQL cluster (Debian/Ubuntu)
-      ansible.builtin.shell: |
-        sudo /usr/bin/pg_ctlcluster "{{ pg_version }}-{{ patroni_scope }}" stop
-      ignore_errors: true
-      when: ansible_os_family == "Debian"
-
-    - name: Stop the PostgreSQL cluster (RHEL/CentOS)
-      ansible.builtin.systemd:
-        name: "{{ pg_service }}"
-        state: stopped
-      ignore_errors: true
-      when: ansible_os_family == "RedHat"
-
-    - name: Remove all configuration and data files
-      ansible.builtin.file:
+    # ============================================================
+    # AUDIT C2: 03 is a BOOTSTRAP playbook - everything between here and
+    # "Create required directories" destroys the existing cluster (services,
+    # data directories, DCS keys). It only runs with fresh_install: true.
+    # Without the flag, an existing cluster makes the run fail fast instead
+    # of being silently destroyed; a genuinely fresh VM proceeds normally.
+    # ============================================================
+    - name: Detect an existing Patroni installation
+      ansible.builtin.stat:
         path: "{{ item }}"
-        state: absent
-        force: yes
       loop:
         - /etc/patroni/patroni.yml
-        - /etc/patroni/patroni.yaml
-        - /etc/systemd/system/patroni.service
-        - "{{ data_dir }}"
-        - "{{ base_data_dir }}"
-        - /postgres/pgbackup/*
-        - /var/lib/postgresql/12/*
-        - /var/run/postgresql/*
-      ignore_errors: yes
+        - "{{ data_dir }}/PG_VERSION"
+      register: existing_install
 
-    - name: Ensure data directory is empty
-      ansible.builtin.stat:
-        path: "{{ data_dir }}"
-      register: data_dir_stat
+    - name: Refuse to re-bootstrap over an existing cluster without fresh_install
+      ansible.builtin.fail:
+        msg: >-
+          An existing Patroni installation was detected on {{ inventory_hostname }}
+          (patroni.yml or a populated data directory). playbooks/03_Configure_Patroni.yml is a
+          bootstrap playbook: re-running it destroys the cluster. Set fresh_install:
+          true in variables.yaml to intentionally rebuild, or apply configuration
+          changes through the Patroni DCS instead (patronictl edit-config /
+          playbooks/08_Apply_Sizing.yml).
+      when: >
+        (not (fresh_install | default(false) | bool))
+        and (existing_install.results | selectattr('stat.exists', 'equalto', true) | list | length > 0)
 
-    - name: Remove data directory if it exists
-      ansible.builtin.command: rm -rf {{ data_dir }}
-      when: data_dir_stat.stat.exists
-
-    # Enhanced ETCD Cleanup
-    - name: Perform complete ETCD cleanup
-      ansible.builtin.shell: |
-        for key in \
-          "/{{ dcs_namespace }}/{{ patroni_scope }}" \
-          "/{{ dcs_namespace }}/{{ patroni_scope }}/leader" \
-          "/{{ dcs_namespace }}/{{ patroni_scope }}/system_id" \
-          "/{{ dcs_namespace }}/{{ patroni_scope }}/initialize" \
-          "/{{ dcs_namespace }}/{{ patroni_scope }}/members" \
-          "/{{ dcs_namespace }}/{{ patroni_scope }}/config"
-        do
-          /usr/bin/etcdctl --endpoints="{{ etcd_client_endpoints }}" del "$key" --prefix
-        done
-      ignore_errors: yes
-
-    # Verification of Cleanup
-    - name: Verify cleanup
+    # AUDIT C2: destructive cleanup - only on explicit fresh_install.
+    - name: Destroy the existing cluster state (only on explicit fresh_install)
+      when: fresh_install | default(false) | bool
       block:
-        - name: Check data directory is empty
+
+        - name: Stop all related services
+          ansible.builtin.systemd:
+            name: "{{ item }}"
+            state: stopped
+            enabled: false
+          loop:
+            - patroni
+            - "{{ pg_service }}"
+          ignore_errors: true
+
+        - name: Remove the PostgreSQL cluster (Debian/Ubuntu - pg_dropcluster)
+          ansible.builtin.shell: |
+            sudo pg_dropcluster {{ pg_version }} "{{ patroni_scope }}"
+          ignore_errors: true
+          when: ansible_os_family == "Debian"
+
+        - name: Remove the PostgreSQL cluster (RHEL/CentOS - remove data dir)
+          ansible.builtin.file:
+            path: "{{ data_dir }}"
+            state: absent
+            force: yes
+          ignore_errors: true
+          when: ansible_os_family == "RedHat"
+
+        # PostgreSQL Initialization - ONLY ON PRIMARY
+        - name: Create PostgreSQL cluster using pg_createcluster on primary node only (Debian/Ubuntu)
+          ansible.builtin.command: sudo pg_createcluster {{ pg_version }} {{ patroni_scope }} -d {{ data_dir }}
+          when: ansible_os_family == "Debian" and is_primary
+
+        # Stop the PostgreSQL cluster
+        - name: Stop the PostgreSQL cluster (Debian/Ubuntu)
+          ansible.builtin.shell: |
+            sudo /usr/bin/pg_ctlcluster "{{ pg_version }}-{{ patroni_scope }}" stop
+          ignore_errors: true
+          when: ansible_os_family == "Debian"
+
+        - name: Stop the PostgreSQL cluster (RHEL/CentOS)
+          ansible.builtin.systemd:
+            name: "{{ pg_service }}"
+            state: stopped
+          ignore_errors: true
+          when: ansible_os_family == "RedHat"
+
+        - name: Remove all configuration and data files
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+            force: yes
+          loop:
+            - /etc/patroni/patroni.yml
+            - /etc/patroni/patroni.yaml
+            - /etc/systemd/system/patroni.service
+            - "{{ data_dir }}"
+            - "{{ base_data_dir }}"
+            - /postgres/pgbackup/*
+            - /var/lib/postgresql/12/*
+            - /var/run/postgresql/*
+          ignore_errors: yes
+
+        - name: Ensure data directory is empty
           ansible.builtin.stat:
             path: "{{ data_dir }}"
           register: data_dir_stat
 
-        - name: Check ETCD keys
-          ansible.builtin.shell: "etcdctl --endpoints='{{ etcd_client_endpoints }}' get '/{{ dcs_namespace }}/{{ scope }}' --prefix | wc -l"
-          register: etcd_keys
+        - name: Remove data directory if it exists
+          ansible.builtin.command: rm -rf {{ data_dir }}
+          when: data_dir_stat.stat.exists
+
+        # Enhanced ETCD Cleanup
+        - name: Perform complete ETCD cleanup
+          ansible.builtin.shell: |
+            ETCD_TLS_ARGS=""
+            {% if etcd_tls | default(false) | bool %}
+            ETCD_TLS_ARGS="--cacert={{ etcd_ca_cert | default('/etc/etcd/tls/ca.crt') }} --cert={{ etcd_client_cert | default('/etc/etcd/tls/client.crt') }} --key={{ etcd_client_key | default('/etc/etcd/tls/client.key') }}"
+            {% endif %}
+            for key in \
+              "/{{ dcs_namespace }}/{{ patroni_scope }}" \
+              "/{{ dcs_namespace }}/{{ patroni_scope }}/leader" \
+              "/{{ dcs_namespace }}/{{ patroni_scope }}/system_id" \
+              "/{{ dcs_namespace }}/{{ patroni_scope }}/initialize" \
+              "/{{ dcs_namespace }}/{{ patroni_scope }}/members" \
+              "/{{ dcs_namespace }}/{{ patroni_scope }}/config"
+            do
+              /usr/bin/etcdctl --endpoints="{{ etcdctl_endpoints }}" $ETCD_TLS_ARGS del "$key" --prefix
+            done
           ignore_errors: yes
 
-        - name: Display cleanup status
-          ansible.builtin.debug:
-            msg:
-              - "Data directory exists: {{ data_dir_stat.stat.exists }}"
-              - "ETCD keys found: {{ etcd_keys.stdout | default('0') | int }}"
+        # Verification of Cleanup
+        - name: Verify cleanup
+          block:
+            - name: Check data directory is empty
+              ansible.builtin.stat:
+                path: "{{ data_dir }}"
+              register: data_dir_stat
 
-    - name: Wait for cleanup to settle
-      ansible.builtin.pause:
-        seconds: 10
+            - name: Check ETCD keys
+              ansible.builtin.shell: "etcdctl {% if etcd_tls | default(false) | bool %}--cacert={{ etcd_ca_cert | default('/etc/etcd/tls/ca.crt') }} --cert={{ etcd_client_cert | default('/etc/etcd/tls/client.crt') }} --key={{ etcd_client_key | default('/etc/etcd/tls/client.key') }}{% endif %} --endpoints='{{ etcdctl_endpoints }}' get '/{{ dcs_namespace }}/{{ scope }}' --prefix | wc -l"
+              register: etcd_keys
+              ignore_errors: yes
 
-    # Directory Setup
+            - name: Display cleanup status
+              ansible.builtin.debug:
+                msg:
+                  - "Data directory exists: {{ data_dir_stat.stat.exists }}"
+                  - "ETCD keys found: {{ etcd_keys.stdout | default('0') | int }}"
+
+        - name: Wait for cleanup to settle
+          ansible.builtin.pause:
+            seconds: 10
+
+        # Directory Setup
     - name: Create required directories
       ansible.builtin.file:
         path: "{{ item.path }}"
@@ -309,17 +381,21 @@
           softdog
       when: patroni_watchdog | default(true)
 
-    - name: Give postgres write access to the watchdog device (udev rule)
+    - name: Restrict watchdog device access to the postgres user (udev rule)
       ansible.builtin.copy:
         dest: /etc/udev/rules.d/99-watchdog.rules
         content: |
-          KERNEL=="watchdog*", MODE="0666"
+          # Telco-grade plan Phase 2: the previous MODE="0666" rule made the
+          # fencing device world-writable. Only postgres (the Patroni runtime
+          # user) needs to feed /dev/watchdog.
+          KERNEL=="watchdog*", OWNER="postgres", GROUP="postgres", MODE="0600"
       when: patroni_watchdog | default(true)
 
     - name: Apply watchdog udev rule and permissions
       ansible.builtin.shell: |
         udevadm control --reload-rules && udevadm trigger
-        chmod 666 /dev/watchdog 2>/dev/null || true
+        chown postgres:postgres /dev/watchdog 2>/dev/null || true
+        chmod 600 /dev/watchdog 2>/dev/null || true
       when: patroni_watchdog | default(true)
       changed_when: false
 
@@ -335,26 +411,80 @@
         var: watchdog_dev.stdout
       when: patroni_watchdog | default(true) and watchdog_dev.stdout is defined
 
+    # ============================================================
+    # TELCO-GRADE PHASE 5: hardened pg_hba. Replaces the guide's
+    # `trust` entry for replication on 127.0.0.1 and the 0.0.0.0/0
+    # catch-alls with subnet-scoped scram-sha-256 rules. pgpool
+    # backend/sr_check connections originate from the DB-node subnet,
+    # and pgBackRest connects over the local unix socket, so the
+    # defaults below keep the lab fully functional.
+    # ============================================================
+    - name: Build hardened pg_hba bootstrap rules
+      set_fact:
+        pg_hba_bootstrap: >-
+          {%- set kw = 'hostssl' if (pg_ssl | default(false) | bool) else 'host' -%}
+          {%- set subnets = pg_hba_subnets | default(['192.168.122.0/24']) -%}
+          {%- set rules = ['local all all peer',
+                            kw ~ ' replication ' ~ replicator_username ~ ' 127.0.0.1/32 scram-sha-256',
+                            kw ~ ' replication ' ~ replicator_username ~ ' ::1/128 scram-sha-256'] -%}
+          {%- for s in subnets -%}
+          {%- set _ = rules.append(kw ~ ' replication ' ~ replicator_username ~ ' ' ~ s ~ ' scram-sha-256') -%}
+          {%- endfor -%}
+          {%- for s in subnets -%}
+          {%- set _ = rules.append(kw ~ ' all all ' ~ s ~ ' scram-sha-256') -%}
+          {%- endfor -%}
+          {{ rules }}
+
     - name: Create Patroni configuration file
       ansible.builtin.blockinfile:
         path: "/etc/patroni/patroni.yml"
         create: yes
-        mode: '0644'
+        mode: '0600'
         owner: postgres
         group: postgres
         block: |
-          dcs_namespace: {{ dcs_namespace }}
+          # AUDIT C3: the real Patroni key is `namespace` (default /service).
+          # The previous `dcs_namespace:` key was silently ignored, so DCS keys
+          # lived under /service/<scope> while the cleanup loop deleted
+          # /<namespace>/<scope> - a no-op that wedged re-bootstraps. Rendering
+          # the real key makes the layout match the cleanup path below.
+          namespace: /{{ dcs_namespace }}
           scope: {{ scope }}
           name: {{ node_name }}
 
           restapi:
               listen: 0.0.0.0:8008
               connect_address: {{ node_ip }}:8008
+          {% if patroni_restapi_auth | default(false) | bool %}
+              # Telco-grade plan Phase 2: basic auth on the REST API. patronictl
+              # picks the credentials up from this file automatically.
+              authentication:
+                  username: {{ patroni_admin_username }}
+                  password: "{{ patroni_admin_password }}"
+          {% endif %}
+          {% if patroni_restapi_allowlist | default([]) | length > 0 %}
+              allowlist: [{{ patroni_restapi_allowlist | join(', ') }}]
+          {% endif %}
+          {% if patroni_restapi_tls | default(false) | bool %}
+              # Telco-grade plan Phase 2: TLS on the REST API. Health checkers
+              # (HAProxy/LB) must then present a client certificate when
+              # verify_client is 'required'.
+              certfile: {{ patroni_restapi_certfile | default('/etc/patroni/tls/server.pem') }}
+              keyfile: {{ patroni_restapi_keyfile | default('/etc/patroni/tls/server.key') }}
+              cafile: {{ patroni_restapi_cafile | default('/etc/patroni/tls/ca.crt') }}
+              verify_client: {{ patroni_restapi_verify_client | default('none') }}
+          {% endif %}
 
           etcd3:
               # All etcd endpoints, not just the local one: DCS access survives
               # a local etcd failure (client-side redundancy).
               hosts: {{ etcd_client_endpoints }}
+          {% if etcd_tls | default(false) | bool %}
+              protocol: https
+              cacert: {{ etcd_ca_cert | default('/etc/etcd/tls/ca.crt') }}
+              cert: {{ etcd_client_cert | default('/etc/etcd/tls/client.crt') }}
+              key: {{ etcd_client_key | default('/etc/etcd/tls/client.key') }}
+          {% endif %}
 
           {% if patroni_watchdog | default(true) %}
           # Self-fencing: if this Patroni loses DCS quorum / becomes partitioned,
@@ -369,14 +499,35 @@
 
           bootstrap:
             dcs:
-                ttl: 30
-                loop_wait: 10
-                retry_timeout: 10
-                maximum_lag_on_failover: 1048576
+                # Telco-grade plan Phase 2: faster, quorum-safe failover.
+                # Constraint: loop_wait + 2 x retry_timeout <= ttl (5 + 10 = 15
+                # <= 20). Validate on your network before going lower.
+                ttl: {{ patroni_ttl | default(20) }}
+                loop_wait: {{ patroni_loop_wait | default(5) }}
+                retry_timeout: {{ patroni_retry_timeout | default(5) }}
+                maximum_lag_on_failover: {{ patroni_maximum_lag_on_failover | default(1048576) }}
+                # Only the synchronous standby is promotable, so acknowledged
+                # commits survive failover. Non-strict (default) falls back to
+                # asynchronous when no sync standby exists - alert on
+                # 'no sync standby'. Set patroni_synchronous_mode_strict: true
+                # to block writes instead (ledger-grade RPO 0).
+                synchronous_mode: {{ 'true' if (patroni_synchronous_mode | default(true) | bool) else 'false' }}
+                synchronous_node_count: {{ patroni_synchronous_node_count | default(1) }}
+                {% if patroni_synchronous_mode_strict | default(false) | bool %}
+                synchronous_mode_strict: true
+                {% endif %}
+                # If etcd becomes unreachable, the primary keeps running as
+                # long as it can still reach all other members via the REST
+                # API, instead of demoting (etcd write-availability risk).
+                failsafe_mode: {{ 'true' if (patroni_failsafe_mode | default(true) | bool) else 'false' }}
 
                 postgresql:
                     use_pg_rewind: true
                     use_slots: true
+                    # AUDIT M5: how long Patroni waits for a former primary to
+                    # start before failing over (default 300s is far too long
+                    # for a telco RTO). 30-60s recommended, validated by testing.
+                    primary_start_timeout: {{ patroni_primary_start_timeout | default(60) }}
                     parameters:
                         # --- PG TUNE CALCULATED PARAMETERS ---
                         shared_buffers: "{{ pg_shared_buffers_mb }}MB"
@@ -402,6 +553,20 @@
                         max_replication_slots: 20
                         wal_log_hints: "on"
                         wal_keep_size: "1GB"
+                        # Telco-grade Phase 2: cap WAL retained for a dead
+                        # replica's slot so it cannot fill the primary's disk
+                        # (a replica that exceeds it needs patronictl reinit).
+                        max_slot_wal_keep_size: "{{ pg_max_slot_wal_keep_size | default('100GB') }}"
+                        {% if patroni_synchronous_mode | default(true) | bool %}
+                        # Each commit waits for the sync standby's flush.
+                        # Keep replicas within 1-2 ms round-trip.
+                        synchronous_commit: 'on'
+                        {% endif %}
+                        {% if pg_ssl | default(false) | bool %}
+                        # --- TLS (Phase 5) ---
+                        ssl: 'on'
+                        ssl_min_protocol_version: '{{ pg_ssl_min_protocol_version | default('TLSv1.2') }}'
+                        {% endif %}
                         # --- LOGGING ---
                         logging_collector: 'on'
                         log_destination: 'stderr'
@@ -426,7 +591,7 @@
                         # would pile up forever with no cleanup (disk-bloat
                         # risk) and no PITR benefit (no base backups to restore
                         # to). Patroni HA (streaming + pg_rewind) does not need
-                        # archiving. If 05_Configure_Pgbackrest.yml is run, it
+                        # archiving. If playbooks/05_Configure_Pgbackrest.yml is run, it
                         # re-enables archive_mode and sets the pgbackrest
                         # archive-push/archive-get commands.
                         archive_mode: "off"
@@ -437,10 +602,13 @@
                 - data-checksums
 
             pg_hba:
-                - host replication replicator 127.0.0.1/32 trust
-                - host replication replicator 0.0.0.0/0 scram-sha-256
-                - host all all 0.0.0.0/0 scram-sha-256
-                - host all all ::0/0 scram-sha-256
+              # Telco-grade Phase 5: no `trust`, no 0.0.0.0/0. Rules are
+              # subnet-scoped (pg_hba_subnets) and become hostssl when
+              # pg_ssl is enabled. (Rendered as a single interpolation
+              # because Ansible's templar concatenates the whitespace
+              # preceding a Jinja loop tag into every iteration, which
+              # breaks list indentation.)
+          {{ pg_hba_bootstrap | map('regex_replace', '^(.*)$', '    - "\\1"') | join('\n') }}
 
             users:
                 admin:
@@ -550,7 +718,7 @@
     # ============================================================
     - name: Deploy pgpool role-signal callback script
       ansible.builtin.copy:
-        src: files/pgpool_role_signal.sh
+        src: ../files/pgpool_role_signal.sh
         dest: /usr/local/sbin/pgpool_role_signal.sh
         owner: postgres
         group: postgres

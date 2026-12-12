@@ -11,12 +11,21 @@
 # All playbooks include this file via: vars_files: [ "variables.yaml" ]
 # =============================================================================
 
+# --- Deployment safety (AUDIT C1/C2/C4) ---
+# The playbooks are SAFE TO RE-RUN by default: the destructive purge/wipe
+# sections in 01/03/05 only execute when fresh_install is true, and the
+# pgBackRest repository (/postgres/pgbackup) is never deleted by automation.
+# Set fresh_install: true ONLY for an intentional rebuild from scratch - it
+# stops services, deletes data directories and wipes the Patroni DCS keys.
+fresh_install: false
+
 # --- Cluster Identity ---
 patroni_scope: "maruf"
 patroni_namespace: "percona_lab"
-# Alias used by the playbooks for the Patroni namespace prefix (keys under
-# /<namespace>/<scope>). Defaults to patroni_namespace.
-namespace: "{{ patroni_namespace }}"
+# The Patroni DCS namespace is rendered into patroni.yml as the real
+# `namespace:` key from dcs_namespace (defaults to patroni_namespace).
+# NOTE: do NOT define a variable literally named `namespace` - it is a
+# reserved Ansible name.
 cluster_name: "cluster_1"
 
 # --- PostgreSQL / Patroni Users ---
@@ -34,6 +43,59 @@ patroni_admin_password: "CHANGE_ME_ADMIN_PASSWORD"
 # Self-fence a partitioned primary with the kernel softdog watchdog
 # (Patroni stops feeding /dev/watchdog -> host reboots instead of split-brain)
 patroni_watchdog: true
+
+# --- Patroni HA tuning (Telco-Grade plan, Phase 2) ---
+# Faster, quorum-safe failover. Constraint: loop_wait + 2 x retry_timeout
+# must stay <= ttl (5 + 10 = 15 <= 20). Validate on your network before going
+# lower; Patroni enforces minimum values for some of these.
+patroni_ttl: 20
+patroni_loop_wait: 5
+patroni_retry_timeout: 5
+patroni_maximum_lag_on_failover: 1048576
+
+# Synchronous replication: only the synchronous standby is promotable, so
+# acknowledged commits survive failover. Non-strict (default) falls back to
+# asynchronous when no sync standby exists - alert on 'no sync standby'.
+# Set patroni_synchronous_mode_strict: true to block writes instead
+# (ledger-grade RPO 0, at the cost of write availability).
+patroni_synchronous_mode: true
+patroni_synchronous_node_count: 1
+patroni_synchronous_mode_strict: false
+# If etcd becomes unreachable, the primary keeps running as long as it can
+# still reach all other members via the REST API (instead of demoting).
+patroni_failsafe_mode: true
+# AUDIT M5: how long Patroni waits for a former primary to start before
+# failing over (upstream default 300s is far too long for a telco RTO).
+patroni_primary_start_timeout: 60
+
+# Cap WAL retained for a dead replica's slot so it cannot fill the primary's
+# disk (a replica exceeding it needs `patronictl reinit`). The pg_sizing role
+# recomputes this from the WAL volume size when playbooks/08_Apply_Sizing.yml runs.
+pg_max_slot_wal_keep_size: "100GB"
+
+# --- Patroni REST API security (Telco-Grade plan, Phase 2) ---
+# Off by default to keep existing deployments working; enable for production.
+# patroni_restapi_auth: basic auth on :8008 (uses patroni_admin_username/password
+#   above; patronictl reads them from patroni.yml automatically).
+# patroni_restapi_tls: TLS on :8008. Health checkers (HAProxy/LB) must then
+#   present a client certificate when verify_client is 'required'.
+# patroni_restapi_allowlist: CIDRs allowed to reach the REST API.
+patroni_restapi_auth: false
+patroni_restapi_tls: false
+patroni_restapi_certfile: /etc/patroni/tls/server.pem
+patroni_restapi_keyfile: /etc/patroni/tls/server.key
+patroni_restapi_cafile: /etc/patroni/tls/ca.crt
+patroni_restapi_verify_client: none   # none | optional | required
+patroni_restapi_allowlist: []         # e.g. ["10.0.1.0/24"]
+
+# --- PostgreSQL security (Telco-Grade plan, Phase 5) ---
+# pg_hba is hardened by default: no `trust`, no 0.0.0.0/0 - only subnet-scoped
+# scram-sha-256 rules for the subnets below (defaults fit the lab subnet).
+# Set pg_ssl: true to turn every rule into hostssl and enable ssl=on
+# (provision server certificates first; see the plan, Phase 5).
+pg_hba_subnets: ["192.168.122.0/24"]
+pg_ssl: false
+pg_ssl_min_protocol_version: "TLSv1.2"
 
 # Percona monitoring user (used by Patroni for health checks)
 percona_username: "percona"
@@ -53,7 +115,7 @@ health_check_user: "pgpool"
 health_check_password: "{{ pgpool_password }}"
 
 # Pgpool admin user - for direct psql connections via the VIP
-# Used by 04_Configure_Pgpool.yml (admin user created on PostgreSQL)
+# Used by playbooks/04_Configure_Pgpool.yml (admin user created on PostgreSQL)
 pgpool_admin_user: "pgpool_admin"
 pgpool_admin_password: "CHANGE_ME_PGPOOL_ADMIN_PASSWORD"
 
@@ -61,16 +123,47 @@ pgpool_admin_password: "CHANGE_ME_PGPOOL_ADMIN_PASSWORD"
 pgbackrest_stanza: "maruf"
 pgbackrest_repo_path: "/postgres/pgbackup"
 
+# --- pgBackRest (Telco-Grade plan, Phase 6) ---
+# 2+ fulls retained so a bad full never leaves you without a restore point.
+pgbackrest_retention_full: 2
+pgbackrest_retention_diff: 7
+# Async archiving keeps WAL pushes off the database commit path. WARNING: once
+# archive-push-queue-max is hit pgBackRest DROPS WAL (a PITR gap) - alert on
+# the queue size well before the limit.
+pgbackrest_archive_async: true
+pgbackrest_spool_path: "/var/spool/pgbackrest"
+pgbackrest_archive_push_queue_max: "200GB"
+# Encryption at rest: set the type to enable (key material from Vault only).
+pgbackrest_cipher_type: ""            # e.g. "aes-256-cbc"
+pgbackrest_cipher_pass: ""            # from Vault - never commit a real value
+# Offsite S3-compatible second repository (repo2). Enable and fill in after
+# provisioning the bucket; credentials come from Vault or an IAM role.
+pgbackrest_repo2_enabled: false
+pgbackrest_repo2_s3_endpoint: "s3.example.internal"
+pgbackrest_repo2_s3_bucket: "pg-backups"
+pgbackrest_repo2_s3_region: "us-east-1"
+pgbackrest_repo2_retention_full: 4
+
+# AUDIT H10: scheduled backups (systemd timers on the repo host).
+# OnCalendar syntax; Persistent=true catches up after downtime.
+pgbackrest_full_backup_calendar: "Sun *-*-* 02:00:00"
+pgbackrest_diff_backup_calendar: "*-*-* 02:30:00"
+pgbackrest_check_calendar: "Mon *-*-* 03:00:00"
+
 # --- PMM (Percona Monitoring & Management) ---
 pmm_admin_password: "CHANGE_ME_PMM_ADMIN_PASSWORD"
 pg_pmm_user_password: "CHANGE_ME_PG_PMM_PASSWORD"
 
-# --- Cluster Health Monitoring (06_Configure_Cluster_Health.yml) ---
+# --- Cluster Health Monitoring (playbooks/06_Configure_Cluster_Health.yml) ---
 # Command executed when the cluster is CRITICAL (etcd quorum lost / no Patroni
-# leader / pgpool watchdog quorum lost). Example:
+# leader / pgpool watchdog quorum lost / replication lag / WAL or disk). Example:
 #   health_alert_command: "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"text\":\"$1\"}' https://hooks.example.com/webhook"
 # The message text is passed as the first argument ($1). Empty disables alerting.
 health_alert_command: ""
+# AUDIT E.56 alert thresholds for the health monitor:
+health_max_lag_sec: 30        # replication lag budget (seconds) on the primary
+health_max_wal_mb: 65536     # pg_wal size before "WAL stuck" alert (MB)
+health_disk_critical_pct: 90  # data filesystem usage before CRITICAL (%)
 # Optional directory where cluster_health.sh drops Prometheus textfile metrics
 # for PMM's node_exporter to scrape. When empty, the script auto-detects the
 # standard PMM textfile directories.
@@ -95,13 +188,9 @@ wd_priority_base: 1
 heartbeat_port: 9694
 
 # Shared watchdog auth key - MUST be identical on all pgpool nodes. Empty
-# disables watchdog authentication (not recommended for production).
+# (default) AUTO-GENERATES a strong key on first deploy and reuses it on
+# re-runs (playbooks/04_Configure_Pgpool.yml). Set a value only to pin it yourself.
 watchdog_authkey: ""
-
-# Exit pgpool when the watchdog loses quorum. Prevents a split-brain VIP
-# (two pgpool instances serving the VIP). 'on' recommended; 'off' keeps
-# pgpool running without quorum (riskier). Debian pgpool2 4.7 supports it.
-pgpool_wd_quorum_exit: on
 
 # --- PostgreSQL Version ---
 pg_version: "16"
@@ -132,6 +221,37 @@ etcd_token: "PostgreSQL_HA_Cluster_1"
 etcd_data_dir: "/var/lib/etcd"
 etcd_endpoints: "http://192.168.122.150:2379,http://192.168.122.151:2379,http://192.168.122.152:2379"
 
+# --- etcd TLS & hardening (Telco-Grade plan, Phase 1) ---
+# Off by default (plain HTTP, as before). The fastest path to enable it:
+#   1. ansible-playbook -i hosts playbooks/09_Generate_TLS.yml   (local CA + certs)
+#   2. set etcd_tls: true below and re-run 02/03 (or site.yml)
+# For production, issue certificates from your real PKI (step-ca, Vault,
+# cfssl) instead and point the *_cert paths at them.
+etcd_tls: false
+etcd_cert_dir: "/etc/etcd/tls"
+etcd_ca_cert: "{{ etcd_cert_dir }}/ca.crt"
+etcd_server_cert: "{{ etcd_cert_dir }}/server.crt"
+etcd_server_key: "{{ etcd_cert_dir }}/server.key"
+etcd_peer_cert: "{{ etcd_cert_dir }}/peer.crt"
+etcd_peer_key: "{{ etcd_cert_dir }}/peer.key"
+etcd_client_cert: "{{ etcd_cert_dir }}/client.crt"
+etcd_client_key: "{{ etcd_cert_dir }}/client.key"
+
+# playbooks/09_Generate_TLS.yml: where the local CA and issued certificates are kept
+# (gitignored - contains the CA key; keep it offline after generating).
+# tls_ca_dir: "/secure/offline/path"
+# Certificate lifetime for locally issued certs (days).
+tls_cert_days: 825
+
+# etcd operational flags (safe defaults from the plan; tune per network).
+# etcd_quota_backend_bytes is AUTO-TUNED from the etcd host's RAM (25%,
+# clamped to 2-8 GiB) by playbooks/02_Configure_Etcd.yml. Uncomment to override:
+# etcd_quota_backend_bytes: 8589934592
+etcd_auto_compaction_mode: "periodic"
+etcd_auto_compaction_retention: "1h"
+etcd_heartbeat_interval: 100
+etcd_election_timeout: 1000
+
 # Optional: run etcd on a dedicated witness group instead of the DB hosts.
 # Set etcd_group: "etcd_nodes" and add an [etcd_nodes] group to hosts.ini
 # (odd number of members recommended; 3 witnesses -> tolerates 2 host failures
@@ -156,3 +276,18 @@ percona_repo_rpm_url: "https://repo.percona.com/yum/percona-release-latest.noarc
 pmm_server_version: "3"
 pmm_server_image: "perconalab/pmm-server:{{ pmm_server_version }}"
 pmm_server_port: 443
+
+# --- Hardware-derived sizing (Telco-Grade plan, Phase 4) ---
+# Sizing inputs (storage type, connections-per-core, pool count, WAL volume
+# mount, per-host overrides for cgroup-limited VMs) live in
+# group_vars/all/sizing_inputs.yml - the computed values are derived there
+# from Ansible hardware facts and applied by playbooks/08_Apply_Sizing.yml.
+#
+# AUTO-TUNING ALGORITHM: PostgreSQL (max_connections, work_mem, ...), the
+# Patroni DCS parameters, pgpool-II (num_init_children, max_pool, ...) and
+# the OS kernel (hugepages, dirty writeback) are all derived from CPU/RAM
+# facts at setup. The key workload input for the pgpool access layer:
+#   pgpool_max_clients: 64   # peak concurrent clients through the VIP;
+#                            # PostgreSQL max_connections reconciles with
+#                            # num_init_children x max_pool + reserve.
+# See group_vars/all/sizing.yml for the full algorithm and guard rails.

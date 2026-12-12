@@ -5,7 +5,8 @@
 # variables - NEVER commit this file!
 variables.yaml
 !variables.yaml.example
-artifacts/
+# Test evidence under tests/results/ IS committed; only ignore scratch output
+tests/scripts/artifacts/
 # Inventories - deployment-specific, never commit
 hosts.ini
 hosts
@@ -37,3 +38,6 @@ env/
 *.pem
 *.key
 *.pub
+
+# TLS artifacts (09_Generate_TLS.yml - contains the internal CA key)
+tls/

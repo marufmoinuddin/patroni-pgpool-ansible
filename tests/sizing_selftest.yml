@@ -1,0 +1,222 @@
+# =============================================================================
+# Sizing self-test (Telco-Grade plan, section 11.7)
+#
+# Feeds three hardware profiles (4 cores / 8 GB, 16 cores / 64 GB,
+# 64 cores / 512 GB, each with an 800 GB WAL volume) through the sizing
+# formulas in group_vars/all/sizing.yml and asserts the rendered values.
+# Runs entirely on fake local "hosts" - no cluster required:
+#
+#   ansible-playbook -i tests/sizing_test_inventory/hosts.yml tests/sizing_selftest.yml
+#
+# NOTE on expected values: the plan's section 6 tables assume the
+# HAProxy + PgBouncer access layer. This repo keeps pgpool-II, so the
+# algorithm reconciles PostgreSQL max_connections / work_mem with pgpool's
+# worst-case demand (num_init_children x max_pool = 64 x 4 = 256 with the
+# default inputs) - hence max_connections 306 on every profile instead of
+# the plan's 100/242, and smaller work_mem. Everything else follows the
+# plan's tables; the 4-core profile values are derived from the same
+# formulas (documented inline below).
+# =============================================================================
+- name: Sizing self-test - 4 cores / 8 GB profile
+  hosts: profile4
+  gather_facts: false
+  vars_files:
+    # Playbooks in the repo root pick these up automatically from
+    # group_vars/all/; this playbook lives in tests/, so load them explicitly.
+    - ../group_vars/all/sizing_inputs.yml
+    - ../group_vars/all/sizing.yml
+  tasks:
+    # vars_files outranks play vars, so point the formulas at this profile
+    # via set_fact (which outranks vars_files).
+    - name: Point the sizing formulas at the profile4 group
+      ansible.builtin.set_fact:
+        sizing_db_group: profile4
+    - name: Assert computed values (4 cores / 8 GB / 800 GB WAL)
+      ansible.builtin.assert:
+        that:
+          - sz_cores | int == 4
+          - sz_ram_mb | int == 8192
+          - sz_conn_budget_cpu | int == 12
+          # effective budget: pgpool worst case (64 x 4) dominates the CPU
+          # budget (12) on small nodes - max_connections follows the access layer
+          - sz_conn_budget | int == 256
+          - sz_pg_max_connections | int == 306        # max(256+50, 100)
+          - sz_pgpool_num_init_children | int == 64
+          - sz_pgpool_max_pool | int == 4
+          - sz_pgpool_reserved_connections | int == 2
+          - sz_pgpool_listen_backlog_multiplier | int == 2
+          - sz_pgpool_num_init_children | int * sz_pgpool_max_pool | int <= sz_pg_max_connections | int - 30
+          - sz_pg_shared_buffers_mb | int == 2048      # 25% of 8 GB
+          - sz_pg_effective_cache_size_mb | int == 5324
+          - sz_pg_work_mem_mb | int == 4               # clamped to the floor
+          - sz_pg_maintenance_work_mem_mb | int == 409
+          - sz_pg_wal_buffers_mb | int == 40
+          - sz_pg_max_worker_processes | int == 8
+          - sz_pg_max_parallel_workers | int == 2
+          - sz_pg_max_parallel_per_gather | int == 1
+          - sz_pg_max_parallel_maintenance | int == 2
+          - sz_pg_autovacuum_workers | int == 3
+          - sz_pg_max_wal_size_gb | int == 64         # 800*0.25 clamped to 64
+          - sz_pg_min_wal_size_gb | int == 16
+          - sz_pg_slot_keep_gb | int == 320           # 40% of WAL volume
+          - sz_pgb_instances | int == 1
+          - sz_pgb_default_pool_size | int == 4
+          - sz_pgb_reserve_pool_size | int == 2
+          - sz_os_hugepages | int == 1242             # 2048*1.15/2 ceil + 64
+          - sz_os_dirty_background_mb | int == 64     # 8 GB / 256 clamped to min
+        success_msg: "4-core profile OK: max_connections={{ sz_pg_max_connections }} (pgpool-reconciled) work_mem={{ sz_pg_work_mem_mb }}MB num_init_children={{ sz_pgpool_num_init_children }}"
+
+- name: Sizing self-test - 16 cores / 64 GB profile
+  hosts: profile16
+  gather_facts: false
+  vars_files:
+    - ../group_vars/all/sizing_inputs.yml
+    - ../group_vars/all/sizing.yml
+  tasks:
+    - name: Point the sizing formulas at the profile16 group
+      ansible.builtin.set_fact:
+        sizing_db_group: profile16
+    - name: Assert computed values (16 cores / 64 GB / 800 GB WAL)
+      ansible.builtin.assert:
+        that:
+          - sz_cores | int == 16
+          - sz_ram_mb | int == 65536
+          - sz_conn_budget_cpu | int == 48
+          - sz_conn_budget | int == 256              # pgpool worst case wins
+          - sz_pg_max_connections | int == 306        # was 100 before pgpool reconciliation
+          - sz_pgpool_num_init_children | int == 64
+          - sz_pgpool_max_pool | int == 4
+          - sz_pgpool_num_init_children | int * sz_pgpool_max_pool | int <= sz_pg_max_connections | int - 30
+          - sz_pg_shared_buffers_mb | int == 16384    # 25% of 64 GB
+          - sz_pg_effective_cache_size_mb | int == 42598
+          - sz_pg_work_mem_mb | int == 12            # (64-16)GB x 0.2 / (256 x 3)
+          - sz_pg_maintenance_work_mem_mb | int == 2048
+          - sz_pg_wal_buffers_mb | int == 64
+          - sz_pg_max_worker_processes | int == 20
+          - sz_pg_max_parallel_workers | int == 8
+          - sz_pg_max_parallel_per_gather | int == 2
+          - sz_pg_max_parallel_maintenance | int == 4
+          - sz_pg_autovacuum_workers | int == 4
+          - sz_pg_random_page_cost | float == 1.1
+          - sz_pg_effective_io_concurrency | int == 200
+          - sz_pg_max_wal_size_gb | int == 64
+          - sz_pg_min_wal_size_gb | int == 16
+          - sz_pg_slot_keep_gb | int == 320
+          - sz_pgb_instances | int == 2
+          - sz_pgb_default_pool_size | int == 4      # sizes against the CPU budget (48)
+          - sz_pgb_reserve_pool_size | int == 2
+          - sz_os_hugepages | int == 9485
+          - sz_os_dirty_background_mb | int == 256
+        success_msg: "16-core profile OK: max_connections={{ sz_pg_max_connections }} (pgpool-reconciled) work_mem={{ sz_pg_work_mem_mb }}MB num_init_children={{ sz_pgpool_num_init_children }}"
+
+- name: Sizing self-test - 64 cores / 512 GB profile
+  hosts: profile64
+  gather_facts: false
+  vars_files:
+    - ../group_vars/all/sizing_inputs.yml
+    - ../group_vars/all/sizing.yml
+  tasks:
+    - name: Point the sizing formulas at the profile64 group
+      ansible.builtin.set_fact:
+        sizing_db_group: profile64
+    - name: Assert computed values (64 cores / 512 GB / 800 GB WAL)
+      ansible.builtin.assert:
+        that:
+          - sz_cores | int == 64
+          - sz_ram_mb | int == 524288
+          - sz_conn_budget_cpu | int == 192
+          - sz_conn_budget | int == 256              # pgpool worst case wins
+          - sz_pg_max_connections | int == 306        # was 242 before pgpool reconciliation
+          - sz_pgpool_num_init_children | int == 64
+          - sz_pgpool_max_pool | int == 4
+          - sz_pgpool_num_init_children | int * sz_pgpool_max_pool | int <= sz_pg_max_connections | int - 30
+          - sz_pg_shared_buffers_mb | int == 65536    # 25% of 512 GB, capped
+          - sz_pg_effective_cache_size_mb | int == 340787
+          - sz_pg_work_mem_mb | int == 119            # (512-64)GB x 0.2 / (256 x 3)
+          - sz_pg_maintenance_work_mem_mb | int == 2048
+          - sz_pg_wal_buffers_mb | int == 64
+          - sz_pg_max_worker_processes | int == 68
+          - sz_pg_max_parallel_workers | int == 32
+          - sz_pg_max_parallel_per_gather | int == 4
+          - sz_pg_max_parallel_maintenance | int == 8
+          - sz_pg_autovacuum_workers | int == 10
+          - sz_pg_max_wal_size_gb | int == 64
+          - sz_pg_min_wal_size_gb | int == 16
+          - sz_pg_slot_keep_gb | int == 320
+          - sz_pgb_instances | int == 4
+          - sz_pgb_default_pool_size | int == 9       # sizes against the CPU budget (192)
+          - sz_pgb_reserve_pool_size | int == 2
+          - sz_os_hugepages | int == 37748
+          - sz_os_dirty_background_mb | int == 256
+        success_msg: "64-core profile OK: max_connections={{ sz_pg_max_connections }} (pgpool-reconciled) work_mem={{ sz_pg_work_mem_mb }}MB num_init_children={{ sz_pgpool_num_init_children }}"
+
+- name: Sizing self-test - guard rails
+  hosts: profile16
+  gather_facts: false
+  vars_files:
+    - ../group_vars/all/sizing_inputs.yml
+    - ../group_vars/all/sizing.yml
+  tasks:
+    - name: Point the sizing formulas at the profile16 group
+      ansible.builtin.set_fact:
+        sizing_db_group: profile16
+    - name: Assert the role's guard-rail conditions hold on the reference profile
+      ansible.builtin.assert:
+        that:
+          # pooler pools fit within max_connections minus a 30-connection reserve
+          - (sz_pgb_instances | int) * (pg_pool_count | int) * ((sz_pgb_default_pool_size | int) + (sz_pgb_reserve_pool_size | int)) <= (sz_pg_max_connections | int) - 30
+          # pgpool's worst-case demand fits within max_connections minus the reserve
+          - (sz_pgpool_num_init_children | int) * (sz_pgpool_max_pool | int) <= (sz_pg_max_connections | int) - 30
+          # memory settings stay within 80% of RAM (using the EFFECTIVE budget,
+          # i.e. pgpool's worst case, not just the CPU budget)
+          - (sz_pg_shared_buffers_mb | int) + (sz_conn_budget | int) * (sz_pg_work_mem_mb | int) * 3 + (sz_pg_autovacuum_workers | int) * (sz_pg_maintenance_work_mem_mb | int) <= (sz_ram_mb | int) * 0.8
+        success_msg: "guard rails OK on the 16-core reference profile"
+
+    - name: Render the role's patroni_dynamic.yml.j2 and verify it is valid YAML
+      ansible.builtin.copy:
+        dest: "{{ lookup('env', 'TMPDIR', default='/tmp') }}/sizing_selftest_dynamic.yml"
+        mode: '0644'
+        content: "{{ lookup('template', '../roles/pg_sizing/templates/patroni_dynamic.yml.j2') }}"
+      register: sz_render
+      become: false
+      run_once: true
+
+    - name: Parse the rendered parameters and spot-check key values
+      ansible.builtin.assert:
+        that:
+          - (sz_render.dest is defined)
+          - lookup('file', sz_render.dest) | from_yaml | dict2items | length > 0
+          - (lookup('file', sz_render.dest) | from_yaml).postgresql.parameters.max_connections | int == 306
+          - (lookup('file', sz_render.dest) | from_yaml).postgresql.parameters.shared_buffers == '16384MB'
+          - (lookup('file', sz_render.dest) | from_yaml).postgresql.parameters.huge_pages == 'try'
+        success_msg: "patroni_dynamic.yml.j2 renders to valid YAML with the expected values"
+      become: false
+      run_once: true
+
+- name: Sizing self-test - access-layer reconciliation
+  hosts: profile16
+  gather_facts: false
+  vars_files:
+    - ../group_vars/all/sizing_inputs.yml
+    - ../group_vars/all/sizing.yml
+  vars:
+    # Simulate a heavier access layer: 200 concurrent clients through the VIP.
+    # (Applied via set_fact below - vars_files outranks play vars.)
+  tasks:
+    - name: Point the sizing formulas at the profile16 group and raise the client demand
+      ansible.builtin.set_fact:
+        sizing_db_group: profile16
+        pgpool_max_clients: 200
+
+    - name: Assert PostgreSQL follows the pgpool demand (and work_mem clamps)
+      ansible.builtin.assert:
+        that:
+          - sz_pgpool_num_init_children | int == 200
+          - sz_pgpool_listen_backlog_multiplier | int == 4      # >= 128 children
+          - sz_conn_budget | int == 800                         # 200 x 4 dominates the CPU budget (48)
+          - sz_pg_max_connections | int == 850                  # 800 + 50
+          - sz_pg_work_mem_mb | int == 4                        # clamped to the floor
+          - sz_pgpool_num_init_children | int * sz_pgpool_max_pool | int <= sz_pg_max_connections | int - 30
+          # memory guard still holds on 64 GB with the inflated budget
+          - (sz_pg_shared_buffers_mb | int) + (sz_conn_budget | int) * (sz_pg_work_mem_mb | int) * 3 + (sz_pg_autovacuum_workers | int) * (sz_pg_maintenance_work_mem_mb | int) <= (sz_ram_mb | int) * 0.8
+        success_msg: "reconciliation OK: num_init_children=200 -> max_connections=850, work_mem clamped to {{ sz_pg_work_mem_mb }}MB"

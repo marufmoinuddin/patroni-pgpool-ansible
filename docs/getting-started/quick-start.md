@@ -86,7 +86,7 @@ ansible-playbook -i hosts site.yml --ask-vault-pass
 
 ## Rerunning Safely
 
-Every playbook is idempotent. If something failed midway, fix it and re-run `ansible-playbook -i hosts site.yml`. Re-running on a healthy cluster **no longer wipes etcd** — only `etcd_force_reset: true` (fresh bootstrap / DR restore) wipes the DCS.
+Every playbook is safe to re-run: the destructive purge/wipe sections only execute with `fresh_install: true`, and etcd state is only wiped with `etcd_force_reset: true` (fresh bootstrap / DR restore). If something failed midway, fix it and re-run `ansible-playbook -i hosts site.yml`.
 
 ---
 

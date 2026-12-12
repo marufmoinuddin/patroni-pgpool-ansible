@@ -104,4 +104,4 @@ The repo deploys pgpool-II on **both** distro families with OS-conditional confi
 - [Patroni + pgpool-II vs Standalone pgpool-II](../solutions/patroni-pgpool-vs-standalone-pgpool.md) — why Patroni underneath matters
 - [Patroni + pgpool-II vs Patroni + HAProxy + PgBouncer](../solutions/patroni-pgpool-vs-haproxy-pgbouncer.md) — access-layer alternatives
 - [Operations Guide](../operations/operations.md) — daily `pcp_*` commands
-- [Resilience & Self-Healing](resilience.md) — watchdog hardening, `wd_quorum_exit`, active switchover notification
+- [Resilience & Self-Healing](resilience.md) — watchdog hardening, quorum-gated VIP, active switchover notification

@@ -477,7 +477,8 @@ wd_priority = 3
 wd_authkey = 'CHANGE_ME_WD_AUTH'
 
 # Exit pgpool if the watchdog loses quorum (prevents split-brain VIP)
-wd_quorum_exit = on
+# (wd_quorum_exit removed - not a pgpool-II 4.7 parameter; the watchdog
+# leader resigns the delegate_ip when it loses quorum)
 
 # Heartbeat (4.7 names: heartbeat_hostname, heartbeat_port, heartbeat_device)
 heartbeat_hostname0 = '192.168.122.151'
@@ -644,7 +645,7 @@ chmod +x /etc/pgpool-II/failover.sh /etc/pgpool-II/follow_master.sh
 chown pgpool:pgpool /etc/pgpool-II/failover.sh /etc/pgpool-II/follow_master.sh
 ```
 
-> 📄 The repository's `04_Configure_Pgpool.yml` contains the **complete, working** versions of every file above, inline. For a manual deployment, copy them from there — they are battle-tested.
+> 📄 The repository's `playbooks/04_Configure_Pgpool.yml` contains the **complete, working** versions of every file above, inline. For a manual deployment, copy them from there — they are battle-tested.
 
 Start pgpool on **all three nodes**:
 

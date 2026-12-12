@@ -23,9 +23,39 @@
   become: true
   gather_facts: true
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
+  vars:
+    # Telco-grade plan Phase 1: TLS everywhere on the DCS. Off by default so
+    # existing plain-HTTP clusters keep working; enable via etcd_tls: true in
+    # variables.yaml after provisioning the certificates (see variables.yaml.example).
+    etcd_scheme: "{{ 'https' if (etcd_tls | default(false) | bool) else 'http' }}"
+    # Auto-tuning: etcd backend quota scales with this host's RAM (25%,
+    # clamped to 2-8 GiB). A variables.yaml definition overrides this.
+    etcd_quota_backend_bytes: "{{ [[(ansible_memtotal_mb | int) * 262144, 2147483648] | max, 8589934592] | min }}"
 
   tasks:
+    - name: Verify etcd TLS certificate files exist (when etcd_tls is enabled)
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ etcd_ca_cert | default('/etc/etcd/tls/ca.crt') }}"
+        - "{{ etcd_server_cert | default('/etc/etcd/tls/server.crt') }}"
+        - "{{ etcd_server_key | default('/etc/etcd/tls/server.key') }}"
+        - "{{ etcd_peer_cert | default('/etc/etcd/tls/peer.crt') }}"
+        - "{{ etcd_peer_key | default('/etc/etcd/tls/peer.key') }}"
+      register: etcd_tls_files
+      when: etcd_tls | default(false) | bool
+
+    - name: Refuse to start TLS etcd without certificates
+      ansible.builtin.fail:
+        msg: >-
+          etcd_tls is enabled but certificate files are missing.
+          Provision the internal CA and server/peer certificates first
+          (see docs/telco-grade-improvement-plan.md, Phase 1).
+      when: >
+        (etcd_tls | default(false) | bool)
+        and (etcd_tls_files.results | selectattr('stat.exists', 'equalto', false) | list | length > 0)
+
     - name: Check if etcd is already installed
       ansible.builtin.command: which etcd
       register: etcd_check
@@ -96,13 +126,13 @@
       ansible.builtin.set_fact:
         etcd_initial_cluster_state: "{{ 'existing' if etcd_member_stat.stat.exists else 'new' }}"
 
-    - name: Build ETCD initial cluster string (name=http://ip:2380, ...)
+    - name: Build ETCD initial cluster string (name=scheme://ip:2380, ...)
       ansible.builtin.set_fact:
-        etcd_initial_cluster: "{% for h in etcd_member_hosts %}{{ hostvars[h]['inventory_hostname'] }}=http://{{ hostvars[h]['ansible_host'] }}:2380{% if not loop.last %},{% endif %}{% endfor %}"
+        etcd_initial_cluster: "{% for h in etcd_member_hosts %}{{ hostvars[h]['inventory_hostname'] }}={{ etcd_scheme }}://{{ hostvars[h]['ansible_host'] }}:2380{% if not loop.last %},{% endif %}{% endfor %}"
 
-    - name: Build ETCD client endpoint list (http://ip:2379, ...)
+    - name: Build ETCD client endpoint list (scheme://ip:2379, ...)
       ansible.builtin.set_fact:
-        etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', 'http://\\1:2379') | join(',') }}"
+        etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', etcd_scheme ~ '\\1:2379') | join(',') }}"
 
     - name: Display ETCD cluster plan
       ansible.builtin.debug:
@@ -161,13 +191,28 @@
           ExecStart=/usr/bin/etcd \
             --data-dir={{ etcd_data_dir }} \
             --name {{ inventory_hostname }} \
-            --initial-advertise-peer-urls http://{{ ansible_host }}:2380 \
-            --listen-peer-urls http://{{ ansible_host }}:2380 \
-            --advertise-client-urls http://{{ ansible_host }}:2379 \
-            --listen-client-urls http://0.0.0.0:2379 \
+            --initial-advertise-peer-urls {{ etcd_scheme }}://{{ ansible_host }}:2380 \
+            --listen-peer-urls {{ etcd_scheme }}://{{ ansible_host }}:2380 \
+            --advertise-client-urls {{ etcd_scheme }}://{{ ansible_host }}:2379 \
+            --listen-client-urls {{ etcd_scheme }}://0.0.0.0:2379 \
             --initial-cluster {{ etcd_initial_cluster }} \
             --initial-cluster-state {{ etcd_initial_cluster_state }} \
-            --initial-cluster-token {{ etcd_token }}
+            --initial-cluster-token {{ etcd_token }} \
+          {% if etcd_tls | default(false) | bool %}
+            --cert-file={{ etcd_server_cert }} \
+            --key-file={{ etcd_server_key }} \
+            --trusted-ca-file={{ etcd_ca_cert }} \
+            --client-cert-auth \
+            --peer-cert-file={{ etcd_peer_cert }} \
+            --peer-key-file={{ etcd_peer_key }} \
+            --peer-trusted-ca-file={{ etcd_ca_cert }} \
+            --peer-client-cert-auth \
+          {% endif %}
+            --auto-compaction-mode={{ etcd_auto_compaction_mode | default('periodic') }} \
+            --auto-compaction-retention={{ etcd_auto_compaction_retention | default('1h') }} \
+            --quota-backend-bytes={{ etcd_quota_backend_bytes | default(8589934592) }} \
+            --heartbeat-interval={{ etcd_heartbeat_interval | default(100) }} \
+            --election-timeout={{ etcd_election_timeout | default(1000) }}
 
           Restart=always
           RestartSec=5
@@ -208,7 +253,10 @@
         var: etcd_status.stdout_lines
 
     - name: Verify cluster member list
-      ansible.builtin.command: "etcdctl --endpoints={{ etcd_client_endpoints }} member list"
+      ansible.builtin.command: >
+        etcdctl --endpoints={{ etcd_client_endpoints }}
+        {{ '--cacert=' ~ (etcd_ca_cert | default('/etc/etcd/tls/ca.crt')) ~ ' --cert=' ~ (etcd_client_cert | default('/etc/etcd/tls/client.crt')) ~ ' --key=' ~ (etcd_client_key | default('/etc/etcd/tls/client.key')) if (etcd_tls | default(false) | bool) else '' }}
+        member list
       environment:
         ETCDCTL_API: "3"
       register: member_list
@@ -222,7 +270,10 @@
       run_once: true
 
     - name: Check cluster health
-      ansible.builtin.command: "etcdctl --endpoints={{ etcd_client_endpoints }} endpoint health"
+      ansible.builtin.command: >
+        etcdctl --endpoints={{ etcd_client_endpoints }}
+        {{ '--cacert=' ~ (etcd_ca_cert | default('/etc/etcd/tls/ca.crt')) ~ ' --cert=' ~ (etcd_client_cert | default('/etc/etcd/tls/client.crt')) ~ ' --key=' ~ (etcd_client_key | default('/etc/etcd/tls/client.key')) if (etcd_tls | default(false) | bool) else '' }}
+        endpoint health --cluster
       environment:
         ETCDCTL_API: "3"
       register: cluster_health

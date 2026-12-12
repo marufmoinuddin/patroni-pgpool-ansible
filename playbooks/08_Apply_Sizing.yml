@@ -1,0 +1,24 @@
+---
+# =============================================================================
+# Apply hardware-derived PostgreSQL and OS sizing (Telco-Grade Patroni
+# Cluster Improvement Plan, Phase 4 / section 6).
+#
+# Runs the pg_sizing role on the DB nodes AFTER Patroni is installed:
+#   * computes every value from Ansible CPU/RAM/WAL-volume facts
+#   * refuses unsafe results (mixed hardware, pools > max_connections,
+#     memory > 80% RAM) instead of writing a risky config
+#   * applies kernel settings (hugepages, dirty writeback, swappiness)
+#   * pushes the cluster-wide PostgreSQL parameters to the Patroni DCS
+#
+# Re-run after any CPU/RAM change; a nightly `--check --diff` run shows drift
+# between the hardware and the configuration. Restart-pending parameters are
+# applied one node at a time afterwards (see the role header comment).
+# =============================================================================
+- name: Apply hardware-derived PostgreSQL and OS sizing
+  hosts: pg_nodes
+  become: true
+  gather_facts: true
+  vars_files:
+    - ../variables.yaml
+  roles:
+    - pg_sizing

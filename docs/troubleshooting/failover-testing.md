@@ -100,7 +100,7 @@ a pure-polling design is bounded by polling cadence plus detection time.
 
 **Fix (implemented 2026-08-12, PR #6 — `fix/switchover-detection`):**
 a Patroni `on_role_change` callback (`/usr/local/sbin/pgpool_role_signal.sh`,
-deployed by `03_Configure_Patroni.yml` on fresh installs / `Optional_Configure_Switchover_Signal.yml` to retrofit) that, on promotion, confirms
+deployed by `playbooks/03_Configure_Patroni.yml` on fresh installs / `playbooks/Optional_Configure_Switchover_Signal.yml` to retrofit) that, on promotion, confirms
 via `patronictl` that this node is the Patroni Leader and immediately runs
 `pcp_promote_node` for its backend id on **all** pgpool nodes (including the
 VIP-holding watchdog leader). Plus `sr_check_period` tightened 10 → 3 as a
@@ -131,17 +131,17 @@ kill → observe → recover → verify cycles. See
 
 ```bash
 # From your workstation (NOT the db nodes), in the repo checkout:
-bash tests/failover_test_harness.sh --targets db1 --action vm-destroy --allow-leader   # dry-run first
-bash tests/failover_test_harness.sh --targets db1 --action vm-destroy --allow-leader --execute   # power-loss kill
+bash tests/scripts/failover_test_harness.sh --targets db1 --action vm-destroy --allow-leader   # dry-run first
+bash tests/scripts/failover_test_harness.sh --targets db1 --action vm-destroy --allow-leader --execute   # power-loss kill
 
 # Meanwhile, on the hypervisor/VPS:
-bash tests/step4_observer.sh ~/deploy/artifacts/run1_iter1 720 2 192.168.122.152   # split-brain observer
+bash tests/scripts/step4_observer.sh ~/deploy/artifacts/run1_iter1 720 2 192.168.122.152   # split-brain observer
 
 # On a surviving node, keep a write workload running THROUGH outage + recovery:
-bash tests/txn_workload.sh run1_iter1 2400 /var/lib/pgpool-artifacts/run1_iter1
+bash tests/scripts/txn_workload.sh run1_iter1 2400 /var/lib/pgpool-artifacts/run1_iter1
 
 # After the kill: recover the node, wait for rejoin, then verify durability
-bash tests/failover_test_harness.sh --targets db1 --action vm-start --execute
+bash tests/scripts/failover_test_harness.sh --targets db1 --action vm-start --execute
 #   comm -23 confirmed.ids table.ids  → must be EMPTY (zero lost commits)
 ```
 
@@ -168,5 +168,5 @@ bash tests/failover_test_harness.sh --targets db1 --action vm-start --execute
 | Document | Purpose |
 |----------|---------|
 | [`failover-test-report.md`](../solutions/failover-test-report.md) | Actual validation results: 5/5 iterations PASS, per-iteration timelines, durability + split-brain evidence, architectural limitations |
-| [`charts/`](../charts/) | AntV G2 v5 visualizations of the Step 6 results (failover performance, rejoin vs budget, durability) |
+| [`assets/charts/`](../assets/charts/) | AntV G2 v5 visualizations of the Step 6 results (failover performance, rejoin vs budget, durability) |
 | [`../../tests/`](../../tests/) | The automated harness: `failover_test_harness.sh`, `step4_observer.sh`, `txn_workload.sh`, `step3_setup.sh` |

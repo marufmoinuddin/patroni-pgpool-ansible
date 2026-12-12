@@ -18,13 +18,17 @@
   become: true
   gather_facts: true
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
   vars:
     dcs_namespace: "{{ dcs_namespace | default(patroni_namespace) }}"
     scope: "{{ patroni_scope }}"
     etcd_member_hosts: "{{ groups[etcd_group] if (etcd_group is defined and etcd_group | length > 0) else groups['pg_nodes'] }}"
-    etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', 'http://\\1:2379') | join(',') }}"
+    etcd_client_endpoints: "{{ etcd_member_hosts | map('extract', hostvars, ['ansible_host']) | map('regex_replace', '^(.*)$', ('https' if (etcd_tls | default(false) | bool) else 'http') ~ '://\\1:2379') | join(',') }}"
+    # etcdctl client-cert flags for the health monitor when etcd_tls is on
+    etcdctl_tls_args: "{{ '--cacert=' ~ (etcd_ca_cert | default('/etc/etcd/tls/ca.crt')) ~ ' --cert=' ~ (etcd_client_cert | default('/etc/etcd/tls/client.crt')) ~ ' --key=' ~ (etcd_client_key | default('/etc/etcd/tls/client.key')) if (etcd_tls | default(false) | bool) else '' }}"
     pgpool_conf_dir: "{{ '/etc/pgpool2' if ansible_os_family == 'Debian' else '/etc/pgpool-II' }}"
+    pgpool_log_dir: "{{ '/var/log/pgpool2' if ansible_os_family == 'Debian' else '/var/log/pgpool' }}"
+    data_dir: "{{ '/postgres/data/' ~ pg_version ~ '/' ~ patroni_scope if ansible_os_family == 'Debian' else '/var/lib/pgsql/' ~ pg_version ~ '/data/' ~ patroni_scope }}"
 
   tasks:
     - name: Ensure log directory exists
@@ -32,6 +36,34 @@
         path: /var/log/patroni
         state: directory
         mode: '0755'
+
+    # ================================================================
+    # AUDIT E.53: the self-heal / health-monitor / pgpool callback logs
+    # append forever with no rotation. Rotate them weekly, keep 8 weeks.
+    # ================================================================
+    - name: Deploy log rotation for Patroni and pgpool callback logs
+      ansible.builtin.copy:
+        dest: /etc/logrotate.d/patroni-pgpool
+        mode: '0644'
+        content: |
+          /var/log/patroni/*.log {
+              weekly
+              rotate 8
+              missingok
+              notifempty
+              compress
+              delaycompress
+              copytruncate
+          }
+          {{ pgpool_log_dir | default('/var/log/pgpool') }}/*.log {
+              weekly
+              rotate 8
+              missingok
+              notifempty
+              compress
+              delaycompress
+              copytruncate
+          }
 
     # ================================================================
     # 1. PATRONI SELF-HEAL
@@ -149,7 +181,16 @@
           # =============================================================================
           SCOPE="{{ scope }}"
           PATRONI_CFG="/etc/patroni/patroni.yml"
+          DATA_DIR="{{ data_dir }}"
+          # AUDIT E.56 alert thresholds (override in variables.yaml)
+          MAX_LAG_SEC={{ health_max_lag_sec | default(30) }}
+          MAX_WAL_MB={{ health_max_wal_mb | default(65536) }}
+          DISK_CRITICAL_PCT={{ health_disk_critical_pct | default(90) }}
+          # Patroni REST probe: scheme + auth/TLS args follow the cluster config
+          PATRONI_REST_SCHEME="{{ 'https' if (patroni_restapi_tls | default(false) | bool) else 'http' }}"
+          PATRONI_CURL_ARGS="{{ ('-u ' ~ patroni_admin_username ~ ':' ~ patroni_admin_password ~ ' ') if (patroni_restapi_auth | default(false) | bool) else '' }}{{ ('--cacert ' ~ (patroni_restapi_cafile | default('/etc/patroni/tls/ca.crt'))) if (patroni_restapi_tls | default(false) | bool) else '' }}"
           ETCD_ENDPOINTS="{{ etcd_client_endpoints }}"
+          ETCDCTL_TLS_ARGS="{{ etcdctl_tls_args }}"
           VIP="{{ vip_address }}"
           VIP_IF="{{ vip_interface_override | default(ansible_default_ipv4.interface) }}"
           PCP_PORT={{ pcp_port }}
@@ -185,7 +226,7 @@
           ETCD_HEALTHY=0; ETCD_QUORUM=0; ETCD_UP=0; ETCD_TOTAL=0
           for ep in $(echo "$ETCD_ENDPOINTS" | tr ',' ' '); do
             ETCD_TOTAL=$((ETCD_TOTAL + 1))
-            if ETCDCTL_API=3 etcdctl --endpoints="$ep" endpoint health >/dev/null 2>&1; then
+            if ETCDCTL_API=3 etcdctl $ETCDCTL_TLS_ARGS --endpoints="$ep" endpoint health >/dev/null 2>&1; then
               ETCD_UP=$((ETCD_UP + 1))
             fi
           done
@@ -216,7 +257,7 @@
           if [ "$LEADER_PRESENT" -eq 1 ]; then
             LEADER_HOST=$(echo "$LIST" | jq -r '[.[] | select(.Role == "Leader")][0].Host // ""' 2>/dev/null)
             if [ -n "$LEADER_HOST" ] && [ "$LEADER_HOST" != "null" ]; then
-              LEADER_ROLE=$(curl -s -m 5 "http://${LEADER_HOST}:8008/patroni" 2>/dev/null | jq -r '.role // "unknown"' 2>/dev/null)
+              LEADER_ROLE=$(curl -s -m 5 $PATRONI_CURL_ARGS "${PATRONI_REST_SCHEME}://${LEADER_HOST}:8008/patroni" 2>/dev/null | jq -r '.role // "unknown"' 2>/dev/null)
               # Probe timeout/empty stdin makes the curl|jq pipeline yield "" even
               # though the DCS Leader is present. Treat empty as "unknown" so a
               # hung REST API (Test 2's archive-get hang) is NEVER reported
@@ -308,7 +349,38 @@
             VIP_PRESENT=1
           fi
 
-          log "status: leader=$LEADER_MEMBER leader_writable=$LEADER_WRITABLE etcd=$ETCD_UP/$ETCD_TOTAL wd_quorum=$WD_QUORUM backends=$BACKENDS_UP/$BACKENDS_TOTAL vip=$VIP_PRESENT members=$MEMBERS_TOTAL nonrunning=$MEMBERS_NONRUN"
+          # --- AUDIT E.56: replication lag, WAL accumulation, disk -------------
+          # Previously unmonitored: a crashed replica's slot or a stalled
+          # archive chain could fill the disk until PostgreSQL PANICs with no
+          # alert ever firing.
+          REPLICATION_LAG_SEC=0; DISK_PCT=0; WAL_MB=0
+          # Replication lag (only measurable on the primary)
+          if [ -d "$DATA_DIR" ] && command -v psql >/dev/null 2>&1; then
+            IN_REC=$(su - postgres -c "psql -p 5432 -qAt -c 'SELECT pg_is_in_recovery();'" 2>/dev/null || echo "")
+            if [ "$IN_REC" = "f" ]; then
+              REPLICATION_LAG_SEC=$(su - postgres -c "psql -p 5432 -qAt -c 'SELECT COALESCE(max(EXTRACT(EPOCH FROM replay_lag))::bigint, 0) FROM pg_stat_replication;'" 2>/dev/null || echo 0)
+              [ -z "$REPLICATION_LAG_SEC" ] && REPLICATION_LAG_SEC=0
+              if [ "$REPLICATION_LAG_SEC" -gt "$MAX_LAG_SEC" ]; then
+                CRITICAL=1; log "CRITICAL replication lag ${REPLICATION_LAG_SEC}s exceeds budget ${MAX_LAG_SEC}s"
+              fi
+            fi
+          fi
+          # WAL accumulation (a growing pg_wal means slots or archiving are stuck)
+          if [ -d "$DATA_DIR/pg_wal" ]; then
+            WAL_MB=$(du -sm "$DATA_DIR/pg_wal" 2>/dev/null | awk '{print $1}')
+            [ -z "$WAL_MB" ] && WAL_MB=0
+            if [ "$WAL_MB" -gt "$MAX_WAL_MB" ]; then
+              CRITICAL=1; log "CRITICAL pg_wal at ${WAL_MB}MB (threshold ${MAX_WAL_MB}MB) - check replication slots / archiving"
+            fi
+          fi
+          # Disk utilization of the data filesystem
+          DISK_PCT=$(df -P "$DATA_DIR" 2>/dev/null | awk 'NR==2 {gsub(/%/, "", $5); print $5}')
+          [ -z "$DISK_PCT" ] && DISK_PCT=0
+          if [ "$DISK_PCT" -ge "$DISK_CRITICAL_PCT" ]; then
+            CRITICAL=1; log "CRITICAL data filesystem at ${DISK_PCT}% (threshold ${DISK_CRITICAL_PCT}%)"
+          fi
+
+          log "status: leader=$LEADER_MEMBER leader_writable=$LEADER_WRITABLE etcd=$ETCD_UP/$ETCD_TOTAL wd_quorum=$WD_QUORUM backends=$BACKENDS_UP/$BACKENDS_TOTAL vip=$VIP_PRESENT members=$MEMBERS_TOTAL nonrunning=$MEMBERS_NONRUN lag_sec=$REPLICATION_LAG_SEC wal_mb=$WAL_MB disk_pct=$DISK_PCT"
           if [ "$CRITICAL" -eq 1 ]; then
             log "RESULT CRITICAL"
           else
@@ -331,6 +403,9 @@
           patroni_leader_read_only_events_total $READ_ONLY_EVENTS_TOTAL
           patroni_leader_lost_events_total $LEADER_LOST_TOTAL
           patroni_etcd_quorum_loss_total $ETCD_QUORUM_LOSS_TOTAL
+          patroni_replication_lag_seconds $REPLICATION_LAG_SEC
+          patroni_pg_wal_mb $WAL_MB
+          patroni_data_disk_used_percent $DISK_PCT
           "
           for dir in $TEXTFILE_DIRS; do
             [ -z "$dir" ] && continue
@@ -341,7 +416,7 @@
 
           # --- alert hook -----------------------------------------------------------
           if [ "$CRITICAL" -eq 1 ] && [ -n "$ALERT_CMD" ]; then
-            $ALERT_CMD "CLUSTER CRITICAL: etcd_quorum=$ETCD_QUORUM leader=$LEADER_MEMBER leader_writable=$LEADER_WRITABLE wd_quorum=$WD_QUORUM backends=$BACKENDS_UP/$BACKENDS_TOTAL"
+            $ALERT_CMD "CLUSTER CRITICAL: etcd_quorum=$ETCD_QUORUM leader=$LEADER_MEMBER leader_writable=$LEADER_WRITABLE wd_quorum=$WD_QUORUM backends=$BACKENDS_UP/$BACKENDS_TOTAL lag_sec=$REPLICATION_LAG_SEC wal_mb=$WAL_MB disk_pct=$DISK_PCT"
           fi
 
           exit "$CRITICAL"

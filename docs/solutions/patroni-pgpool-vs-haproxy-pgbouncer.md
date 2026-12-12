@@ -190,8 +190,8 @@ floating VIP (via its built-in **watchdog**). One process, one config, one VIP.
    + Keepalived.
 
 2. **Built-in VIP (watchdog).** No separate Keepalived. The watchdog elects a leader
-   and floats the VIP with quorum + `wd_quorum_exit` split-brain protection (already
-   hardened in this repo).
+   and floats the VIP with quorum-gated split-brain protection (a leader that loses
+   quorum resigns the delegate_ip).
 
 3. **SQL-aware read/write splitting.** pgpool can route `SELECT` to replicas and
    writes to the primary, blacklist functions (`nextval`, `setval`, ...), and handle

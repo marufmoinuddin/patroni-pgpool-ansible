@@ -16,7 +16,7 @@ To use dedicated witnesses: add an `[etcd_nodes]` group (odd member count) to `h
 
 ## Fencing: softdog Watchdog (split-brain protection)
 
-`03_Configure_Patroni.yml` loads the kernel **softdog** module and configures Patroni's watchdog (`mode: automatic`, `/dev/watchdog`). If a primary is partitioned and loses DCS quorum, Patroni stops feeding the watchdog → the kernel **reboots the host** instead of letting a stale primary accept writes. Hardware watchdog `i6300ESB` is also supported for stronger guarantees. Disable with `patroni_watchdog: false` (e.g. on hardware with an external BMC).
+`playbooks/03_Configure_Patroni.yml` loads the kernel **softdog** module and configures Patroni's watchdog (`mode: automatic`, `/dev/watchdog`). If a primary is partitioned and loses DCS quorum, Patroni stops feeding the watchdog → the kernel **reboots the host** instead of letting a stale primary accept writes. Hardware watchdog `i6300ESB` is also supported for stronger guarantees. Disable with `patroni_watchdog: false` (e.g. on hardware with an external BMC).
 
 ## Boot Ordering & Restart Policy
 
@@ -30,11 +30,11 @@ To use dedicated witnesses: add an `[etcd_nodes]` group (odd member count) to `h
 ## pgpool Watchdog Hardening
 
 - `heartbeat_port` (default `9694`) is now defined everywhere — it **must differ** from `wd_port` (`9000`) or watchdog heartbeats collide.
-- `wd_quorum_exit = on` (default): a pgpool instance that loses watchdog quorum **exits** instead of serving the VIP alone → no split-brain VIP.
+- ~~`wd_quorum_exit = on`~~ **removed (audit H3):** the parameter does not exist in pgpool-II 4.7 — it was silently ignored. Split-brain VIP protection comes from the watchdog quorum itself: a leader that loses quorum **resigns the delegate_ip** instead of serving the VIP alone.
 - `wd_authkey` is configurable via `watchdog_authkey` (identical on all nodes).
 - Duplicate config keys were removed from `pgpool.conf` (last-wins behaviour was a silent trap).
 
-## Self-Healing (06_Configure_Cluster_Health.yml)
+## Self-Healing (playbooks/06_Configure_Cluster_Health.yml)
 
 | Timer | Interval | What it does |
 |-------|----------|--------------|
@@ -48,9 +48,9 @@ Durable event log (Test 4 instrumentation): every leader election/change, leader
 
 Set `health_alert_command` (e.g. a webhook curl) in `variables.yaml` to get paged *before* an outage becomes permanent.
 
-## Active Switchover Notification (Optional_Configure_Switchover_Signal.yml)
+## Active Switchover Notification (playbooks/Optional_Configure_Switchover_Signal.yml)
 
-Patroni's `on_role_change` callback (`files/pgpool_role_signal.sh`) eliminates the ~4-minute polling gap on clean switchover. The callback is **baked into `03_Configure_Patroni.yml` for fresh installs**; the Optional playbook retrofits it onto an existing cluster.
+Patroni's `on_role_change` callback (`files/pgpool_role_signal.sh`) eliminates the ~4-minute polling gap on clean switchover. The callback is **baked into `playbooks/03_Configure_Patroni.yml` for fresh installs**; the Optional playbook retrofits it onto an existing cluster.
 
 1. **Trigger:** Patroni invokes callback on promotion to primary
 2. **Authority check:** Confirms via `patronictl list -f json` that THIS node holds the DCS leader lease (etcd is the single source of truth — blocks old primary during any split-brain window)
@@ -58,7 +58,7 @@ Patroni's `on_role_change` callback (`files/pgpool_role_signal.sh`) eliminates t
 4. **Notification:** Runs `pcp_promote_node` on ALL pgpool nodes (including the VIP-holding watchdog leader, since `pcp_listen_addresses='*'`)
 5. **Pre-flight:** If pgpool marks this node down but backend is up, runs `pcp_attach_node` first (idempotent)
 
-Also reduced `sr_check_period` from 10s → 3s in `04_Configure_Pgpool.yml` as a safety net (bounds the residual window; overhead: 1 trivial query/backend/3s — negligible).
+Also reduced `sr_check_period` from 10s → 3s in `playbooks/04_Configure_Pgpool.yml` as a safety net (bounds the residual window; overhead: 1 trivial query/backend/3s — negligible).
 
 ## What About "All Hosts Down"?
 

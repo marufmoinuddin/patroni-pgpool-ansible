@@ -1,0 +1,52 @@
+# Tests
+
+Everything in this directory runs WITHOUT a live cluster unless stated
+otherwise. The recorded evidence from the 2026-08-12 lab campaign lives in
+[results/](results/).
+
+## Sizing self-test (CI-blocking, no cluster needed)
+
+```bash
+ansible-playbook -i tests/sizing_test_inventory/hosts.yml tests/sizing_selftest.yml
+```
+
+Feeds three fake hardware profiles (4c/8GB, 16c/64GB, 64c/512GB) through the
+sizing formulas in `group_vars/all/sizing.yml`, asserts every computed value,
+the guard rails, the rendered Patroni parameters, and the access-layer
+reconciliation (pgpool demand vs PostgreSQL max_connections). Runs entirely on
+local "hosts" with static facts - part of the CI workflow.
+
+## Failover measurement tooling (needs a live cluster)
+
+Run these from a separate host during every failover test:
+
+| Script | Purpose |
+|--------|---------|
+| `scripts/canary_writer.sh` | Inserts a canary row continuously; logs every acknowledged commit with a timestamp |
+| `scripts/canary_analyze.sh` | Compares the canary log against the table: lost acknowledged commits (RPO evidence) and the max client-visible write gap (RTO evidence) |
+| `scripts/splitbrain_probe.sh` | Connects directly to every DB node once per second; flags any moment with more than one writable node |
+
+One-time setup for the canary (against the write endpoint):
+
+```sql
+CREATE ROLE canary LOGIN PASSWORD '...';
+CREATE DATABASE canary OWNER canary;
+CREATE TABLE canary (id bigint PRIMARY KEY, ts timestamptz DEFAULT now());
+```
+
+## Workload and fault-injection harness (needs a live cluster)
+
+| Script | Purpose |
+|--------|---------|
+| `scripts/failover_test_harness.sh` | Controlled failover driver (stop/kill/restart/VM actions, dry-run by default) |
+| `scripts/txn_workload.sh` | Client-confirmed write workload for failover validation |
+| `scripts/step3_setup.sh` | Transaction-tracking setup + pre-failure baseline |
+| `scripts/step4_observer.sh` | Split-brain + routing observer for failover iterations |
+| `scripts/app_simulator.py` | Realistic customer-facing purchase application |
+| `scripts/bulk_failover_test.py` | Repeated failover iterations with result capture |
+
+## Recorded results
+
+`results/<date>-<campaign>/` holds the evidence from lab campaigns
+(deploy recaps, per-test reports, data-integrity checks). These files are
+committed on purpose - they are the repository's validation record.

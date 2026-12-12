@@ -4,7 +4,7 @@
   become: true
   gather_facts: true
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
   vars:
     scope: "{{ patroni_scope }}"
     pgversion: "{{ pg_version }}"
@@ -57,21 +57,24 @@
         state: present
       loop: "{{ pg_nodes }}"
 
-    # Purge existing pgBackRest installation
-    - name: Purge existing pgBackRest installation
+    # AUDIT C4: the purge is DESTRUCTIVE and only runs on an explicit
+    # fresh_install. The backup repository (/postgres/pgbackup) is NEVER
+    # deleted by automation - destroying backups must stay a human decision.
+    - name: Purge existing pgBackRest installation (only on explicit fresh_install)
       package:
         name: percona-pgbackrest
         state: absent
+      when: fresh_install | default(false) | bool
       ignore_errors: true
 
-    - name: Remove existing pgBackRest related dirs and files
+    - name: Remove existing pgBackRest config (only on explicit fresh_install)
       file:
         path: "{{ item }}"
         state: absent
       loop:
         - /etc/pgbackrest.conf
         - /etc/systemd/system/pgbackrest.service
-        - /postgres/pgbackup
+      when: fresh_install | default(false) | bool
 
     # Install pgBackRest
     - name: Install pgBackRest (Debian/Ubuntu)
@@ -113,7 +116,7 @@
         state: present
       when: ansible_os_family == "RedHat"
 
-    # Create repository directory
+    # Create pgBackRest repository directory
     - name: Create pgBackRest repository directory
       file:
         path: "{{ repo_path }}"
@@ -121,6 +124,79 @@
         mode: '0750'
         owner: postgres
         group: postgres
+
+    # Telco-grade Phase 6: async archiving keeps WAL pushes off the commit
+    # path. The spool is also where archive-get queues on the repo side.
+    - name: Create pgBackRest async-archiving spool directory
+      file:
+        path: "{{ pgbackrest_spool_path | default('/var/spool/pgbackrest') }}"
+        state: directory
+        mode: '0750'
+        owner: postgres
+        group: postgres
+
+    # Create pgBackRest configuration file
+    - name: Create pgBackRest configuration file
+      copy:
+        dest: /etc/pgbackrest.conf
+        content: |
+          [global]
+
+          # Repository configuration
+          repo1-path={{ repo_path }}
+          # Telco-grade Phase 6: 2+ fulls retained (was 1) so a bad full never
+          # leaves you without a restore point.
+          repo1-retention-full={{ pgbackrest_retention_full | default(2) }}
+          repo1-retention-diff={{ pgbackrest_retention_diff | default(7) }}
+          repo1-retention-archive-type=full
+          {% if pgbackrest_cipher_type | default('') | length > 0 %}
+          # Encryption at rest (key material comes from Vault - never commit it)
+          repo1-cipher-type={{ pgbackrest_cipher_type }}
+          repo1-cipher-pass={{ pgbackrest_cipher_pass }}
+          {% endif %}
+          {% if pgbackrest_repo2_enabled | default(false) | bool %}
+          # Offsite S3-compatible repository (Telco-grade Phase 6)
+          repo2-type=s3
+          repo2-s3-endpoint={{ pgbackrest_repo2_s3_endpoint }}
+          repo2-s3-bucket={{ pgbackrest_repo2_s3_bucket }}
+          repo2-s3-region={{ pgbackrest_repo2_s3_region | default('us-east-1') }}
+          repo2-retention-full={{ pgbackrest_repo2_retention_full | default(4) }}
+          {% if pgbackrest_cipher_type | default('') | length > 0 %}
+          repo2-cipher-type={{ pgbackrest_cipher_type }}
+          repo2-cipher-pass={{ pgbackrest_cipher_pass }}
+          {% endif %}
+          {% endif %}
+
+          # Server options
+          process-max={{ sz_pgbr_process_max | default(8) }}
+          log-level-console=info
+          log-level-file=info
+          start-fast=y
+          delta=y
+          backup-standby=y
+          # Bound protocol reads so a hung client session fails fast.
+          protocol-timeout=30
+          {% if pgbackrest_archive_async | default(true) | bool %}
+          # Async archiving: WAL pushes stay off the database commit path.
+          # WARNING: once archive-push-queue-max is hit pgBackRest DROPS WAL,
+          # which opens a PITR gap - alert on the queue size well before.
+          archive-async=y
+          spool-path={{ pgbackrest_spool_path | default('/var/spool/pgbackrest') }}
+          archive-push-queue-max={{ pgbackrest_archive_push_queue_max | default('200GB') }}
+          {% endif %}
+
+          [{{ stanza_name }}]
+          {% for node in pg_nodes %}
+          pg{{ loop.index }}-host={{ node.fqdn }}
+          pg{{ loop.index }}-host-user=postgres
+          pg{{ loop.index }}-port=5432
+          pg{{ loop.index }}-path={{ data_dir }}
+          pg{{ loop.index }}-socket-path=/var/run/postgresql
+          {% endfor %}
+        owner: postgres
+        group: postgres
+        mode: '0640'
+      no_log: "{{ (pgbackrest_cipher_pass | default('')) | length > 0 }}"
 
     # Set up SSH key-based authentication
     - name: Create SSH directory for postgres user
@@ -154,39 +230,9 @@
       register: pgbackrest_pubkey
       changed_when: false
 
-    # Create pgBackRest configuration file
-    - name: Create pgBackRest configuration file
-      copy:
-        dest: /etc/pgbackrest.conf
-        content: |
-          [global]
-          
-          # Repository configuration
-          repo1-path={{ repo_path }}
-          repo1-retention-archive-type=full
-          repo1-retention-full=1
-          
-          # Server options
-          process-max=12
-          log-level-console=info
-          log-level-file=info
-          start-fast=y
-          delta=y
-          backup-standby=y
-          # Bound protocol reads so a hung client session fails fast.
-          protocol-timeout=30
-          
-          [{{ stanza_name }}]
-          {% for node in pg_nodes %}
-          pg{{ loop.index }}-host={{ node.fqdn }}
-          pg{{ loop.index }}-host-user=postgres
-          pg{{ loop.index }}-port=5432
-          pg{{ loop.index }}-path={{ data_dir }}
-          pg{{ loop.index }}-socket-path=/var/run/postgresql
-          {% endfor %}
-        owner: postgres
-        group: postgres
-        mode: '0640'
+    # (The pgBackRest configuration file is created earlier in this play, right
+    # after the repository and spool directories, so the async-archiving spool
+    # exists before the config references it.)
 
     # The pgBackRest server TLS daemon is NOT used by this stack: archiving is SSH-based
     # (repo1-host on pg nodes, pg1-host..pgN-host on the backrest node). No unit file is
@@ -230,7 +276,7 @@
   hosts: pg_nodes
   become: true
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
   vars:
     scope: "{{ patroni_scope }}"
     pgversion: "{{ pg_version }}"
@@ -272,21 +318,24 @@
         state: present
       loop: "{{ groups['pg_nodes'] }}"
 
-    # Purge existing pgBackRest installation
-    - name: Purge existing pgBackRest installation
+    # AUDIT C4: the purge is DESTRUCTIVE and only runs on an explicit
+    # fresh_install. The backup repository (/postgres/pgbackup) is NEVER
+    # deleted by automation - destroying backups must stay a human decision.
+    - name: Purge existing pgBackRest installation (only on explicit fresh_install)
       package:
         name: percona-pgbackrest
         state: absent
+      when: fresh_install | default(false) | bool
       ignore_errors: true
 
-    - name: Remove existing pgBackRest related dirs and files
+    - name: Remove existing pgBackRest config (only on explicit fresh_install)
       file:
         path: "{{ item }}"
         state: absent
       loop:
         - /etc/pgbackrest.conf
         - /etc/systemd/system/pgbackrest.service
-        - /postgres/pgbackup
+      when: fresh_install | default(false) | bool
 
     # Install pgBackRest
     - name: Install pgBackRest (Debian/Ubuntu)
@@ -357,6 +406,15 @@
         line: "{{ pgbackrest_pubkey.stdout }}"
         state: present
 
+    # Telco-grade Phase 6: async archiving spool on the archive-push side.
+    - name: Create pgBackRest async-archiving spool directory
+      file:
+        path: "{{ pgbackrest_spool_path | default('/var/spool/pgbackrest') }}"
+        state: directory
+        mode: '0750'
+        owner: postgres
+        group: postgres
+
     # Create pgBackRest configuration
     - name: Create pgBackRest configuration file
       copy:
@@ -365,20 +423,34 @@
           [global]
           repo1-host={{ groups['pg_backrest'][0] }}
           repo1-host-user=postgres
-          
+          {% if pgbackrest_cipher_type | default('') | length > 0 %}
+          # Encryption at rest (key material comes from Vault - never commit it)
+          repo1-cipher-type={{ pgbackrest_cipher_type }}
+          repo1-cipher-pass={{ pgbackrest_cipher_pass }}
+          {% endif %}
+
           # General options
-          process-max=16
+          process-max={{ sz_pgbr_process_max | default(8) }}
           log-level-console=info
           log-level-file=debug
           # Bound protocol reads so a hung/half-dead SSH session fails fast
           # instead of blocking restore_command (and promotion) for ~31min.
           protocol-timeout=30
-          
+          {% if pgbackrest_archive_async | default(true) | bool %}
+          # Telco-grade Phase 6: async archiving - WAL pushes stay off the
+          # database commit path. WARNING: once archive-push-queue-max is hit
+          # pgBackRest DROPS WAL (PITR gap) - alert on the queue size early.
+          archive-async=y
+          spool-path={{ pgbackrest_spool_path | default('/var/spool/pgbackrest') }}
+          archive-push-queue-max={{ pgbackrest_archive_push_queue_max | default('200GB') }}
+          {% endif %}
+
           [{{ scope }}]
           pg1-path={{ data_dir }}
         owner: postgres
         group: postgres
         mode: '0640'
+      no_log: "{{ (pgbackrest_cipher_pass | default('')) | length > 0 }}"
 
     # The pgBackRest server TLS daemon is NOT used by this stack: archiving is SSH-based
     # (repo1-host on pg nodes, pg1-host..pgN-host on the backrest node). No unit file is
@@ -436,7 +508,7 @@
   hosts: pg_nodes[0]
   become: true
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
   vars:
     scope: "{{ patroni_scope }}"
     pgversion: "{{ pg_version }}"
@@ -444,28 +516,37 @@
     data_dir: "{{ '/postgres/data/' ~ pgversion ~ '/' ~ scope if ansible_os_family == 'Debian' else '/var/lib/pgsql/' ~ pgversion ~ '/data/' ~ scope }}"
 
   tasks:
-    # Aligned with 03_Configure_Patroni.yml, which ships archive_mode: "off" as
+    # Aligned with playbooks/03_Configure_Patroni.yml, which ships archive_mode: "off" as
     # the no-pgBackRest default. Running this play re-enables archiving and swaps
     # the commands for pgbackrest archive-push/archive-get (archive_command under
     # postgresql.parameters, restore_command under postgresql.recovery_conf).
+    # AUDIT M2: these used ignore_errors, so a failed archive enablement
+    # (no archiving, no error surfaced) or a failed restart passed silently.
     - name: Update Patroni configuration for pgBackRest archiving
       command: >
-        patronictl -c {{ patroni_config_file }} edit-config 
+        patronictl -c {{ patroni_config_file }} edit-config
         -s postgresql.parameters.archive_mode=on
         -s postgresql.parameters.archive_command="pgbackrest --stanza={{ scope }} archive-push {{ data_dir }}/pg_wal/%f"
         -s postgresql.recovery_conf.restore_command="timeout 60 pgbackrest --config=/etc/pgbackrest.conf --stanza={{ scope }} archive-get %f %p"
         --force
-      ignore_errors: yes
 
     - name: Restart Patroni service to apply changes
       command: patronictl -c {{ patroni_config_file }} restart {{ scope }} --force
-      ignore_errors: yes
+
+    - name: Verify archiving is enabled after the restart
+      ansible.builtin.shell: |
+        su - postgres -c "psql -p 5432 -qAt -c 'SHOW archive_mode; SHOW archive_command;'" 2>/dev/null || true
+      register: archive_check
+      changed_when: false
+      until: "'on' in archive_check.stdout and 'pgbackrest' in archive_check.stdout"
+      retries: 6
+      delay: 10
 
 - name: Set up SSH Authentication Between PostgreSQL Nodes and pgBackRest Server
   hosts: pg_nodes
   become: true
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
   vars:
     ssh_dir: "{{ '/var/lib/postgresql/.ssh' if ansible_os_family == 'Debian' else '/var/lib/pgsql/.ssh' }}"
   tasks:
@@ -553,7 +634,7 @@
   hosts: pg_backrest
   become: true
   vars_files:
-    - variables.yaml
+    - ../variables.yaml
   vars:
     scope: "{{ patroni_scope }}"
     ssh_dir: "{{ '/var/lib/postgresql/.ssh' if ansible_os_family == 'Debian' else '/var/lib/pgsql/.ssh' }}"
@@ -614,6 +695,14 @@
       ignore_errors: yes
       timeout: 300
 
+    # Telco-grade Phase 6: verify the archive chain end to end after every
+    # configuration change (checks that WAL in the repo is complete).
+    - name: Check pgBackRest stanza and archive chain
+      command: sudo -iu postgres pgbackrest --stanza={{ scope }} check
+      changed_when: false
+      ignore_errors: yes
+      timeout: 300
+
     - name: Print message for stanza creation
       debug:
         msg: "You need to create the pgBackRest stanza manually by running: sudo -iu postgres pgbackrest --stanza={{ scope }} stanza-create"
@@ -625,3 +714,88 @@
     - name: Print message for backup info
       debug:
         msg: "After the backup is complete, check the backup status manually by running: sudo -iu postgres pgbackrest --stanza={{ scope }} info"
+
+    # ============================================================
+    # AUDIT H10: backups were one-shot with ignore_errors and no
+    # schedule - a corrupted sole full backup meant no restore point.
+    # Deploy systemd timers: weekly full, daily differential, weekly
+    # archive-chain check. Persistent=true catches up after downtime.
+    # ============================================================
+    - name: Deploy pgBackRest backup service units
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item }}"
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=pgBackRest {{ item.split('-')[1] | capitalize }} backup ({{ scope }})
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=oneshot
+          User=postgres
+          ExecStart=/usr/bin/pgbackrest --stanza={{ scope }} --type={{ 'full' if 'full' in item else 'diff' }} backup
+          Nice=10
+          IOSchedulingClass=best-effort
+          IOSchedulingPriority=7
+      loop:
+        - pgbackrest-full.service
+        - pgbackrest-diff.service
+
+    - name: Deploy pgBackRest backup timers
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Schedule pgBackRest {{ item.type }} backups ({{ scope }})
+
+          [Timer]
+          OnCalendar={{ item.calendar }}
+          Persistent=true
+          RandomizedDelaySec=600
+
+          [Install]
+          WantedBy=timers.target
+      loop:
+        - { name: pgbackrest-full.timer, type: full, calendar: "{{ pgbackrest_full_backup_calendar | default('Sun *-*-* 02:00:00') }}" }
+        - { name: pgbackrest-diff.timer, type: diff, calendar: "{{ pgbackrest_diff_backup_calendar | default('*-*-* 02:30:00') }}" }
+
+    - name: Deploy the weekly pgBackRest archive-chain check timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pgbackrest-check.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=pgBackRest archive-chain check ({{ scope }})
+
+          [Service]
+          Type=oneshot
+          User=postgres
+          ExecStart=/usr/bin/pgbackrest --stanza={{ scope }} check
+
+    - name: Deploy the pgBackRest check timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pgbackrest-check.timer
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Schedule the pgBackRest archive-chain check
+
+          [Timer]
+          OnCalendar={{ pgbackrest_check_calendar | default('Mon *-*-* 03:00:00') }}
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: Enable and start the pgBackRest timers
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: yes
+        state: started
+        daemon_reload: yes
+      loop:
+        - pgbackrest-full.timer
+        - pgbackrest-diff.timer
+        - pgbackrest-check.timer

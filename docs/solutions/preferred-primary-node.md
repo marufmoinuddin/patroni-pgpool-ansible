@@ -119,7 +119,7 @@ maintenance or to "return home" after a failover.
 
 ### 4.1 The current state
 
-In `03_Configure_Patroni.yml`, every node currently gets identical tags:
+In `playbooks/03_Configure_Patroni.yml`, every node currently gets identical tags:
 
 ```yaml
 tags:
@@ -133,7 +133,7 @@ There is **no `failover_priority`** set today, so all three nodes are equally
 preferred. To make `db1` the preferred primary, add a `failover_priority` that is
 **highest on db1** and lower on db2/db3.
 
-### 4.2 Recommended change to `03_Configure_Patroni.yml`
+### 4.2 Recommended change to `playbooks/03_Configure_Patroni.yml`
 
 The playbook already computes `node_index` (1-based position in `[pg_nodes]`) and
 `is_primary` (true for the first node). You can derive a priority from it. For
@@ -169,7 +169,7 @@ failover_priority_map:
   patroni-3: 0
 ```
 
-Then in `03_Configure_Patroni.yml`:
+Then in `playbooks/03_Configure_Patroni.yml`:
 
 ```yaml
 tags:
@@ -243,4 +243,4 @@ automatically follows — the VIP keeps serving, and the app sees no change.
 | Manual alternative? | `patronictl switchover` to force leadership back |
 | Does pgpool need changes? | No — it follows Patroni automatically |
 | Is it a hard guarantee? | No — preference only; honored when the node is healthy and in sync |
-| Where to configure in this repo? | `03_Configure_Patroni.yml` → `tags.failover_priority` (or via `patronictl edit-config`) |
+| Where to configure in this repo? | `playbooks/03_Configure_Patroni.yml` → `tags.failover_priority` (or via `patronictl edit-config`) |
