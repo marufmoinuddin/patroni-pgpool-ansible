@@ -2,6 +2,10 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue) ![Tested: PostgreSQL 16 and 18](https://img.shields.io/badge/tested-PostgreSQL%2016%20%7C%2018-336791) ![Tested OS: CentOS Stream 9](https://img.shields.io/badge/tested%20OS-CentOS%20Stream%209-262577) ![Deploy: Ansible](https://img.shields.io/badge/deploy-Ansible-EE0000)
 
+![Overview: clients, pgpool-II, three Patroni + PostgreSQL nodes with etcd, the pgBackRest repository and Ansible](docs/concepts/architecture-overview.png)
+
+*Simplified overview:* pgpool-II runs on all three database nodes (watchdog, one VIP), and replication flows from the current Patroni leader to both standbys. The text diagram is under [Architecture at a Glance](#architecture-at-a-glance).
+
 > An Ansible-driven PostgreSQL HA reference implementation, built around automated failover, quorum-synchronous replication, connection pooling, backup recovery and failure-injection testing. It can also be deployed by hand.
 
 ## Abstract
@@ -85,10 +89,6 @@ See the full [Quick Start guide](docs/getting-started/quick-start.md) for prereq
 
 ## Architecture at a Glance
 
-![Overview: clients, pgpool-II, three Patroni + PostgreSQL nodes with etcd, the pgBackRest repository and Ansible](docs/concepts/architecture-overview.png)
-
-*Simplified overview:* pgpool-II runs on all three database nodes (watchdog, one VIP), and replication flows from the current Patroni leader to both standbys. The detailed diagram is below.
-
 ```
 App → pgpool-II VIP 192.168.122.200:9999 (watchdog cluster, 3 nodes)
         ↓
@@ -99,8 +99,6 @@ App → pgpool-II VIP 192.168.122.200:9999 (watchdog cluster, 3 nodes)
 
 Backup node (.153): pgBackRest (optional PMM Server Docker container)
 ```
-
-![Architecture diagram](docs/concepts/architecture.svg)
 
 **Patroni owns the data plane** — which node is primary, replication, failover, slots, config.
 **pgpool-II owns the access plane** — where clients connect, connection pooling, query routing, VIP.

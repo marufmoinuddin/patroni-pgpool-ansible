@@ -12,9 +12,7 @@
 
 ### Detailed diagram
 
-![Architecture: applications, the pgpool-II watchdog cluster with the VIP, PostgreSQL with Patroni, etcd, and the pgBackRest node](architecture.svg)
-
-The same picture as text (the Patroni-to-pgpool callback is drawn in the image only):
+The detailed diagram as text (the Patroni-to-pgpool role signal is described under "Two Watchdogs, Two Jobs" below):
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
