@@ -12,7 +12,7 @@
 
 This repository deploys and evaluates a three-node PostgreSQL high-availability cluster using:
 
-- **PostgreSQL** (Percona Distribution; 14–19 supported, 16 and 18 run on a cluster) — synchronous streaming replication (`synchronous_mode: quorum` by default)
+- **PostgreSQL** (Percona Distribution; implemented for 14–19, cluster-tested with 16 and 18) — synchronous streaming replication (`synchronous_mode: quorum` by default)
 - **Patroni** — cluster management, leader election and automated failover
 - **etcd** — the distributed consensus store that holds the leader lock
 - **pgpool-II** (4.7) — connection pooling, read/write routing and the floating VIP (its watchdog moves the VIP only)
