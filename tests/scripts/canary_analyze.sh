@@ -26,6 +26,8 @@ awk '{print $1}' "$ACKED" | sort -n > "$TMP/acked_ids"
 # Ids actually present in the database.
 psql -qAt -c 'SELECT id FROM canary' | sort -n > "$TMP/db_ids"
 
+[ -f "$LOGDIR/mode.log" ] && { echo "replication mode    : $(tail -n +2 "$LOGDIR/mode.log")"; }
+
 LOST=$(comm -23 "$TMP/acked_ids" "$TMP/db_ids" | wc -l)
 TOTAL=$(wc -l < "$TMP/acked_ids")
 

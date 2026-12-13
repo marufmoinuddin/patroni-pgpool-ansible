@@ -84,6 +84,7 @@ The playbooks and the documentation cover these, but they have not been exercise
 - The labs ran on one workstation with one virtual network: no cross-site latency or switch behaviour.
 - Most results are single runs or a few runs; differences of a few seconds or a few percent are inside the noise.
 - The first comparison table in [Choosing a Design](concepts/choosing-a-design.md) mixes PostgreSQL versions and replication modes; use the second table for like-for-like numbers.
+- The first lab's "0 lost acknowledged commits" is a functional failover result: its replication mode was not recorded. The second lab, with quorum sync stated, is the durability evidence. See [Validation status](evidence/validation-status.md).
 - The first lab's pgpool numbers were measured with `connect_timeout = 10`; the power-off write gap with 1000 was 25.4 s (before: 26 - 28 s).
 - This repository's behaviour under the manual-failover design's tuned pgpool timeouts, and that design's under this one, was not measured.
 - Memory per backend (10 MB assumed by the calculator) is an estimate; the first lab measured 12 - 14 MB average resident memory (shared pages included).

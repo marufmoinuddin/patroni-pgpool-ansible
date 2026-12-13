@@ -21,6 +21,7 @@ Start with the [Quick Start](getting-started/quick-start.md).
 | [Resilience](concepts/resilience.md) | Self-healing, watchdog hardening, rejoin behavior |
 | [Choosing a Design](concepts/choosing-a-design.md) | This repo (Patroni, automatic failover) versus the Pgpool-with-a-human sibling: measured comparison and decision criteria |
 | [Lab evidence](evidence/) | The measured results behind the numbers in these docs (two labs, two designs) |
+| [Validation status](evidence/validation-status.md) | Versions, dates and scenarios each lab run covered, what "0 lost" means, and the re-validation checklist for version changes |
 | [Authentication](concepts/authentication.md) | Which path uses which method; the one MD5 use |
 
 ## Deployment

@@ -17,7 +17,7 @@
 #   PGHOST=<vip> PGPORT=9999 PGUSER=canary PGDATABASE=canary \
 #   PGSSLMODE=verify-full PGCONNECT_TIMEOUT=2 ./canary_writer.sh [logdir] [interval_sec]
 #
-# Stop with Ctrl-C (or SIGTERM); logs are acked.log / failed.log in the logdir.
+# Stop with Ctrl-C (or SIGTERM); logs are acked.log / failed.log / mode.log in the logdir.
 # =============================================================================
 set -u
 
@@ -30,6 +30,14 @@ mkdir -p "$LOGDIR"
 ACKED="$LOGDIR/acked.log"
 FAILED="$LOGDIR/failed.log"
 touch "$ACKED" "$FAILED"
+
+# Record the replication mode: a "0 lost" result only says something about durability
+# when the commit was synchronous. The comment keeps pgpool from routing this to a standby.
+MODE="$LOGDIR/mode.log"
+{
+  date -Is
+  psql -qAt -c "/*NO LOAD BALANCE*/ SELECT 'synchronous_commit=' || current_setting('synchronous_commit') || ' synchronous_standby_names=' || coalesce(nullif(current_setting('synchronous_standby_names'), ''), '<empty>')" 2>&1 || echo "replication mode unavailable"
+} > "$MODE"
 
 stop() { echo "$(date -Is) canary writer stopped at id=$i" >> "$ACKED"; exit 0; }
 trap stop INT TERM

@@ -87,7 +87,7 @@ either way), so the defaults stay.
 | Power-off of a standby, `synchronous_mode: quorum` | 2.5 s | |
 
 Lost acknowledged commits: **0** in every run (6139 acknowledged in the last run, across switchovers,
-crashes, three power-offs and a VIP move). Split-brain samples: **0**.
+crashes, three power-offs and a VIP move). Split-brain samples: **0**. "Acknowledged" means the canary's `INSERT` (autocommit) returned success through the VIP; after the run `canary_analyze.sh` reads the table through the same endpoint, on the then-current primary, and counts acknowledged ids that are missing. The replication mode of this clean-slate run was not recorded (it predates the `quorum` default), so treat 0 lost as a functional failover result. The durability evidence is [lab 2](lab-2-comparison.md), which states the mode (quorum sync) for the partition and the 70-minute soak.
 
 pgbench (16 clients, scale 10, through pgpool, 4 vCPU nodes): about 570 tps, 28 ms average, no
 failed transactions until the switchover cut the run.

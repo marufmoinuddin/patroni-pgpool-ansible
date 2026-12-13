@@ -23,7 +23,7 @@ Where the two are not comparable, the row says so. What was not measured is in [
 | Write gap, primary VM powered off | 26-28 s, automatic | 68 s *in the lab, of which 45 s was a simulated operator*; unbounded in practice (a person must act) |
 | Write gap, VIP holder powered off | 22-29 s | 52 s (38 s with a tuned, non-default Pgpool profile) |
 | Standby powered off | 2.5 s (quorum; 26 s with `synchronous_mode: true`) | writes and reads stall ~32 s (reads 58 s). With the tuned, non-default Pgpool profile writes were unaffected and reads stalled 13 s |
-| Lost acknowledged commits | 0 (6139 acknowledged; quorum sync) | 0 in every run, but async and the lab primary was idle: a loaded primary losing power can lose commits |
+| Lost acknowledged commits | 0 in the first lab (6139 acknowledged; the replication mode was not recorded, so read it as a functional result). Second lab, quorum sync: 0 lost in the 120 s partition and in the 70-minute soak | 0 in every run, but async and the lab primary was idle: a loaded primary losing power can lose commits |
 | Old primary comes back | rejoins as a replica by itself; 0 split-brain samples; softdog fencing | **starts as a second writable primary** (125 split-brain probe samples in ~2 min, until rebuilt). Pgpool keeps it out of the VIP path; direct connections can write. Playbook 12 `basebackup` 40 s; no `pg_rewind` path |
 | Split-brain handling | DCS lease + watchdog fencing | none in software: "you are the fencing mechanism" (power it off, or disable its unit) |
 | Read scaling, `pgbench -S` 16 clients | 12.9k tps, 1.23 ms (reads spread 32/24/43 %) | **15.3k tps, 1.03 ms** (30/36/34 %); PG17 vs PG16 matters here |
