@@ -1,23 +1,44 @@
-# Patroni + PostgreSQL + pgpool-II High Availability Cluster
+# PostgreSQL High Availability: Patroni, etcd and pgpool-II
 
-> **Automated, validated, 3-node HA PostgreSQL 16** (with pgBackRest) on CentOS Stream 9 / RHEL 9 and Debian 12 / Ubuntu — deployed with Ansible or by hand.
+![License: MIT](https://img.shields.io/badge/license-MIT-blue) ![Tested: PostgreSQL 16 and 18](https://img.shields.io/badge/tested-PostgreSQL%2016%20%7C%2018-336791) ![Tested OS: CentOS Stream 9](https://img.shields.io/badge/tested%20OS-CentOS%20Stream%209-262577) ![Deploy: Ansible](https://img.shields.io/badge/deploy-Ansible-EE0000)
+
+> An Ansible-driven PostgreSQL HA reference implementation, built around automated failover, quorum-synchronous replication, connection pooling, backup recovery and failure-injection testing. It can also be deployed by hand.
 
 ## Abstract
 
-This repository deploys a **production-grade, 3-node high-availability PostgreSQL 16 cluster** on CentOS Stream 9 (RHEL-family) and Debian 12 Bookworm (Debian-family) VMs using:
+This repository deploys and evaluates a three-node PostgreSQL high-availability cluster using:
 
-- **Percona Distribution for PostgreSQL 16** — the database engine
-- **Patroni** — the "brain" that watches the cluster and fails over automatically
+- **PostgreSQL** (Percona Distribution; 14–19 supported, 16 and 18 run on a cluster) — synchronous streaming replication (`synchronous_mode: quorum` by default)
+- **Patroni** — cluster management, leader election and automated failover
 - **etcd** — the distributed consensus store that holds the leader lock
-- **pgpool-II + Watchdog** — the "traffic controller" that gives applications one Virtual IP (VIP)
-  - **CentOS/RHEL:** pgpool-II 4.7 (Percona package, config in `/etc/pgpool-II`, watchdog inline in `pgpool.conf`)
-  - **Debian/Ubuntu:** pgpool-II 4.7 (PGDG repo, config in `/etc/pgpool2`, watchdog params inline in `pgpool.conf`)
-- **pgBackRest** — backup & point-in-time recovery
-- **PMM** (Percona Monitoring & Management) — optional dashboards and alerts (playbook 07)
+- **pgpool-II** (4.7) — connection pooling, read/write routing and the floating VIP (its watchdog moves the VIP only)
+- **pgBackRest** — physical backups, WAL archiving and point-in-time recovery
+- **Ansible** — deployment, configuration and verification (playbooks 00–09); the same steps are documented for a by-hand deployment
+- **PMM** — optional dashboards and alerts (playbook 07)
 
-You can deploy everything **automatically with Ansible** (recommended), or **step-by-step by hand** (great for learning exactly what is happening under the hood). Both paths are documented.
+Beyond deployment, the repository holds an automated read-only post-deployment verifier, a transaction-level canary that checks acknowledged writes, failure-injection harnesses, tested operator runbooks, and the measured evidence behind every number in the docs.
 
-> **This architecture has been tested with real fault injection.** Repeated power-loss failovers, network partitions and a cascading-failure test; a planned switchover gives a **~3–4 s write gap** (active `on_role_change` callback + `sr_check_period = 3`), with 999/999 confirmed writes surviving and no split-brain. These results come from a lab campaign on KVM virtual machines. The December 2026 real-cluster runs (CentOS Stream 9, PostgreSQL 16 and 18, TLS, partitions, a 70-minute soak, and a comparison with the Pgpool-with-manual-failover design) are summarised in [docs/evidence/](docs/evidence/) and [Choosing a Design](docs/concepts/choosing-a-design.md).
+**Platforms.** Implemented for CentOS Stream 9 / RHEL 9 (Percona packages) and Debian 12 / Ubuntu (PGDG pgpool-II). Run on a cluster: CentOS Stream 9.
+
+**Status.** A tested HA reference implementation, validated in KVM labs. It is not production-certified; read [Validation status](docs/evidence/validation-status.md) and [Limitations](docs/limitations.md) before relying on it.
+
+> **Latest results (December 2026, CentOS Stream 9, PostgreSQL 16 and 18, `synchronous_mode: quorum`).** A planned switchover costs about 3.5 s of writes, a primary power-off 25–28 s, and a standby power-off 2.5 s. A 120 s partition of the primary cost 22 s of writes, and the canary recorded **0 lost acknowledged commits** there and in a 70-minute steady-load soak (no faults injected during the soak). These are measured lab results on one workstation, not universal guarantees. Details: [docs/evidence/](docs/evidence/) and [Choosing a Design](docs/concepts/choosing-a-design.md).
+
+### Validation snapshot
+
+| Area | Current evidence |
+|------|------------------|
+| Cluster | 3 PostgreSQL nodes, 3-member etcd, 3 pgpool-II nodes with one VIP, a backup node |
+| OS / PostgreSQL | CentOS Stream 9; PostgreSQL 16 and 18 (TLS on for 18) |
+| Replication | synchronous quorum (one standby confirms each commit) |
+| Failover | planned switchover, `kill -9` of the primary's postgres, primary and VIP-holder power-off |
+| Network | 120 s primary partition, 100 s watchdog split of the VIP holder |
+| Durability check | acknowledged-write canary through the VIP, plus a split-brain probe |
+| Backups | full-cluster point-in-time restore, scratch restore, weekly restore test |
+| Longest soak | 70 minutes (steady load) |
+| Deployment check | read-only post-deployment verifier; unit, render and fuzz tests in CI |
+
+Source of truth: [Validation status](docs/evidence/validation-status.md) (dates, versions, scenarios per run). Everything not in that table is in [Limitations](docs/limitations.md).
 
 ---
 
@@ -83,6 +104,8 @@ Backup node (.153): pgBackRest (optional PMM Server Docker container)
 
 **Patroni owns the data plane** — which node is primary, replication, failover, slots, config.
 **pgpool-II owns the access plane** — where clients connect, connection pooling, query routing, VIP.
+
+**Two watchdogs, two jobs.** *Patroni's watchdog* (`softdog` in the labs) is **fencing**: a primary that loses etcd quorum stops feeding it and the host resets, so a stale primary cannot keep writing. *pgpool-II's watchdog* only **manages the VIP** among the three pgpool nodes. Neither promotes a PostgreSQL node: only Patroni does. Patroni's `on_role_change` callback tells pgpool which node leads, and a 5-second timer corrects pgpool's backend state if that notification is missed; both only read Patroni.
 
 ---
 

@@ -20,7 +20,7 @@ Start with the [Quick Start](getting-started/quick-start.md).
 | [pgpool-II](concepts/pgpool.md) | Pooling, routing, watchdog, VIP |
 | [Resilience](concepts/resilience.md) | Self-healing, watchdog hardening, rejoin behavior |
 | [Choosing a Design](concepts/choosing-a-design.md) | This repo (Patroni, automatic failover) versus the Pgpool-with-a-human sibling: measured comparison and decision criteria |
-| [Lab evidence](evidence/) | The measured results behind the numbers in these docs (two labs, two designs) |
+| [Lab evidence](evidence/) | The measured results behind the numbers in these docs (two labs, two designs). Read them as three different claims: a failover that worked, 0 acknowledged commits lost in a particular run, and a durability guarantee under a defined failure model; the labs show the first two |
 | [Validation status](evidence/validation-status.md) | Versions, dates and scenarios each lab run covered, what "0 lost" means, and the re-validation checklist for version changes |
 | [Authentication](concepts/authentication.md) | Which path uses which method; the one MD5 use |
 

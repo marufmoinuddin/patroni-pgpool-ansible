@@ -69,6 +69,12 @@ Plus a **backup/monitoring node** (db-backup: 192.168.122.153):
 
 ---
 
+## Two Watchdogs, Two Jobs
+
+**Two watchdogs, two jobs.** *Patroni's watchdog* (`softdog` in the labs) is **fencing**: a primary that loses etcd quorum stops feeding it and the host resets, so a stale primary cannot keep writing. *pgpool-II's watchdog* only **manages the VIP** among the three pgpool nodes. Neither promotes a PostgreSQL node: only Patroni does. Patroni's `on_role_change` callback tells pgpool which node leads, and a 5-second timer corrects pgpool's backend state if that notification is missed; both only read Patroni.
+
+The fencing design is in [Resilience](resilience.md) (softdog section); hardware watchdog behaviour was not validated, see [Limitations](../limitations.md).
+
 ## Component Roles
 
 | Component | Role | Boundaries |

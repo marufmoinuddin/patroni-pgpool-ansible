@@ -50,7 +50,6 @@ The playbooks and the documentation cover these, but they have not been exercise
 **Features**
 - `pgpool_encrypt_passwords: true` (AES-encrypted `pool_passwd`).
 - The PMM playbook.
-- The GitHub CI workflow itself; the same steps pass locally.
 - A deployment that follows [Manual](deployment/manual.md) by hand from start to finish.
 - Power-off tests on the re-bootstrapped lab cluster (they were run on the first deployment).
 
@@ -69,6 +68,7 @@ The playbooks and the documentation cover these, but they have not been exercise
 - A procedure for two VIP holders that persist after the network heals (the case did not persist in the lab).
 
 **Failure shapes**
+- Failure of the pgpool integration itself: a missed or repeated `on_role_change` callback, an unreachable pgpool node during a callback, inconsistent PCP backend states. The reattach timer is the designed safety net; these were not injected separately (a primary detached in pgpool, and a powered-off VIP holder, were run).
 - Asymmetric or one-way loss, packet loss and added latency beyond the single-standby test, partitioning a client from the VIP, 2-2 and 1-1-1 splits, a partition during a switchover or a backup.
 - Failover under heavy concurrent write load (the canary is a single sequential writer; the 70-minute soak ran 100 tps alongside it).
 - A loaded primary losing power under asynchronous replication (lost commits could be above 0; with quorum sync, none were lost).
