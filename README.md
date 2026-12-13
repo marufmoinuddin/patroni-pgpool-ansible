@@ -31,7 +31,7 @@ The docs live in `docs/`, organized by topic and indexed in [docs/README.md](doc
 | **Getting started** | [Quick Start (Ansible)](docs/getting-started/quick-start.md) · [Server Planning](docs/deployment/server-planning.md) |
 | **Architecture & concepts** | [Architecture](docs/concepts/architecture.md) · [HA Concepts](docs/concepts/ha-fundamentals.md) · [Patroni Internals](docs/concepts/patroni-internals.md) · [pgpool-II](docs/concepts/pgpool.md) · [Authentication](docs/concepts/authentication.md) |
 | **Deployment** | [Manual (by hand)](docs/deployment/manual.md) · [Repository Contents](docs/deployment/repository-contents.md) |
-| **Operations** | [Daily Commands](docs/operations/operations.md) · [Resilience](docs/concepts/resilience.md) · [Security](docs/operations/security.md) |
+| **Operations** | [Daily Commands](docs/operations/operations.md) · [Runbooks](docs/operations/runbooks.md) · [Resilience](docs/concepts/resilience.md) · [Security](docs/operations/security.md) |
 | **Troubleshooting** | [Common Issues](docs/troubleshooting/troubleshooting.md) |
 
 ---

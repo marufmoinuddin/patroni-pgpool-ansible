@@ -69,7 +69,7 @@ What you will see: play 00 measures the nodes and derives the configuration; 01 
 
 ## Rerunning safely
 
-Every playbook can be re-run. The destructive purge sections run only with `fresh_install: true`, and etcd state is wiped only with `etcd_force_reset: true` (fresh bootstrap or disaster recovery). If something fails midway, fix it and re-run `site.yml`. Playbook 03 is the exception: it refuses to run over an existing cluster unless `fresh_install: true`. After you re-bootstrap the database, play 05 stops with `do not match the database` because the pgBackRest repository still holds the old stanza; run `sudo -iu postgres pgbackrest --stanza=<patroni_scope> stanza-upgrade` on the backup node once and re-run 05. To change a derived value, re-run playbook 00 and the affected playbook; settings that need a restart are applied one node at a time, replicas first (see [Operations](../operations/operations.md)).
+Every playbook can be re-run. The destructive purge sections run only with `fresh_install: true`, and etcd state is wiped only with `etcd_force_reset: true` (fresh bootstrap or disaster recovery). If something fails midway, fix it and re-run `site.yml`. Playbook 03 is the exception: it refuses to run over an existing cluster unless `fresh_install: true`. After you re-bootstrap the database, play 05 stops with `do not match the database` because the pgBackRest repository still holds the old stanza; run `sudo -iu postgres pgbackrest --stanza=<patroni_scope> stanza-upgrade` on the backup node once and re-run 05. On a running cluster a changed setting goes in with `patronictl edit-config`, and settings that need a restart are applied one node at a time, replicas first (see [Runbooks](../operations/runbooks.md), section 4); re-running 00 and the affected playbook is for a new cluster.
 
 ---
 
@@ -78,3 +78,4 @@ Every playbook can be re-run. The destructive purge sections run only with `fres
 - [Server Planning](../deployment/server-planning.md) — topology and sizing
 - [Repository Contents](../deployment/repository-contents.md) — playbook sequence and defaults
 - [Operations](../operations/operations.md) — daily commands after deployment
+- [Runbooks](../operations/runbooks.md) — maintenance, rebuilds, restores, rotations

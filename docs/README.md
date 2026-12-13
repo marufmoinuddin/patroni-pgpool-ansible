@@ -35,6 +35,7 @@ Start with the [Quick Start](getting-started/quick-start.md).
 | Document | Contents |
 |----------|----------|
 | [Daily Commands](operations/operations.md) | Switchover, reinit, status, backups |
+| [Runbooks](operations/runbooks.md) | Routine checks, maintenance, rolling restart, node and etcd rebuild, restore and point-in-time recovery, password and certificate rotation; each marked tested or not |
 | [Security](operations/security.md) | Secrets, exposure, firewall |
 
 ## Troubleshooting

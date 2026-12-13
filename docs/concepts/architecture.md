@@ -134,7 +134,7 @@ Besides the three runtime planes, two planes exist around the cluster. They hold
 ```
 
 - **One source of values.** The Ansible path measures with playbook 00; the by-hand path runs `tools/pg_autotune.py` on facts you read yourself (manual Step 0). Both use the same formulas, so a value cannot differ between etcd, Patroni, pgpool and the kernel.
-- **Changes go one way.** To change a value you re-run 00 and the affected playbook. Nothing in the verification plane edits the DCS or restarts a service; a failed check only fails a systemd unit, which `systemctl --failed` and the journal show.
+- **Changes go one way.** On a new cluster you change a value by re-running 00 and the affected playbook; on a running one you use `patronictl edit-config` (playbook 03 refuses to re-run over an existing install). Nothing in the verification plane edits the DCS or restarts a service; a failed check only fails a systemd unit, which `systemctl --failed` and the journal show.
 - **Patroni owns the settings that need a restart.** The derived PostgreSQL parameters go into the Patroni DCS. Applying a changed value to a running cluster is a human step, replicas first.
 
 ## Authentication

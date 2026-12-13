@@ -26,6 +26,12 @@
 | **pgBackRest fails** | SSH keys / stanza missing | Run `stanza-create` first; `sudo -iu postgres pgbackrest --stanza=pgcluster info`; check `repo1-host` |
 | **PMM not reachable** | Docker port mapping / firewall (only if PMM re-enabled — play 07 is disabled by policy) | Image listens on 8443 internally → map `-p 443:8443`; open 443 on backup node; iptables FORWARD ACCEPT for 443 |
 | **`patronictl restart` hangs** | Interactive prompt | Use `patronictl restart pgcluster --no-wait` (or `-w` to wait) — never run bare in automation |
+| **Patroni starts again right after I stopped it** | `patroni-self-heal.timer` restarts a member the DCS still shows as `stopped` (up to the 20 s TTL) | `systemctl stop patroni-self-heal.timer cluster-health.timer` on every DB node before maintenance that stops Patroni; start them afterwards ([Runbooks](../operations/runbooks.md), section 2) |
+| **Stopping etcd took the local PostgreSQL down** | The Patroni unit has `Requires=etcd.service` | Expected. Do etcd work on a replica first, never on the leader; Patroni returns once etcd is back ([Runbooks](../operations/runbooks.md), section 7) |
+| **Point-in-time restore replayed everything** | Patroni rewrote the `recovery_target_*` settings when it started on the restored data directory | Recover with `pg_ctl` first, then start Patroni on the finished data directory ([Runbooks](../operations/runbooks.md), section 9c) |
+| **`03_Configure_Patroni.yml` refuses to run** | By design: it is a bootstrap playbook and an existing install is detected | Change live settings with `patronictl edit-config` ([Runbooks](../operations/runbooks.md), section 4); `fresh_install: true` only to rebuild the cluster |
+| **Login through the VIP fails after a password change** | pgpool keeps its own copy of the password in `pool_passwd` | Update the entry on every pgpool node and `pcp_reload_config` ([Runbooks](../operations/runbooks.md), section 10) |
+| **New TLS certificate not served by pgpool** | pgpool reads its certificate at start; a reload does not re-read it | Restart pgpool one node at a time, the VIP holder last ([Runbooks](../operations/runbooks.md), section 11) |
 | **Deploy fails on a fresh VM** | Missing EPEL/CRB | `dnf install -y epel-release && dnf config-manager --set-enabled crb` before installing pgBackRest deps |
 
 ---

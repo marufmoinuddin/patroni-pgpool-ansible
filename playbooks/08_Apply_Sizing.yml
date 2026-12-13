@@ -8,8 +8,10 @@
 # sizing input, etcd certificate expiry.
 #
 # Nothing here writes to the DCS or restarts a service. To apply a change,
-# re-run 00, then 02/03/04 as needed, and restart pending parameters one node
-# at a time (patronictl restart <scope> <member> --pending, replicas first).
+# on a LIVE cluster use `patronictl edit-config` (03 refuses to re-run over an
+# existing install), then restart pending parameters one node at a time
+# (patronictl restart <scope> <member> --pending, replicas first); see
+# docs/operations/runbooks.md. For a new cluster, re-run 00 and 02/03/04.
 # =============================================================================
 - name: Sizing drift and report checks (read-only)
   hosts: pg_nodes

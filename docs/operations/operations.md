@@ -1,6 +1,6 @@
 # Operations Guide — Daily Commands
 
-> **Scope:** The commands you will run every day against this cluster, grouped by component.
+> **Scope:** The commands you will run every day against this cluster, grouped by component. For step-by-step procedures (maintenance, rebuilding nodes, restores, rotating secrets) see [Runbooks](runbooks.md).
 
 ---
 
@@ -34,6 +34,7 @@ patronictl -c /etc/patroni/patroni.yml history
 ## etcd
 
 ```bash
+# With TLS (the default) add: --endpoints=https://<node>:2379 --cacert=/etc/etcd/tls/ca.crt --cert=/etc/etcd/tls/client.crt --key=/etc/etcd/tls/client.key
 # Health of the quorum
 ETCDCTL_API=3 etcdctl --endpoints=http://192.168.122.150:2379 endpoint health
 
@@ -86,11 +87,9 @@ sudo -iu postgres pgbackrest --stanza=pgcluster --type=full backup
 
 # Incremental backup
 sudo -iu postgres pgbackrest --stanza=pgcluster --type=incr backup
-
-# Restore to a point in time (example)
-sudo -iu postgres pgbackrest --stanza=pgcluster --type=time \
-  --target="2026-08-07 12:00:00" restore
 ```
+
+`restore` runs on the **DB node that receives the data**, not on the backup node (which has no PostgreSQL). Do not start Patroni on a point-in-time restore: it erases the recovery target and replays everything. The tested procedures (check a backup, look at old data in a scratch copy, restore the whole cluster to a point in time) are in [Runbooks](runbooks.md), section 9.
 
 ## Monitoring (PMM) — optional, disabled by policy
 
@@ -127,12 +126,13 @@ tail -f /var/log/patroni/leader_events.log
 - **Back up etcd too.** It holds the cluster state under `/<patroni_namespace>/<patroni_scope>`. Check with `etcdctl get --keys-only --prefix /` and include `etcdctl snapshot save` in the backup plan.
 - **Backups are scheduled by playbook 05** (full, differential and check timers) and verified weekly (`pgbackrest verify` on the backup node, a scratch restore on the DB nodes). Check `systemctl list-timers 'pgbackrest*'` and `systemctl --failed`.
 - **Configuration drift** is reported daily by `pg-config-drift.timer`; a failed unit means a live setting no longer matches the derived configuration.
-- **Applying a changed setting that needs a restart:** re-run playbook 00 and 03, then `patronictl restart <scope> <member> --pending`, replicas first, one at a time.
+- **Applying a changed setting that needs a restart:** `patronictl edit-config --set postgresql.parameters.<name>=<value>`, then `patronictl restart <scope> <member> --pending`, replicas first, then switch over and restart the old leader. Playbook 03 refuses to re-run over an existing cluster, so it is not the way to change a live setting. Full procedure and measured effect: [Runbooks](runbooks.md), section 4.
 
 ---
 
 ## Further Reading
 
+- [Runbooks](runbooks.md) — tested step-by-step procedures
 - [Patroni Internals](../concepts/patroni-internals.md) — what these commands actually drive
 - [pgpool-II](../concepts/pgpool.md) — watchdog and VIP under the hood
 - [Troubleshooting](../troubleshooting/troubleshooting.md) — when things go wrong
