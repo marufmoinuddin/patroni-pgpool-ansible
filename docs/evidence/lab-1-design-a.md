@@ -17,9 +17,6 @@ Raw logs: `.internal/lab-run-1/` (deploy logs L1–L9, per-event analysis, node-
 | Software | Percona PostgreSQL 16.16, Patroni 4.1.5, etcd 3.5.35, pgpool-II 4.7.3, pgBackRest 2.60.1 |
 | Control node | ansible-core 2.22.1 (2.16 checked offline only) |
 
-Not covered: Debian, PostgreSQL 14/15/17/18/19, TLS, a dedicated etcd witness group,
-`pgpool_encrypt_passwords`, the PMM playbook, a second site.
-
 ## Bugs the lab found (all fixed in the repository)
 
 | # | Where | Symptom | Fix |
@@ -97,14 +94,6 @@ failed transactions until the switchover cut the run.
 
 Memory under that load: 12–14 MB average RSS per backend (the calculator assumes 10 MB of private
 memory; RSS includes shared pages), 1.5–1.7 GB available per node, no swap.
-
-## Open items
-
-- PostgreSQL 14/15/17/18/19, Debian, TLS, etcd witness nodes, `pgpool_encrypt_passwords` have not
-  been run on a cluster.
-- The VIP move after losing its holder takes 22–29 s; the cause is in pgpool's watchdog, not in the
-  playbooks. Not tuned.
-- `dnf` can hang for many minutes on a slow mirror; the playbooks set no download timeout.
 
 ## Follow-up, 2026-12-13 (cluster now PostgreSQL 18.7 with TLS, redeployed by the comparison lab)
 

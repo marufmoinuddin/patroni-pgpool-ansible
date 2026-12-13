@@ -15,7 +15,7 @@ python3 -m unittest discover -s tests -v
 | `test_pg_autotune_fuzz.py` | 4000 random clusters: every result either is refused or satisfies the safety invariants (pgpool vs max_connections, worst-case memory, Patroni and etcd timing) |
 | `test_render_templates.py` | Renders the inline `patroni.yml`, `pgpool.conf` and `pgbackrest.conf` templates with Ansible's own engine and compares the parsed result with the derived values. Also checks that `pg_hba` and `pool_hba.conf` contain no `md5`, `trust` or `0.0.0.0/0`, and runs the password-encryption script against a fake `pg_enc`. Needs `ansible-core` and `pyyaml`; skipped otherwise |
 
-The render test caught a real defect: the pg_hba list in `patroni.yml` rendered as literal `\1` text on ansible-core 2.22. These tests do **not** replace a lab run: they cannot show how PostgreSQL, Patroni or pgpool behave.
+These tests check configuration rendering and the calculator; PostgreSQL, Patroni and pgpool behaviour is shown by a lab run.
 
 ## Lab scripts (you run them on the 3-VM lab)
 

@@ -44,6 +44,12 @@ Start with the [Quick Start](getting-started/quick-start.md).
 |----------|----------|
 | [Common Issues](troubleshooting/troubleshooting.md) | Symptoms → causes → fixes |
 
+## Limitations
+
+| Document | Contents |
+|----------|----------|
+| [Limitations](limitations.md) | What is not implemented, behaviour to plan around, what has not been run on a cluster, how far the numbers carry |
+
 ## Upstream documentation
 
 [Patroni](https://patroni.readthedocs.io/) · [Percona Distribution for PostgreSQL](https://docs.percona.com/postgresql/) · [pgpool-II](https://www.pgpool.net/docs/) · [pgBackRest](https://pgbackrest.org/) · [etcd](https://etcd.io/docs/) · [PMM](https://www.percona.com/software/database-tools/percona-monitoring-and-management)

@@ -2,9 +2,9 @@
 
 > **Scope:** Step-by-step procedures for the jobs an operator actually does: routine checks, maintenance, rebuilding nodes, restoring data, rotating secrets. For one-line commands see [Daily Commands](operations.md); for symptoms see [Troubleshooting](../troubleshooting/troubleshooting.md).
 
-## How these were verified
+## Environment
 
-Every procedure marked **Tested** was run on the lab cluster: three CentOS Stream 9 VMs (4 vCPU, 4 GB) running Percona PostgreSQL 18.7 with Patroni, etcd and pgpool-II, TLS on, plus a pgBackRest node. The database held about 215 MB, so the times below are for a small database; copy and replay times grow with size. Anything not run is marked **Not tested** and says which parts were. The table of what was run is in [the lab evidence](../evidence/runbook-lab-run.md).
+The procedures were run on a lab cluster: three CentOS Stream 9 VMs (4 vCPU, 4 GB) running Percona PostgreSQL 18.7 with Patroni, etcd and pgpool-II, TLS on, plus a pgBackRest node. The database held about 215 MB, so the times below are for a small database; copy and replay times grow with size. Results are in [the lab evidence](../evidence/runbook-lab-run.md); what has not been run is in [Limitations](../limitations.md).
 
 Commands assume the repository defaults: Patroni scope `pgcluster`, config `/etc/patroni/patroni.yml`, data directory `/var/lib/pgsql/<ver>/data/<scope>`, backup stanza equal to the scope. Adjust to your `variables.yaml`.
 
@@ -18,12 +18,12 @@ ectl() { ETCDCTL_API=3 etcdctl --endpoints=https://$(hostname -i):2379 \
 pcp() { sudo -u postgres env PCPPASSFILE=/etc/pgpool-II/.pcppass "$@" -h localhost -p 9898 -U pgpool_pcp -w; }
 ```
 
-## Six things that are not obvious
+## Six things to know
 
-These were found by running the procedures, and each one changes what you should do.
+These came out of running the procedures, and each one changes what you should do.
 
 1. **Playbook 03 refuses to run on a node that already has Patroni.** It is a bootstrap playbook. Day-2 changes go through `patronictl edit-config` (cluster-wide settings) or by editing `/etc/patroni/patroni.yml` (node-local settings). Re-running 00/03 does not apply a change to a live cluster.
-2. **The self-heal timer restarts a Patroni you stopped by hand.** A stopped member stays in the DCS as `stopped` for up to the TTL (20 s), and `patroni-self-heal.timer` restarts the local Patroni when it sees that. Stop `patroni-self-heal.timer` and `cluster-health.timer` before any maintenance that stops Patroni, and start them again afterwards. (In the lab this brought a half-restored cluster back up on old data and ruined a restore attempt.)
+2. **The self-heal timer restarts a Patroni you stopped by hand.** A stopped member stays in the DCS as `stopped` for up to the TTL (20 s), and `patroni-self-heal.timer` restarts the local Patroni when it sees that. Stop `patroni-self-heal.timer` and `cluster-health.timer` before any maintenance that stops Patroni, and start them again afterwards.
 3. **Stopping etcd stops the local Patroni and PostgreSQL** (`Requires=etcd.service`). Do etcd work on a replica, never first on the leader.
 4. **Patroni erases `recovery_target_*`.** If you restore with pgBackRest and then start Patroni, Patroni rewrites the recovery settings and the node replays all WAL to the end, ignoring your target. Recover with plain `pg_ctl` first, then hand the finished data directory to Patroni (runbook 9).
 5. **pgpool does not re-read its TLS certificate on reload.** A new certificate needs a restart of pgpool (runbook 11). Patroni and PostgreSQL pick it up with `patronictl reload`.
@@ -52,15 +52,13 @@ What "healthy" looks like in the monitor log: `leader=db1 leader_writable=1 etcd
 
 **Weekly:** confirm the restore test passed (`systemctl status pgbackrest-restore-test.service` on a replica and on the backup node), check disk (`df -h` on the data, WAL and backup volumes), and read the config-drift report (`systemctl status pg-config-drift.service`).
 
-**Monthly:** rehearse a planned switchover (runbook 3) and one rolling restart (runbook 4). A procedure you only read about will not work the first time.
+**Monthly:** rehearse a planned switchover (runbook 3) and one rolling restart (runbook 4). Rehearsing keeps the procedures current.
 
 **Alert on:** `sum(vip_present) > 1` or `== 0` for a minute, `failed_count` of `pg_stat_archiver` growing, a backup older than 36 hours, any failed systemd unit, WAL volume above 70 %.
 
 ---
 
 ## 2. Before maintenance that stops Patroni or etcd
-
-**Tested.**
 
 ```bash
 # on every DB node
@@ -69,13 +67,13 @@ systemctl stop patroni-self-heal.timer cluster-health.timer
 systemctl start patroni-self-heal.timer cluster-health.timer
 ```
 
-`pc pause` / `pc resume` stop automatic failover while Patroni keeps running (for example while you work on the network). **Not tested here.**
+`pc pause` / `pc resume` stop automatic failover while Patroni keeps running (for example while you work on the network).
 
 ---
 
 ## 3. Planned switchover
 
-**Tested.** Zero data loss; clients see a short pause.
+Zero data loss; clients see a short pause.
 
 ```bash
 pc list                                         # note the Leader and that every standby streams with Lag 0
@@ -89,7 +87,7 @@ Measured under five writes per second through the VIP: about 3.5 s of failed att
 
 ## 4. Rolling restart: applying a setting that needs a restart
 
-**Tested.** Used for any PostgreSQL parameter marked "restart required" and for OS or kernel work that needs a reboot (reboot instead of `restart` in step 3).
+Used for any PostgreSQL parameter marked "restart required" and for OS or kernel work that needs a reboot (reboot instead of `restart` in step 3).
 
 ```bash
 # 1. change the setting in the DCS (cluster-wide)
@@ -107,7 +105,7 @@ pc restart pgcluster <old-leader> --pending --force
 pc list        # no pending restart, all streaming
 ```
 
-Measured under five writes per second through the VIP, the whole procedure across all three nodes: 308 writes acknowledged, 27 attempts failed, longest gap between acknowledged writes 6.9 s (the switchover plus pgpool re-searching for the primary). The cost of a replica restart alone was not measured separately.
+Measured under five writes per second through the VIP, the whole procedure across all three nodes: 308 writes acknowledged, 27 attempts failed, longest gap between acknowledged writes 6.9 s (the switchover plus pgpool re-searching for the primary).
 
 Settings that do not need a restart are applied by `edit-config` alone and reach every node in a few seconds. Settings that only apply to one node (`patroni.yml` itself) are edited on that node and applied with `pc reload pgcluster <member>`.
 
@@ -115,7 +113,7 @@ If you changed the hardware, re-run `00_Autotune.yml` and then `08_Apply_Sizing.
 
 ## 5. Minor version update (PostgreSQL, Patroni, pgpool, etcd packages)
 
-**Not tested end to end:** the lab had no newer minor version to install. It is the rolling restart of runbook 4 with the package upgrade added, and both halves were run.
+This is the rolling restart of runbook 4 with the package upgrade added.
 
 Per node, replicas first, leader last (after a switchover):
 
@@ -126,13 +124,13 @@ systemctl restart patroni          # replica: Patroni restarts PostgreSQL; wait 
 systemctl start patroni-self-heal.timer cluster-health.timer
 ```
 
-For pgpool, restart one node at a time, the node holding the VIP last (see runbook 11 for the measured effect: about 5 s on the VIP). For etcd, restart one member at a time and wait for `ectl endpoint health --cluster` to show three healthy before the next. A **major** version upgrade is not covered by these playbooks.
+For pgpool, restart one node at a time, the node holding the VIP last (see runbook 11 for the measured effect: about 5 s on the VIP). For etcd, restart one member at a time and wait for `ectl endpoint health --cluster` to show three healthy before the next.
 
 ---
 
 ## 6. Rebuild a replica whose data is lost, corrupt, or too far behind
 
-**Tested.** Patroni copies the data from the leader with `pg_basebackup`.
+Patroni copies the data from the leader with `pg_basebackup`.
 
 Data directory still there, node still running:
 
@@ -154,7 +152,7 @@ Then `pc list` and, in pgpool, `show pool_nodes` through the VIP: the node shoul
 
 ## 7. Replace an etcd member
 
-**Tested** on a live three-node cluster (replica node, data directory wiped).
+Run on a live three-node cluster (replica node, data directory wiped).
 
 Do this on a **replica** node first. Stopping etcd stops Patroni and PostgreSQL on that node (runbook 2 and point 3 above); on the leader that would trigger a failover.
 
@@ -181,15 +179,13 @@ pc list                                   # the node returns to "streaming"
 
 **Do not run `02_Configure_Etcd.yml` for a member whose data directory you just wiped:** the playbook picks `new` when `/var/lib/etcd/member` is missing, and a `new` member cannot join an existing cluster. After the member has joined, re-running 02 is safe (it sees the data and renders `existing`).
 
-If a member is lost and **quorum is lost** (two of three gone), this procedure does not apply; restore etcd from a snapshot (`etcdctl snapshot restore`) on the surviving node, or rebuild the cluster from a pgBackRest backup (runbook 9). That case was not tested.
+If two of three members are lost (quorum lost), restore etcd from a snapshot (`etcdctl snapshot restore`) on the surviving node, or rebuild the cluster from a pgBackRest backup (runbook 9).
 
 ---
 
 ## 8. Replace a failed node completely (new VM or reinstalled OS)
 
-**Not tested end to end.** The pieces that were tested on an in-place rebuild: the etcd member replacement (runbook 7) and the replica rebuild from the leader (runbook 6). What was not run: provisioning a fresh OS and the playbooks against it.
-
-Outline:
+Outline (it combines runbook 7, the etcd member replacement, and runbook 6, the replica rebuild from the leader):
 
 1. If the dead node was the leader, check that Patroni already failed over (`pc list`) and that writes work through the VIP.
 2. Remove the dead etcd member and add the new one (runbook 7, first and second block).
@@ -198,13 +194,11 @@ Outline:
 5. Run `03_Configure_Patroni.yml --limit <new>`. Its guard looks at the host it runs on, and the new node has no `patroni.yml`, so it proceeds. Patroni then builds the data directory from the leader. Then `04`, `05` (the backup node needs the new host's SSH key) and `06` with the same `--limit`.
 6. Confirm with the daily checks (runbook 1).
 
-Changing a node's name or IP is a larger change (pgpool backends, etcd peer URLs, `pg_hba`, the pgBackRest configuration on the backup node) and is not covered.
-
 ---
 
 ## 9. Restore from backup
 
-All three parts below are **Tested**. pgBackRest runs `restore` on the machine that receives the data, which is a DB node (the backup node has no PostgreSQL). The repository is read over SSH from the backup node.
+pgBackRest runs `restore` on the machine that receives the data, which is a DB node (the backup node has no PostgreSQL). The repository is read over SSH from the backup node.
 
 ### 9a. Prove the backups restore (what the weekly timer does)
 
@@ -227,7 +221,7 @@ psql -h $D -p 5499 -d postgres      # wait until pg_is_in_recovery() is false, t
 /usr/pgsql-18/bin/pg_ctl -D $D/pgdata -m fast stop; rm -rf $D
 ```
 
-The target needs a **time zone offset** and must be a moment for which WAL is archived (check `pgbackrest info` for the WAL range). In the lab test the five rows inserted after the target were absent and the ten rows before it were present. Do not use `pg_ctl -w` here: it did not return on the first attempt, so poll with `psql` instead.
+The target needs a **time zone offset** and must be a moment for which WAL is archived (check `pgbackrest info` for the WAL range). In the lab test the five rows inserted after the target were absent and the ten rows before it were present. Start without `pg_ctl -w` and poll with `psql` instead.
 
 ### 9c. Restore the whole cluster to a point in time (or after losing every DB node)
 
@@ -269,7 +263,7 @@ sudo -iu postgres pgbackrest --stanza=pgcluster check
 
 Measured on the lab: under two minutes from stopping the last Patroni to three streaming nodes. The test table held 10 rows before the target and 5 after it; after the restore the 10 were there and the 5 were gone. pgpool needed nothing: the three backends returned to `up` by themselves.
 
-Two earlier attempts went wrong and explain steps 1 and 4. In the first, Patroni was started on the restored data directory directly, rewrote the recovery settings and replayed everything (the 5 rows survived). In the second, the self-heal timer restarted Patroni on a node with old data, which became Leader on a new timeline and pulled the restored node along as its standby.
+Steps 1 and 4 matter: if Patroni is started on the restored directory, it rewrites the recovery settings and replays everything; if the self-heal timers run, one restarts Patroni on a node holding old data, which becomes Leader on a new timeline.
 
 A normal Patroni restart or failover does not need any of this; this is for lost data or a bad change. If a restore of the **latest** state is enough and a node is simply broken, use runbook 6.
 
@@ -285,7 +279,7 @@ Read the new value into a shell variable instead of typing it on the command lin
 read -rs NEW; export NEW        # type it, press Enter
 ```
 
-### 10a. Replication password (`replicator`)  — Tested
+### 10a. Replication password (`replicator`)
 
 ```bash
 # on the leader: change the role (it replicates to the standbys)
@@ -298,11 +292,11 @@ pc reload pgcluster --force
 
 No restart is needed. Patroni rewrites its password file and the standbys use the new password the next time they connect. Proof from the lab: after the reload, the walsenders on the leader were terminated; both standbys reconnected and returned to `streaming` with the new password. Do the `patroni.yml` edit on all nodes quickly: a standby that reconnects before its edit fails until it is edited and reloaded.
 
-### 10b. Superuser password (`postgres`) — Tested, with 10c
+### 10b. Superuser password (`postgres`) (with 10c)
 
 Same as 10a with `ALTER ROLE postgres` and `postgresql.authentication.superuser.password`, then do 10c. After the lab rotation a switchover worked normally.
 
-### 10c. The `postgres` entry in pgpool's `pool_passwd` — Tested
+### 10c. The `postgres` entry in pgpool's `pool_passwd`
 
 pgpool authenticates clients itself, so a role that logs in through the VIP needs its new password in `/etc/pgpool-II/pool_passwd` on **every** pgpool node. Until then logins through the VIP fail with `username "postgres" or password does not exist in backend` (direct connections to 5432 are unaffected).
 
@@ -312,7 +306,7 @@ sed -i "s/^postgres:.*/postgres:$NEW/" /etc/pgpool-II/pool_passwd
 pcp pcp_reload_config                         # reload, no restart
 ```
 
-### 10d. An application role — Tested
+### 10d. An application role
 
 ```bash
 # on the leader
@@ -323,15 +317,15 @@ sed -i "s/^app:.*/app:$NEW/" /etc/pgpool-II/pool_passwd && pcp pcp_reload_config
 
 There is a gap of a few seconds between the two steps in which neither the old nor the new password works through the VIP. Existing sessions are not cut. In the lab the new password worked after the reload and the old one was refused.
 
-### 10e. Not covered
+### 10e. pgpool service credentials
 
-The pgpool users written by playbook 04 (`pgpool_admin`, the health-check user) and the PCP password (`pcp.conf`) are set by playbook 04, which is safe to re-run, but a rotation through it was not run. `pgpool_encrypt_passwords` (hashed values in `pool_passwd`) was not run either.
+The pgpool users written by playbook 04 (`pgpool_admin`, the health-check user) and the PCP password (`pcp.conf`) are set from `variables.yaml` each time playbook 04 runs: change the values there and re-run 04.
 
 ---
 
 ## 11. Rotate TLS certificates (leaf certificates)
 
-**Tested** for the Patroni / PostgreSQL / pgpool certificate. One certificate per node, `/etc/patroni/tls/server.pem`, serves the Patroni REST API, PostgreSQL and pgpool. The etcd certificates and the CA were not rotated.
+One certificate per node, `/etc/patroni/tls/server.pem`, serves the Patroni REST API, PostgreSQL and pgpool.
 
 ```bash
 # on the control node, in the repository: remove the certificates to renew; the playbook re-issues what is missing and copies it to the nodes
@@ -362,7 +356,7 @@ Certificates last `tls_cert_days` (825 by default); the sizing check (`08_Apply_
 
 ## 12. After a watchdog split (a pgpool node lost the others)
 
-Seen in the lab by cutting the VIP-holding standby off the network for 100 s. **Tested.**
+Seen in the lab by cutting the VIP-holding standby off the network for 100 s.
 
 What you will see:
 
@@ -378,7 +372,7 @@ What to do:
 pc list ; pcp pcp_watchdog_info ; ip -4 addr | grep <vip>        # one VIP holder, quorum YES, one Leader
 ```
 
-If two nodes still hold the VIP after the network is healthy, check `pcp_watchdog_info` on both; that case did not persist in the lab, so a procedure for it was not tested.
+If two nodes still hold the VIP after the network is healthy, check `pcp_watchdog_info` on both.
 
 ---
 

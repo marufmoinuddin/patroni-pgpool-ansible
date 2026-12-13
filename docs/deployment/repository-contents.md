@@ -8,7 +8,7 @@
 
 ```
 patroni-pgpool-ansible/
-├── site.yml                        ← Master playbook: imports 00 (autotune) then 01→06, 08 (07 PMM disabled by policy)
+├── site.yml                        ← Master playbook: imports 00 (autotune) then 01→06, 08 (07 PMM is optional)
 ├── hosts.ini.example               ← Inventory template: 3 PG nodes + 1 backup (copy to hosts)
 ├── ansible.cfg                     ← Ansible settings (root-based, roles_path, no sudo prompts)
 ├── README.md                       ← Entry point: abstract, quick start, improvement status
@@ -21,7 +21,7 @@ patroni-pgpool-ansible/
 │   ├── 04_Configure_Pgpool.yml    ← pgpool-II 4.7 + Watchdog + VIP (OS-conditional, non-root, auto-tuned pools)
 │   ├── 05_Configure_Pgbackrest.yml ← pgBackRest server + client + scheduled backup timers
 │   ├── 06_Configure_Cluster_Health.yml ← Self-heal + health monitor (lag/WAL/disk) + logrotate
-│   ├── 07_Install_Pmm_Monitoring.yml ← PMM Server (Docker) + PMM Client (disabled by policy)
+│   ├── 07_Install_Pmm_Monitoring.yml ← PMM Server (Docker) + PMM Client (optional)
 │   ├── 08_Apply_Sizing.yml         ← Read-only sizing check: re-measures, DCS drift, pool input, cert expiry (no changes)
 │   ├── 09_Generate_TLS.yml         ← Local CA + etcd/Patroni certificates (optional, standalone)
 │   └── Optional_Configure_Switchover_Signal.yml ← Day-2: on_role_change callback on a live cluster
@@ -43,7 +43,7 @@ patroni-pgpool-ansible/
 │   └── pgpool_role_signal.sh        ← Patroni callback for active switchover notification
 ├── docs/                           ← All documentation (see docs/README.md for the index)
 │   ├── README.md                   ← Documentation index/TOC
-│   ├── getting-started/ · concepts/ (incl. architecture.svg, authentication.md, choosing-a-design.md) · deployment/ · operations/ (incl. runbooks.md)
+│   ├── getting-started/ · concepts/ (incl. architecture.svg, authentication.md, choosing-a-design.md) · deployment/ · operations/ (incl. runbooks.md) · limitations.md
 │   ├── evidence/                   ← Lab summaries behind the measured numbers (two labs, two designs)
 │   └── troubleshooting/
 └── .github/workflows/ci.yml        ← CI: syntax-check, unit/render/fuzz tests, self-test, shellcheck (yamllint and ansible-lint advisory)
@@ -63,7 +63,7 @@ patroni-pgpool-ansible/
 | 04 | `playbooks/04_Configure_Pgpool.yml` | Adds the PGDG repo and installs pgpool-II 4.7 (Debian), writes `pgpool.conf` + **OS-conditional watchdog config** (inline params in `pgpool.conf` on both distros, 4.7), creates the `pgpool_admin` and health-check roles (SQL on psql stdin), `pool_hba.conf` + `pool_passwd` (plaintext for SCRAM, plus `pgpool_app_users`) + `pcp.conf`, sets empty failover/failback/follow_primary commands (Patroni owns failover; pgpool only pools), `auto_failback`, a short `search_primary_node_timeout`, the routing-role sync timer, removes the retired `failover.sh` / `follow_master.sh`, sets `pgpool_node_id`, and starts the watchdog cluster so the VIP is claimed. **Auto-detects VIP interface** (`eth0` on CentOS, `enp3s0` on Debian). |
 | 05 | `playbooks/05_Configure_Pgbackrest.yml` | Installs/connects pgBackRest on the backup node, exchanges SSH keys with all PG nodes (using `StrictHostKeyChecking accept-new` for non-interactive automation), writes `pgbackrest.conf` with stanza `pgcluster`, then **runs `stanza-create` and an initial `--type=full backup` automatically** and then the stanza check; the play **fails** (with a `stanza-upgrade` hint) if any of the three fails, for example when a re-bootstrapped database meets the old stanza. |
 | 06 | `playbooks/06_Configure_Cluster_Health.yml` | Deploys two systemd timers: `patroni-self-heal.timer` (30s, restarts crashed local Patroni member) and `cluster-health.timer` (60s, checks etcd quorum, Patroni leader, pgpool watchdog quorum, backend status, VIP presence). Logs to `/var/log/patroni/cluster_health.log`, writes Prometheus textfile metrics for PMM's node_exporter, fires `health_alert_command` on CRITICAL. Also deploys durable event log (`leader_events.log`) and monotonic Prometheus counters for every leader election, read-only leader event, and etcd quorum loss. |
-| 07 | `playbooks/07_Install_Pmm_Monitoring.yml` | Pulls and runs the PMM Server Docker container on the backup node (cleans stale `pmm-data` volume first), opens the firewall for it, installs PMM Client on all 3 PG nodes (skips `pg_stat_monitor` on Debian where the package doesn't exist), and registers them with the server. **Disabled by policy — not imported by `site.yml`.** |
+| 07 | `playbooks/07_Install_Pmm_Monitoring.yml` | Pulls and runs the PMM Server Docker container on the backup node (cleans stale `pmm-data` volume first), opens the firewall for it, installs PMM Client on all 3 PG nodes (skips `pg_stat_monitor` on Debian where the package doesn't exist), and registers them with the server. Optional: not imported by `site.yml`. |
 | Optional | `playbooks/Optional_Configure_Switchover_Signal.yml` | Deploys `pgpool_role_signal.sh` as Patroni's `on_role_change` callback. On promotion to primary, it confirms via `patronictl` that THIS node holds the DCS leader lease, maps the local IP to a pgpool backend node_id, and runs `pcp_promote_node` on ALL pgpool nodes (including the VIP-holding watchdog leader) — eliminating the ~4-minute polling gap observed on clean switchover. **Baked into `playbooks/03_Configure_Patroni.yml` for fresh installs; only needed to retrofit an existing cluster. Not imported by `site.yml`.** |
 
 ## Default Values You Should Know

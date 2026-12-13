@@ -844,7 +844,7 @@ failover_on_backend_error = off
 search_primary_node_timeout = 10    # keep it short: pgpool cannot re-attach anything while it searches (measured: 60 gave a 60 s outage after an in-place restart)
 ```
 
-Do **not** deploy `failover.sh` or `follow_master.sh`. If an older install has them, delete them.
+No `failover.sh` or `follow_master.sh` is deployed.
 
 Only two things connect pgpool to Patroni, and both only read Patroni and tell the local pgpool which node leads: the `on_role_change` callback (`files/pgpool_role_signal.sh`, Phase 3) and the routing-role timer below (`reattach_nodes.sh` in playbook 04, every 5 s as `postgres`) that re-attaches the Patroni Leader when pgpool has it marked down (Patroni restarted PostgreSQL in place, and `auto_failback` only re-attaches standbys) and repeats the role correction if the callback was missed. Neither changes PostgreSQL.
 
@@ -1229,9 +1229,9 @@ Playbook 04 counts the connectable non-template databases on the primary and rec
 
 ---
 
-## Phase 6 — PMM (backup node `.153` + PG nodes) — optional, disabled by policy
+## Phase 6 — PMM (backup node `.153` + PG nodes) — optional
 
-> ⚠️ **PMM is disabled by policy** in `site.yml` (play 07 is commented out). The steps below are for reference if you re-enable it. The playbook installs the `pmm-client` package (not `pmm3-client`).
+> PMM is optional (play 07, which `site.yml` does not import). The playbook installs the `pmm-client` package (not `pmm3-client`).
 
 #### RHEL / CentOS / Stream 9
 

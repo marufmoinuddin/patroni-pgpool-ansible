@@ -20,19 +20,18 @@ To use dedicated witnesses: add an `[etcd_nodes]` group (odd member count) to `h
 
 ## Boot Ordering & Restart Policy
 
-- `etcd.service` now waits for `network-online.target`, never has its data directory wiped on re-runs, and uses `initial-cluster-state: existing` when member data already exists (fresh bootstrap still uses `new`).
+- `etcd.service` waits for `network-online.target`, keeps its data directory on re-runs, and uses `initial-cluster-state: existing` when member data already exists (fresh bootstrap still uses `new`).
 - `patroni.service` has `Requires=etcd.service` (co-located mode), `After=network-online.target`, an `ExecStartPre` that **waits up to `etcd_wait_timeout` (90s) for a reachable etcd endpoint**, and `Restart=on-failure` with `StartLimitIntervalSec=0` — it never gives up.
-- `pgpool.service` got `Restart=always` plus `network-online.target` ordering.
+- `pgpool.service` has `Restart=always` plus `network-online.target` ordering.
 - **Data-dir guards:** playbooks `02`/`03` refuse to run when the etcd or PostgreSQL data directory sits on volatile storage (tmpfs/ramfs) — data must survive reboots.
 
-> ⚠️ Re-running `site.yml` on a healthy cluster **no longer wipes etcd**. Only `etcd_force_reset: true` (fresh bootstrap / DR restore) wipes the DCS.
+> Re-running `site.yml` on a healthy cluster **keeps etcd data**. Only `etcd_force_reset: true` (fresh bootstrap / DR restore) wipes the DCS.
 
 ## pgpool Watchdog Hardening
 
-- `heartbeat_port` (default `9694`) is now defined everywhere — it **must differ** from `wd_port` (`9000`) or watchdog heartbeats collide.
-- Split-brain VIP protection comes from the watchdog quorum itself: a leader that loses quorum **resigns the delegate_ip** instead of serving the VIP alone. (`wd_quorum_exit` does not exist in pgpool-II 4.7 and is not set.)
+- `heartbeat_port` (default `9694`) **must differ** from `wd_port` (`9000`) or watchdog heartbeats collide.
+- Split-brain VIP protection comes from the watchdog quorum itself: a leader that loses quorum **resigns the delegate_ip** instead of serving the VIP alone.
 - `wd_authkey` is configurable via `watchdog_authkey` (identical on all nodes).
-- Duplicate config keys were removed from `pgpool.conf` (last-wins behaviour was a silent trap).
 
 ## Self-Healing (playbooks/06_Configure_Cluster_Health.yml)
 
@@ -83,9 +82,9 @@ Three settings come from these runs, not from theory:
 - **`tcp_keepalives_*` in the PostgreSQL parameters** (idle 30 s, interval 5 s, count 3). A pgpool node that loses power leaves half-open connections on every PostgreSQL node. With the OS default (2 hours) they used the connection slots and the new primary refused pgpool with "remaining connection slots are reserved".
 - **`search_primary_node_timeout = 10`**. pgpool's main process handles no attach request while it searches for a primary, so a long search (60 s was measured) delays re-attaching the new primary by the same amount.
 
-The 22 - 29 s after losing the VIP holder is pgpool's watchdog detection plus the VIP move. Shortening `wd_heartbeat_deadtime` did not help, so the defaults stay. Not measured: other PostgreSQL versions, Debian, TLS.
+The 22 - 29 s after losing the VIP holder is pgpool's watchdog detection plus the VIP move. The watchdog defaults stay: shortening `wd_heartbeat_deadtime` gave the same 22 - 29 s.
 
-## Known Limitation: the VIP in a Watchdog Split
+## The VIP in a Watchdog Split
 
 If the node holding the VIP stays alive but is cut off from its two peers (a switch or firewall fault, not a crash), the watchdog needs time to take the VIP away from it and give it to a node with quorum. Lab results on PostgreSQL 18 with TLS:
 
@@ -93,29 +92,25 @@ If the node holding the VIP stays alive but is cut off from its two peers (a swi
 - In one run both pgpool nodes held the VIP at the same sample (about +20 s); in the repeat, sampled every 3 s, one node held it at every sample. Treat a short overlap as possible.
 - **Data stayed safe in both runs.** pgpool does not decide who is primary, Patroni does. Writes sent to the isolated pgpool were refused (`cannot execute INSERT in a read-only transaction`) for the whole cut and never reached a demoted node; no row was lost or duplicated and there were no split-brain samples. The isolated node's own monitor reports `etcd quorum lost`, `no Patroni leader` and `pgpool watchdog quorum lost` (`cluster-health.timer`), which is the page.
 
-What to do about it: applications must reconnect and retry (they will see connection errors and read-only errors for tens of seconds), and a central monitor should alert on `sum(vip_present) > 1` over the nodes' textfile metrics held for more than a minute. Shortening `wd_heartbeat_deadtime` did not shorten the move in a lab test (22 - 29 s either way), so the watchdog defaults stay.
+What to do about it: applications must reconnect and retry (they will see connection errors and read-only errors for tens of seconds), and a central monitor should alert on `sum(vip_present) > 1` over the nodes' textfile metrics held for more than a minute.
 
 ## pgpool Timeouts Are in Milliseconds
 
-`connect_timeout` is in milliseconds (pgpool default 10000). It was once set to 10, meaning 10 ms: a lab test that added 30 ms of latency to one healthy standby made pgpool mark it down within 10 s. At the current value of 1000 the same test (30 ms and 200 ms) left all three backends `up`, and powering off the primary still gave a 25 s write gap. Keep `connect_timeout` well above the worst plausible round trip, and below `health_check_timeout`.
+`connect_timeout` is in milliseconds (pgpool default 10000). A value of 10 means 10 ms: in a lab test, 30 ms of added latency to one healthy standby made pgpool mark it down within 10 s. At the value used here, 1000, the same test (30 ms and 200 ms) left all three backends `up`, and powering off the primary gave a 25 s write gap. Keep `connect_timeout` well above the worst plausible round trip, and below `health_check_timeout`.
 
-## What About "All Hosts Down"?
+## All Hosts Down
 
-No HA topology survives every node dying at once — that is disaster recovery, not high availability. Documented restore path: bring etcd up first (members with `initial-cluster-state: existing`), then Patroni on one node, then the rest — or restore from pgBackRest if data is unrecoverable. The fixes above buy you: **losing any single host** (or two, with 5-node etcd) with **no total outage**.
+Losing every node at once is disaster recovery. Restore path: bring etcd up first (members with `initial-cluster-state: existing`), then Patroni on one node, then the rest — or restore from pgBackRest if data is unrecoverable. The measures above give you: **losing any single host** (or two, with 5-node etcd) with **no total outage**.
 
-## Named Architectural Finding: DCS is a Single Point of Failure for Write Availability
+## DCS Availability and Write Availability
 
-> **Finding (confirmed by Test 3 — mixed/cascading failure, 2026-08-11):**
-> **etcd is a single point of failure for *write availability* in this architecture.** During Test 3, two of three PostgreSQL nodes were fully healthy throughout, and yet **all writes stopped completely** because the etcd cluster lost quorum (one member killed + 30% packet loss between the two survivors made a 2-of-3 quorum unreachable). The cluster correctly chose **safe-unavailable** (zero primaries, read-only, no split-brain, no data loss — 53/53 confirmed writes survived), but the outcome stands: a healthy database cannot accept writes without a healthy DCS.
->
-> **Implication:** DCS availability is the upper bound on write availability. Any failure that degrades etcd quorum — even while every Postgres node is healthy — takes the entire cluster read-only.
->
-> **Proposed mitigation (cross-ref DCS Redundancy above):** decouple the DCS failure domain from the database failure domain so a DB-host problem cannot take quorum down with it. Concrete options, in increasing order of cost:
-> 1. **Dedicated etcd witness nodes** (`etcd_group: "etcd_nodes"`) — etcd no longer co-locates with Postgres, so a DB host crash never touches quorum.
-> 2. **5-node etcd topology** — tolerates two concurrent etcd losses, end-to-end, instead of one.
-> 3. Combination of the above (dedicated witnesses *and* 5 members) for the strongest separation.
->
-> This is an architectural recommendation for a follow-up decision — **not a blocker** for the current single-host-loss HA guarantees, which are unaffected.
+Writes need a healthy etcd quorum. If quorum is lost, the cluster becomes read-only: zero primaries, no split-brain, no data loss (53/53 confirmed writes survived a test with one etcd member killed and 30 % packet loss between the other two). Keep etcd quorum independent of the database hosts:
+
+1. **Dedicated etcd witness nodes** (`etcd_group: "etcd_nodes"`): a DB host crash never touches quorum.
+2. **5-node etcd topology**: tolerates two concurrent etcd losses instead of one.
+3. Both together for the strongest separation.
+
+The single-host-loss guarantees above hold with the default co-located topology.
 
 ---
 

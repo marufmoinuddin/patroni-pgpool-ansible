@@ -1,6 +1,6 @@
 # Authentication: what uses which method
 
-The stack uses SCRAM-SHA-256 for every database login. One MD5 use remains, and it cannot be removed.
+The stack uses SCRAM-SHA-256 for every database login. The one MD5 use is the pgpool PCP admin hash.
 
 | Path | Method | Where it is set |
 |------|--------|-----------------|
@@ -16,15 +16,15 @@ The stack uses SCRAM-SHA-256 for every database login. One MD5 use remains, and 
 
 `pcp.conf` holds an MD5 hash of the PCP admin password, because that is the only format pgpool-II 4.7 documents for the file. It guards only the `pcp_*` control channel, not database access. Use a long random `pcp_password` that is not reused, and firewall port 9898 to the DB nodes. PCP has no access list, and the switchover signal script calls PCP on the other pgpool nodes, so the listener has to stay reachable between them.
 
-The PCP user is no longer a PostgreSQL role. Older deployments may still have the role; drop it if nothing else uses it.
+The PCP user is a pgpool user, not a PostgreSQL role.
 
 ## pgpool passwords
 
-pgpool needs the real passwords to complete the SCRAM exchange, so `pool_passwd` and the `health_check_password` and `sr_check_password` lines hold them, readable by the postgres user only. With `pgpool_encrypt_passwords: true` they are AES-256 encrypted with `pg_enc` instead, using one key shared by all pgpool nodes. That option is off by default because it has not been run on a cluster.
+pgpool needs the real passwords to complete the SCRAM exchange, so `pool_passwd` and the `health_check_password` and `sr_check_password` lines hold them, readable by the postgres user only. With `pgpool_encrypt_passwords: true` they are AES-256 encrypted with `pg_enc` instead, using one key shared by all pgpool nodes. That option is off by default.
 
 ## Application users
 
-pgpool authenticates every client itself, so a role that exists in PostgreSQL but not in `pool_passwd` is refused through the VIP with `pool_passwd file does not contain an entry for "<role>"` (found in the first lab run). List the application roles in `pgpool_app_users` (`name` and `password`) in `variables.yaml` and re-run play 04. The role still has to be created in PostgreSQL with the same password.
+pgpool authenticates every client itself, so a role that exists in PostgreSQL but not in `pool_passwd` is refused through the VIP with `pool_passwd file does not contain an entry for "<role>"`. List the application roles in `pgpool_app_users` (`name` and `password`) in `variables.yaml` and re-run play 04. The role still has to be created in PostgreSQL with the same password.
 
 ## Checking a running cluster
 

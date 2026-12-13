@@ -6,7 +6,7 @@
 
 ## 1. Prerequisites
 
-- **4 VMs**: CentOS Stream 9 / RHEL 9, Debian 12, or Ubuntu. Three become DB nodes (`pg_nodes`), one is the backup node (`pg_backrest`). They need root SSH access (a sudo user is untested) and outbound internet access to the Percona, PGDG and EPEL repositories.
+- **4 VMs**: CentOS Stream 9 / RHEL 9, Debian 12, or Ubuntu. Three become DB nodes (`pg_nodes`), one is the backup node (`pg_backrest`). They need root SSH access and outbound internet access to the Percona, PGDG and EPEL repositories.
 - **A control machine** with **ansible-core 2.16 or newer** and the one extra collection this repo uses:
   ```bash
   pip install ansible-core            # or your distro's ansible-core package

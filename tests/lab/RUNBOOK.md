@@ -45,8 +45,6 @@ done
 
 Pass: every recap shows `failed=0 unreachable=0`. **If one fails:** save the log, run `ansible-playbook … -vvv` for that playbook only, and send me the failing task and its output. Do not edit the playbook on the node.
 
-Things that have never run and are most likely to need a small fix: the playbook 00 shell measurements, the sysctl and hugepage task in 03, the live database recount in 04, the new timers in 05 and 06.
-
 ## L3. Is the cluster what the calculator said?
 
 ```bash

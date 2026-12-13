@@ -1,6 +1,6 @@
 # pgpool-II — The Traffic Controller
 
-> **Scope:** What pgpool-II does in this architecture, what it deliberately does NOT do, the watchdog/VIP mechanism, and how applications connect.
+> **Scope:** What pgpool-II does in this architecture, which tasks stay with Patroni, the watchdog/VIP mechanism, and how applications connect.
 
 ---
 
@@ -17,9 +17,9 @@ pgpool-II sits between applications and PostgreSQL. It provides:
 | **Backend health** | Health checks (`health_check_period`) detect a dead backend so pgpool stops sending queries to it |
 | **PCP (Pgpool Control Protocol)** | Administrative interface for `pcp_*` commands (attach/detach nodes, promote, etc.) |
 
-## What pgpool-II Does NOT Do
+## Tasks Held by Patroni
 
-| Not pgpool-II's Job | Handled By |
+| Task | Handled By |
 |---------------------|------------|
 | PostgreSQL replication management | Patroni |
 | Leader election for PostgreSQL | Patroni + etcd |
@@ -46,7 +46,7 @@ In `pgpool.conf`, `failover_command`, `failback_command` and `follow_primary_com
 
 ```
 Patroni's Domain (Data Plane):
-├── Which PostgreSQL node is primary?
+├── Which PostgreSQL node is primary
 ├── Streaming replication setup
 ├── Failover / switchover execution
 ├── Replication slot management
@@ -54,7 +54,7 @@ Patroni's Domain (Data Plane):
 └── Timeline history
 
 pgpool-II's Domain (Access Plane):
-├── Where do applications connect? (VIP)
+├── Where applications connect (VIP)
 ├── Connection pooling
 ├── Query routing (read/write split)
 ├── Backend health monitoring

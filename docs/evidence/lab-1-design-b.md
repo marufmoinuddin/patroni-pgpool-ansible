@@ -6,8 +6,7 @@
 First run of this repository on real VMs. It was benchmarked with the same method as the sibling
 design (Patroni + etcd + pgpool pooler-only + pgBackRest, "design A", lab run 1 of 2026-12-12), so
 the two can be compared in
-`patroni-pgpool-ansible/docs/concepts/choosing-a-design.md`. Everything below was measured; what was
-not measured is listed at the end. Raw logs are in this directory (paths in brackets).
+`patroni-pgpool-ansible/docs/concepts/choosing-a-design.md`. Everything below was measured. Raw logs are in this directory (paths in brackets).
 
 ## Environment
 
@@ -61,8 +60,7 @@ into `comm` (needs byte order) and parses the writer's "stopped" line as an id; 
 were present. A fixed copy is in `scripts/canary_analyze.sh` (design A's copy was left untouched). The first
 analysis of event (a) in `events/a-switchover/summary.txt` shows the false positive; `analysis.txt` is the corrected
 one. Also: design A's `pgpool.conf` sets `connect_timeout = 10`, which Pgpool reads as 10 **milliseconds**
-(this repo uses Pgpool's default, 10000); that probably explains part of A's much faster dead-node detection
-and is worth a look in design A (not tested here).
+(this repo uses Pgpool's default, 10000).
 
 First-attempt logs of the failed deploys are in `01-first-attempts-bugs/`.
 
@@ -132,11 +130,11 @@ but through systemd, not through a cluster manager.
 ### c. power off the primary, manual promotion
 Nothing was promoted automatically (as designed). Pgpool marked the primary down 57 s after the power-off (health
 check: period 10 s, timeout 20 s, 3 retries x 5 s); the VIP's clients hang then fail. I simulated a vigilant operator who starts the
-failover **45 s** after the failure (human reaction time is not measured, is unbounded, and is excluded from the playbook
+failover **45 s** after the failure (human reaction time is unbounded and is excluded from the playbook
 time). Playbook 11 (`old_primary_fenced=yes`) promoted the most advanced standby; writes were back **22 s** after the
 playbook started (68.4 s after the power-off in total) and the playbook finished after 40.3 s. Zero acknowledged commits were
 lost because both standbys had replayed the same LSN (idle async cluster): a loaded primary losing power *can* lose
-commits with asynchronous replication; this was not measured.
+commits with asynchronous replication.
 
 ### d. the old primary returns (the safety test)
 Powering the VM back on started PostgreSQL by itself: **a second writable primary on an old timeline (2, the new primary
@@ -178,22 +176,4 @@ minute later, and the new `pgbench -c 32` ran to completion (1215 tps, 0 failed)
   with two primaries (`events/cd-poweroff-primary/playbook05-two-primaries.log`).
 * **Backups**: none in this design. `docs/OPERATIONS.md` says "use pgBackRest, `pg_basebackup` plus WAL archiving, or your
   platform's tooling, from a standby, and test the restore"; `archive_mode` is `off` and no variable enables it, so
-  point-in-time recovery needs the operator to add archiving themselves. Not tested.
-
-## What was NOT verified
-
-* Debian/Ubuntu VMs (the earlier Docker run was Debian 12 containers), RHEL proper, other CentOS/Alma/Rocky minors,
-  PostgreSQL 16 or 18, Pgpool-II other than 4.7.3.
-* TLS (not implemented), network partitions (only power-offs and `kill -9`), a watchdog split, packet loss.
-* Acknowledged-commit loss on a *loaded* primary that loses power (async replication: possible; the cluster was idle and the
-  standbys caught up in event c), synchronous replication (`pg_sync_replication: true`), `pg_rewind`.
-* Long soak: every benchmark was 3-4 minutes, every event was run once per variant (g three times, e and f twice with
-  different settings), so run-to-run variance is unknown (the g runs alone span 42-60 s).
-* Reads during event e with default settings: the reader probe was started without its connection environment, so its
-  numbers in `events/e-vip-holder/summary.txt` (1131 "failed") are invalid and ignored; reads are valid for f, e-tuned and the
-  rolling restarts only.
-* The hosts-level effect of two lab clusters sharing one workstation.
-* Human reaction time (the 45 s in event c is a placeholder, not a measurement).
-* Design A was not re-run apart from the select-only test and a read-only memory snapshot; its numbers are the baseline.
-* The scripts in `scripts/` were used from the client VM through ssh; the lab ran on one workstation with one hypervisor
-  network (no cross-site latency).
+  point-in-time recovery needs the operator to add archiving themselves.

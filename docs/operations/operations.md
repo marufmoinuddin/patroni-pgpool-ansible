@@ -91,9 +91,9 @@ sudo -iu postgres pgbackrest --stanza=pgcluster --type=incr backup
 
 `restore` runs on the **DB node that receives the data**, not on the backup node (which has no PostgreSQL). Do not start Patroni on a point-in-time restore: it erases the recovery target and replays everything. The tested procedures (check a backup, look at old data in a scratch copy, restore the whole cluster to a point in time) are in [Runbooks](runbooks.md), section 9.
 
-## Monitoring (PMM) — optional, disabled by policy
+## Monitoring (PMM) — optional
 
-PMM is **disabled by policy** in `site.yml` (play 07 is commented out). If you re-enable it:
+PMM is installed by play 07, which `site.yml` does not import; enable it there to use PMM:
 
 - **Web UI:** `https://192.168.122.153:443` — PostgreSQL Overview, replication graphs, query analytics
 - **CLI from any PG node:**
@@ -103,7 +103,7 @@ PMM is **disabled by policy** in `site.yml` (play 07 is commented out). If you r
   pmm-admin add postgresql   # add a PostgreSQL service
   ```
 
-Without PMM, cluster health is still monitored by playbook 06's `cluster_health.sh` (see below).
+Cluster health is monitored by playbook 06's `cluster_health.sh` with or without PMM (see below).
 
 ## Health & Self-Healing (installed by playbook 06)
 
@@ -121,7 +121,7 @@ tail -f /var/log/patroni/leader_events.log
 
 ## Routine
 
-- **Rehearse monthly.** Do a planned switchover and a leader kill on a schedule; a cluster you never test is a false promise.
+- **Rehearse monthly.** Do a planned switchover and a leader kill on a schedule.
 - **Lag budget.** `maximum_lag_on_failover` (1 MB by default) stops a far-behind replica from being promoted. Raise it to 100 MB–1 GB for busy workloads if you prefer availability over zero loss.
 - **Back up etcd too.** It holds the cluster state under `/<patroni_namespace>/<patroni_scope>`. Check with `etcdctl get --keys-only --prefix /` and include `etcdctl snapshot save` in the backup plan.
 - **Backups are scheduled by playbook 05** (full, differential and check timers) and verified weekly (`pgbackrest verify` on the backup node, a scratch restore on the DB nodes). Check `systemctl list-timers 'pgbackrest*'` and `systemctl --failed`.

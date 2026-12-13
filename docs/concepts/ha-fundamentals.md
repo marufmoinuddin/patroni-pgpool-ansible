@@ -75,7 +75,7 @@ Without slots, a slow or disconnected replica could cause the primary to recycle
 
 Patroni elects its leader with a TTL lock in etcd, whose Raft consensus makes sure only one node can hold it. [Patroni Internals](patroni-internals.md) walks through the lock, its expiry and a failover step by step.
 
-## Why etcd? Because It Provides:
+## What etcd Provides
 
 - **Strong consistency** — linearizable reads/writes via Raft
 - **TTL/leases** — automatic lock expiration

@@ -11,11 +11,11 @@
 | db1 (`percona-node-1`) | 192.168.122.150 | PostgreSQL 16, Patroni, etcd, pgpool-II |
 | db2 (`percona-node-2`) | 192.168.122.151 | PostgreSQL 16, Patroni, etcd, pgpool-II |
 | db3 (`percona-node-3`) | 192.168.122.152 | PostgreSQL 16, Patroni, etcd, pgpool-II |
-| db-backup (`percona-pgbackrest`) | 192.168.122.153 | pgBackRest server (+ PMM Server Docker container — **optional, disabled by policy**) |
+| db-backup (`percona-pgbackrest`) | 192.168.122.153 | pgBackRest server (+ optional PMM Server Docker container) |
 
 **Applications connect to the Virtual IP `192.168.122.200:9999`** (served by whichever node is the pgpool-II watchdog leader).
 
-## Why 3 Database Nodes?
+## Three Database Nodes
 
 - **PostgreSQL:** 1 primary + 2 replicas (tolerates 1 replica loss and still has HA)
 - **etcd:** 3 nodes = quorum of 2 (tolerates 1 etcd node loss)

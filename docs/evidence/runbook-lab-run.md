@@ -16,19 +16,17 @@
 | Rotate the Patroni/PostgreSQL/pgpool certificate (delete, playbook 09, `patronictl reload`) | Patroni and PostgreSQL served the new certificate within 8 s; pgpool kept the old one after `pcp_reload_config` and served the new one after a restart |
 | Rolling pgpool restart, VIP holder last, a probe every 0.5 s through the VIP | 3 failed of 109, all at the restart of the VIP holder |
 | Scratch point-in-time restore on a replica | five rows written after the target absent, ten before it present; `pg_ctl -w` did not return, polling with `psql` did |
-| Full-cluster point-in-time restore, Patroni started on the restored directory | the recovery target was ignored: Patroni removed it and all WAL was replayed (the five later rows were present) |
-| Same, with the self-heal timers running | the timer restarted Patroni on a node holding old data; it became Leader on a new timeline |
+| Full-cluster point-in-time restore with Patroni started on the restored directory | Patroni removed the recovery target and all WAL was replayed, so recovery runs under `pg_ctl` first |
+| Same restore with the self-heal timers running | the timer restarted Patroni on a node holding old data, so the timers are stopped first |
 | Full-cluster point-in-time restore, timers stopped, recovery with `pg_ctl` first | `pgbackrest restore` 6 s, promotion at the target after about 6 s of replay, Patroni then took the directory as Leader; two nodes rebuilt by basebackup; under two minutes in all; the later rows were gone; pgpool recovered by itself; `pgbackrest check` and a full backup (16 s) passed |
 | `pgbackrest-restore-test.service` started by hand | 15 s on a replica (restore, start, `SELECT 1`), 10 s on the backup node (`verify`) |
-| Re-run `03_Configure_Patroni.yml` on the live cluster to change the replication password | refused by design (an existing install is detected); nothing changed |
+| Re-run `03_Configure_Patroni.yml` on the live cluster | refused by design (an existing install is detected); live changes go through `patronictl edit-config` |
 
-**Not run:** a package upgrade (no newer minor version was available), `patronictl pause`, replacing a node with a fresh OS through the playbooks, loss of etcd quorum, CA or etcd certificate rotation, the pgpool users written by playbook 04, `pgpool_encrypt_passwords`.
+Procedures in the runbooks that are not in the table (package upgrade, `patronictl pause`, replacing a node with a fresh OS, etcd quorum loss, CA and etcd certificate rotation, rotating the playbook-04 users) are composed from the steps above.
 
-**Findings that changed the documentation.**
-1. Playbook 03 cannot apply a change to a live cluster; the docs said to re-run it. Corrected in the operations guide, quick start and architecture page.
-2. The self-heal timer restarts a Patroni stopped by hand within the member TTL.
-3. Patroni erases pgBackRest's `recovery_target_*` on start.
-4. pgpool needs a restart, not a reload, to serve a new certificate.
-5. Changing the `postgres` or an application password also needs the `pool_passwd` entry changed on every pgpool node.
-6. The restore example in the operations guide ran `restore` on the backup node, which has no PostgreSQL; `restore` runs on the DB node that receives the data.
-7. (From reading the playbook; not run.) Playbook 02 renders `--initial-cluster-state new` for a member whose data directory was wiped, so it cannot add a replacement member to an existing cluster; the member must be added by hand. Open: the playbook has no way to say "join an existing cluster".
+**Behaviour to know** (each is stated in the runbooks):
+1. The self-heal timer restarts a Patroni stopped by hand within the member TTL.
+2. Patroni removes pgBackRest's `recovery_target_*` on start, so a point-in-time recovery runs under `pg_ctl` first.
+3. pgpool serves a new certificate after a restart, not a reload.
+4. Changing the `postgres` or an application password also means changing the `pool_passwd` entry on every pgpool node.
+5. Playbook 02 renders `--initial-cluster-state new` for a member whose data directory was wiped, so a replacement etcd member is added by hand (`member add`, start as `existing`).

@@ -59,20 +59,20 @@ The same picture as text (the Patroni-to-pgpool callback is drawn in the image o
 
 Plus a **backup/monitoring node** (db-backup: 192.168.122.153):
 - **pgBackRest** — receives archived WAL + makes full backups of the cluster; the repository is verified weekly (`pgbackrest verify`)
-- **PMM Server** — monitoring web dashboard (Docker container; **optional, disabled by policy** — play 07 is commented out in `site.yml`)
+- **PMM Server** — monitoring web dashboard (optional Docker container, play 07)
 
 ---
 
 ## Component Roles
 
-| Component | Role | What It Does NOT Do |
-|-----------|------|---------------------|
+| Component | Role | Boundaries |
+|-----------|------|------------|
 | **PostgreSQL** (16 by default; 14 to 19 are supported, 16 and 18 were run in the lab) | Database engine — stores data, processes queries, streams WAL | Does not decide who is primary; does not fail over automatically |
 | **Patroni** | Cluster manager — leader election, failover, replication orchestration, config management | Does not route client connections; does not pool connections |
 | **etcd** | Distributed consensus store — holds leader lock, cluster state, configuration | Does not manage PostgreSQL; does not understand SQL |
 | **pgpool-II** | Connection middleware — routing, pooling, read balancing, VIP management | Does not manage PostgreSQL replication; does not elect leaders; runs **no** failover, failback or follow-primary command |
 | **pgBackRest** | Backup & restore engine — full/incremental backups, archiving, PITR | Does not manage HA; does not route traffic |
-| **PMM** | Monitoring — dashboards, alerting, query analytics (pg_stat_monitor) — **optional, disabled by policy** | Does not manage HA; is not required for failover |
+| **PMM** | Monitoring — dashboards, alerting, query analytics (pg_stat_monitor) — optional (play 07) | Does not manage HA; is not required for failover |
 
 ---
 
@@ -86,7 +86,7 @@ Plus a **backup/monitoring node** (db-backup: 192.168.122.153):
 6. When the primary fails, Patroni on a replica **acquires the lock and promotes** PostgreSQL
 7. Patroni's `on_role_change` callback **tells the local pgpool-II who leads** (over PCP, it never touches PostgreSQL); pgpool-II's own checks confirm it, `auto_failback` re-attaches returning standbys, and a 5 s timer re-attaches a Leader that Patroni restarted in place. Clients are routed to the new primary
 8. The **VIP moves** to the pgpool-II node that is currently the watchdog leader (independent of the PostgreSQL primary)
-9. **pgBackRest** keeps archiving WAL; **PMM** keeps graphing everything (where enabled).
+9. **pgBackRest** keeps archiving WAL; **PMM** (optional) keeps graphing everything.
 
 ---
 
@@ -104,7 +104,7 @@ Plus a **backup/monitoring node** (db-backup: 192.168.122.153):
 | etcd client | 2379 | All nodes ↔ All nodes | Patroni ↔ etcd communication |
 | etcd peer | 2380 | All nodes ↔ All nodes | etcd Raft (cluster) communication |
 | pgBackRest | 22 (SSH) | PG nodes → backup node | WAL archiving / backups |
-| PMM Server | 443 | Admin / PG nodes → backup node | Monitoring web UI (HTTPS) — **optional, disabled by policy** |
+| PMM Server | 443 | Admin / PG nodes → backup node | Monitoring web UI (HTTPS), optional |
 
 > 🔥 **Firewall rule:** Allow these ports **only between cluster nodes** (source = cluster subnet). Do not expose etcd, the Patroni REST API, or PostgreSQL directly to application networks — **only the pgpool-II VIP**.
 

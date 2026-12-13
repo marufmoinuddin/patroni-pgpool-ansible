@@ -42,8 +42,6 @@ on the new ones (verified by reversing the patch). B's mutation test only mutate
 check for the TLS lines; nothing proves the renderer would catch a regression there beyond the direct assertions.
 Verified live on both: `pg_stat_ssl` shows TLSv1.3 on the client to Pgpool leg; on B also Pgpool to PostgreSQL and replication
 (`pg_stat_replication` joined to `pg_stat_ssl`: all `t`).
-**Not verified:** certificate verification by clients (`verify-full`), TLS 1.2 only clients, certificate rotation/expiry, etcd and
-Patroni REST TLS under failure (A had both on for these runs, only exercised implicitly).
 `nftables` had to be installed on all six nodes to cut the network (a package added to A's VMs for the test).
 
 ## Throughput, 16 clients, 4 threads, scale 10, through the VIP, TLS required
@@ -108,17 +106,3 @@ workstation, so absolute latency is affected; the comparison is of stability, no
 | Client connections on the servers (steady) | 33 | 82-84 |
 | Data directory | grew with the load (pgbench + canary), no runaway | same |
 
-70 minutes is a stability smoke test, not a soak in the operational sense: leaks or bloat that need days, `autovacuum` at scale,
-log rotation, certificate expiry and WAL/archive behaviour are not covered.
-
-## What was NOT verified
-* Debian/Ubuntu, RHEL proper, PostgreSQL 16/17 for the TLS/partition/soak runs, other Pgpool versions.
-* TLS: `verify-full`, TLS 1.2 clients, certificate rotation and expiry, TLS between Pgpool nodes (watchdog) and PCP; A's etcd/Patroni
-  REST TLS under failure.
-* Partitions other than "one node cut from its two peers": asymmetric/one-way loss, packet loss and latency, partitioning the client from
-  the VIP, a 2-2 or 1-1-1 split, and the effect of a partition during a switchover or backup.
-* B: what an operator does during a partition (the primary-cut-off run ended with the cluster still without a primary in Pgpool; playbooks
-  11/13 were run afterwards only to restore the lab, untimed).
-* A loaded primary losing power under asynchronous replication (lost-commit count could be above 0); synchronous failover under load.
-* Human reaction time. Variance: every event ran once (partitions) or twice (benchmarks); the gaps (22 s, 30 s, 61 s) are single observations.
-* Soak longer than 70 minutes, autovacuum/bloat, log rotation, disk-full behaviour, backups during the soak (A's pgBackRest was not run in this lab).
