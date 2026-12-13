@@ -6,6 +6,12 @@
 
 ## Component Diagram
 
+![Overview: clients, pgpool-II, three Patroni + PostgreSQL nodes with etcd, the pgBackRest repository and Ansible](architecture-overview.png)
+
+*Simplified overview.* In the cluster pgpool-II runs on all three database nodes (watchdog, one VIP), replication flows from the current Patroni leader to both standbys, and Patroni's `on_role_change` callback tells pgpool which node leads. The detailed diagram below shows these.
+
+### Detailed diagram
+
 ![Architecture: applications, the pgpool-II watchdog cluster with the VIP, PostgreSQL with Patroni, etcd, and the pgBackRest node](architecture.svg)
 
 The same picture as text (the Patroni-to-pgpool callback is drawn in the image only):
