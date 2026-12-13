@@ -64,6 +64,10 @@ See the full [Quick Start guide](docs/getting-started/quick-start.md) for prereq
 
 ## Architecture at a Glance
 
+![Overview: clients, pgpool-II, three Patroni + PostgreSQL nodes with etcd, the pgBackRest repository and Ansible](docs/concepts/architecture-overview.png)
+
+*Simplified overview:* pgpool-II runs on all three database nodes (watchdog, one VIP), and replication flows from the current Patroni leader to both standbys. The detailed diagram is below.
+
 ```
 App → pgpool-II VIP 192.168.122.200:9999 (watchdog cluster, 3 nodes)
         ↓
