@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 810" width="1000" height="810" font-family="Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+  <title id="t">Patroni + etcd + pgpool-II (pooler only) + pgBackRest architecture</title>
+  <desc id="d">Applications connect to a virtual IP held by one of three pgpool-II nodes. Patroni decides which PostgreSQL node is primary using etcd and tells pgpool through a callback. PostgreSQL nodes stream to each other and archive WAL to a pgBackRest node.</desc>
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#37474f"/></marker>
+    <marker id="arb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1565c0"/></marker>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2e7d32"/></marker>
+  </defs>
+  <rect width="1000" height="810" fill="#ffffff"/>
+
+  <!-- applications -->
+  <rect x="330" y="14" width="340" height="44" rx="8" fill="#eceff1" stroke="#37474f" stroke-width="1.5"/>
+  <text x="500" y="41" text-anchor="middle" font-size="15" fill="#263238" font-weight="bold">Applications</text>
+  <line x1="500" y1="58" x2="500" y2="104" stroke="#37474f" stroke-width="2" marker-end="url(#ar)"/>
+  <text x="512" y="86" font-size="12" fill="#263238">VIP :9999 (TLS optional)</text>
+
+  <!-- pgpool group -->
+  <rect x="20" y="106" width="740" height="170" rx="10" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+  <text x="34" y="128" font-size="13" fill="#0d47a1" font-weight="bold">pgpool-II watchdog cluster: connection pooling, read balancing, the VIP. It runs no failover command.</text>
+  <g font-size="13" fill="#263238">
+    <rect x="40" y="144" width="200" height="110" rx="8" fill="#ffffff" stroke="#1565c0" stroke-width="1.5"/>
+    <text x="140" y="166" text-anchor="middle" font-weight="bold">db1: pgpool-II</text>
+    <text x="140" y="186" text-anchor="middle" font-size="12">holds the VIP now</text>
+    <text x="140" y="206" text-anchor="middle" font-size="12">auto_failback re-attaches</text>
+    <text x="140" y="222" text-anchor="middle" font-size="12">standbys, 5 s timer re-attaches</text>
+    <text x="140" y="238" text-anchor="middle" font-size="12">the Leader</text>
+    <rect x="280" y="144" width="200" height="110" rx="8" fill="#ffffff" stroke="#1565c0" stroke-width="1.5"/>
+    <text x="380" y="166" text-anchor="middle" font-weight="bold">db2: pgpool-II</text>
+    <text x="380" y="186" text-anchor="middle" font-size="12">watchdog standby</text>
+    <rect x="520" y="144" width="200" height="110" rx="8" fill="#ffffff" stroke="#1565c0" stroke-width="1.5"/>
+    <text x="620" y="166" text-anchor="middle" font-weight="bold">db3: pgpool-II</text>
+    <text x="620" y="186" text-anchor="middle" font-size="12">watchdog standby</text>
+  </g>
+  <line x1="240" y1="200" x2="280" y2="200" stroke="#1565c0" stroke-width="1.5" marker-start="url(#arb)" marker-end="url(#arb)"/>
+  <line x1="480" y1="200" x2="520" y2="200" stroke="#1565c0" stroke-width="1.5" marker-start="url(#arb)" marker-end="url(#arb)"/>
+  <text x="380" y="270" text-anchor="middle" font-size="11" fill="#0d47a1">watchdog :9000 + heartbeat :9694, quorum 2 of 3</text>
+
+  <!-- PostgreSQL group -->
+  <rect x="20" y="336" width="740" height="222" rx="10" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+  <text x="250" y="358" font-size="13" fill="#1b5e20" font-weight="bold">PostgreSQL + Patroni: Patroni alone decides who is primary</text>
+  <g font-size="13" fill="#263238">
+    <rect x="40" y="374" width="200" height="140" rx="8" fill="#ffffff" stroke="#2e7d32" stroke-width="2.5"/>
+    <text x="140" y="396" text-anchor="middle" font-weight="bold">db1: PostgreSQL PRIMARY</text>
+    <text x="140" y="416" text-anchor="middle" font-size="12">:5432, Patroni Leader :8008</text>
+    <text x="140" y="436" text-anchor="middle" font-size="12">on_role_change callback</text>
+    <text x="140" y="452" text-anchor="middle" font-size="12">softdog watchdog (fencing)</text>
+    <text x="140" y="472" text-anchor="middle" font-size="12">tcp_keepalives on the server</text>
+    <text x="140" y="498" text-anchor="middle" font-size="11" fill="#1b5e20">writes and reads</text>
+    <rect x="280" y="374" width="200" height="140" rx="8" fill="#ffffff" stroke="#2e7d32" stroke-width="1.5"/>
+    <text x="380" y="396" text-anchor="middle" font-weight="bold">db2: PostgreSQL replica</text>
+    <text x="380" y="416" text-anchor="middle" font-size="12">:5432, Patroni follower</text>
+    <text x="380" y="436" text-anchor="middle" font-size="12">quorum synchronous standby</text>
+    <text x="380" y="498" text-anchor="middle" font-size="11" fill="#1b5e20">reads (load balanced)</text>
+    <rect x="520" y="374" width="200" height="140" rx="8" fill="#ffffff" stroke="#2e7d32" stroke-width="1.5"/>
+    <text x="620" y="396" text-anchor="middle" font-weight="bold">db3: PostgreSQL replica</text>
+    <text x="620" y="416" text-anchor="middle" font-size="12">:5432, Patroni follower</text>
+    <text x="620" y="436" text-anchor="middle" font-size="12">quorum synchronous standby</text>
+    <text x="620" y="498" text-anchor="middle" font-size="11" fill="#1b5e20">reads (load balanced)</text>
+  </g>
+  <path d="M240,450 L280,450" stroke="#2e7d32" stroke-width="2" marker-end="url(#arr)"/>
+  <path d="M140,514 L140,524 L620,524 L620,514" fill="none" stroke="#2e7d32" stroke-width="2" marker-end="url(#arr)"/>
+  <text x="380" y="546" text-anchor="middle" font-size="11" fill="#1b5e20">streaming replication (ANY 1 of 2 standbys must confirm)</text>
+
+  <!-- pgpool to postgres: queries -->
+  <line x1="380" y1="278" x2="380" y2="334" stroke="#37474f" stroke-width="2" marker-end="url(#ar)"/>
+  <line x1="620" y1="278" x2="620" y2="334" stroke="#37474f" stroke-width="2" marker-end="url(#ar)"/>
+  <text x="392" y="298" font-size="11" fill="#263238">queries: writes to the primary,</text>
+  <text x="392" y="312" font-size="11" fill="#263238">reads balanced; health + lag checks</text>
+
+  <!-- callback -->
+  <path d="M96,374 L96,256" fill="none" stroke="#e65100" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#ar)"/>
+  <text x="106" y="298" font-size="11" fill="#bf360c">callback → PCP:</text>
+  <text x="106" y="312" font-size="11" fill="#bf360c">"db1 leads"</text>
+
+  <!-- etcd group -->
+  <rect x="20" y="596" width="740" height="130" rx="10" fill="#fff8e1" stroke="#f9a825" stroke-width="1.5"/>
+  <text x="34" y="618" font-size="13" fill="#6d4c00" font-weight="bold">etcd cluster (3 nodes, Raft): leader lock with a TTL, the single source of truth for leadership</text>
+  <g font-size="13" fill="#263238">
+    <rect x="40" y="632" width="200" height="74" rx="8" fill="#ffffff" stroke="#f9a825" stroke-width="1.5"/>
+    <text x="140" y="656" text-anchor="middle" font-weight="bold">etcd (db1) :2379/2380</text>
+    <text x="140" y="676" text-anchor="middle" font-size="12">or dedicated witness nodes</text>
+    <rect x="280" y="632" width="200" height="74" rx="8" fill="#ffffff" stroke="#f9a825" stroke-width="1.5"/>
+    <text x="380" y="656" text-anchor="middle" font-weight="bold">etcd (db2)</text>
+    <rect x="520" y="632" width="200" height="74" rx="8" fill="#ffffff" stroke="#f9a825" stroke-width="1.5"/>
+    <text x="620" y="656" text-anchor="middle" font-weight="bold">etcd (db3)</text>
+  </g>
+  <line x1="450" y1="558" x2="450" y2="594" stroke="#6d4c00" stroke-width="2" marker-start="url(#ar)" marker-end="url(#ar)"/>
+  <text x="462" y="580" font-size="11" fill="#6d4c00">Patroni ⇄ etcd (leader key, config)</text>
+
+  <!-- backup node -->
+  <rect x="790" y="336" width="190" height="222" rx="10" fill="#f3e5f5" stroke="#6a1b9a" stroke-width="1.5"/>
+  <text x="885" y="360" text-anchor="middle" font-size="13" fill="#4a148c" font-weight="bold">db-backup</text>
+  <text x="885" y="384" text-anchor="middle" font-size="12" fill="#263238">pgBackRest repository</text>
+  <text x="885" y="404" text-anchor="middle" font-size="12" fill="#263238">full + diff backups</text>
+  <text x="885" y="424" text-anchor="middle" font-size="12" fill="#263238">WAL archive (PITR)</text>
+  <text x="885" y="444" text-anchor="middle" font-size="12" fill="#263238">weekly verify,</text>
+  <text x="885" y="460" text-anchor="middle" font-size="12" fill="#263238">scratch restore test</text>
+  <text x="885" y="500" text-anchor="middle" font-size="11" fill="#4a148c">(PMM: optional,</text>
+  <text x="885" y="514" text-anchor="middle" font-size="11" fill="#4a148c">disabled by policy)</text>
+  <line x1="720" y1="450" x2="788" y2="450" stroke="#6a1b9a" stroke-width="2" marker-end="url(#ar)" stroke-dasharray="1 0"/>
+  <text x="755" y="438" text-anchor="middle" font-size="10" fill="#4a148c">SSH</text>
+
+  <!-- legend -->
+  <g font-size="12" fill="#263238">
+    <rect x="20" y="744" width="960" height="52" rx="8" fill="#fafafa" stroke="#b0bec5"/>
+    <line x1="36" y1="762" x2="76" y2="762" stroke="#37474f" stroke-width="2" marker-end="url(#ar)"/><text x="84" y="766">client / query traffic</text>
+    <line x1="250" y1="762" x2="290" y2="762" stroke="#e65100" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#ar)"/><text x="298" y="766">Patroni tells the local pgpool who leads (it never changes PostgreSQL)</text>
+    <line x1="700" y1="762" x2="740" y2="762" stroke="#2e7d32" stroke-width="2" marker-end="url(#arr)"/><text x="748" y="766">replication</text>
+    <text x="36" y="786" font-size="11">The VIP moves with the pgpool watchdog leader, independently of the PostgreSQL primary. Ports are the defaults; allow them only between cluster nodes.</text>
+  </g>
+</svg>

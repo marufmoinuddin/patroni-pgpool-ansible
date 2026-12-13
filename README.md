@@ -17,7 +17,7 @@ This repository deploys a **production-grade, 3-node high-availability PostgreSQ
 
 You can deploy everything **automatically with Ansible** (recommended), or **step-by-step by hand** (great for learning exactly what is happening under the hood). Both paths are documented.
 
-> **This architecture has been stress-tested with real fault injection.** 5 consecutive power-loss failovers, an asymmetric network partition test that uncovered and fixed a Patroni `archive-get` hang, a cascading failure test that identified etcd as a write-availability SPOF, and a switchover detection gap (~4 min) that was **fixed and measured** (active `on_role_change` callback + `sr_check_period = 3` → **~3–4 s write-availability gap**, 999/999 confirmed writes survived, 0 lost, no split-brain). These results come from a lab campaign on KVM virtual machines; the raw evidence is not included in this repository.
+> **This architecture has been stress-tested with real fault injection.** 5 consecutive power-loss failovers, an asymmetric network partition test that uncovered and fixed a Patroni `archive-get` hang, a cascading failure test that identified etcd as a write-availability SPOF, and a switchover detection gap (~4 min) that was **fixed and measured** (active `on_role_change` callback + `sr_check_period = 3` → **~3–4 s write-availability gap**, 999/999 confirmed writes survived, 0 lost, no split-brain). These results come from a lab campaign on KVM virtual machines; its raw evidence is not included in this repository. The December 2026 real-cluster runs (CentOS Stream 9, PostgreSQL 16 and 18, TLS, partitions, a 70-minute soak, and a comparison with the Pgpool-with-manual-failover design) are summarised in [docs/evidence/](docs/evidence/) and [Choosing a Design](docs/concepts/choosing-a-design.md).
 
 ---
 
@@ -74,6 +74,8 @@ App → pgpool-II VIP 192.168.122.200:9999 (watchdog cluster, 3 nodes)
 
 Backup node (.153): pgBackRest (PMM Server Docker container is optional and disabled by policy)
 ```
+
+![Architecture diagram](docs/concepts/architecture.svg)
 
 **Patroni owns the data plane** — which node is primary, replication, failover, slots, config.
 **pgpool-II owns the access plane** — where clients connect, connection pooling, query routing, VIP.
