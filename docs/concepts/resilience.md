@@ -85,6 +85,20 @@ Three settings come from these runs, not from theory:
 
 The 22 - 29 s after losing the VIP holder is pgpool's watchdog detection plus the VIP move. Shortening `wd_heartbeat_deadtime` did not help, so the defaults stay. Not measured: other PostgreSQL versions, Debian, TLS.
 
+## Known Limitation: the VIP in a Watchdog Split
+
+If the node holding the VIP stays alive but is cut off from its two peers (a switch or firewall fault, not a crash), the watchdog needs time to take the VIP away from it and give it to a node with quorum. Lab results on PostgreSQL 18 with TLS:
+
+- Clients see no working endpoint for about 30 - 40 s (30.5 s and 39 s measured, in two runs).
+- In one run both pgpool nodes held the VIP at the same sample (about +20 s); in the repeat, sampled every 3 s, one node held it at every sample. Treat a short overlap as possible.
+- **Data stayed safe in both runs.** pgpool does not decide who is primary, Patroni does. Writes sent to the isolated pgpool were refused (`cannot execute INSERT in a read-only transaction`) for the whole cut and never reached a demoted node; no row was lost or duplicated and there were no split-brain samples. The isolated node's own monitor reports `etcd quorum lost`, `no Patroni leader` and `pgpool watchdog quorum lost` (`cluster-health.timer`), which is the page.
+
+What to do about it: applications must reconnect and retry (they will see connection errors and read-only errors for tens of seconds), and a central monitor should alert on `sum(vip_present) > 1` over the nodes' textfile metrics held for more than a minute. Shortening `wd_heartbeat_deadtime` did not shorten the move in a lab test (22 - 29 s either way), so the watchdog defaults stay.
+
+## pgpool Timeouts Are in Milliseconds
+
+`connect_timeout` is in milliseconds (pgpool default 10000). It was once set to 10, meaning 10 ms: a lab test that added 30 ms of latency to one healthy standby made pgpool mark it down within 10 s. At the current value of 1000 the same test (30 ms and 200 ms) left all three backends `up`, and powering off the primary still gave a 25 s write gap. Keep `connect_timeout` well above the worst plausible round trip, and below `health_check_timeout`.
+
 ## What About "All Hosts Down"?
 
 No HA topology survives every node dying at once — that is disaster recovery, not high availability. Documented restore path: bring etcd up first (members with `initial-cluster-state: existing`), then Patroni on one node, then the rest — or restore from pgBackRest if data is unrecoverable. The fixes above buy you: **losing any single host** (or two, with 5-node etcd) with **no total outage**.

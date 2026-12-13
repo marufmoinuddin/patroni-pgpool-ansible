@@ -20,6 +20,7 @@ Start with the [Quick Start](getting-started/quick-start.md).
 | [pgpool-II](concepts/pgpool.md) | Pooling, routing, watchdog, VIP |
 | [Resilience](concepts/resilience.md) | Self-healing, watchdog hardening, rejoin behavior |
 | [Choosing a Design](concepts/choosing-a-design.md) | This repo (Patroni, automatic failover) versus the Pgpool-with-a-human sibling: measured comparison and decision criteria |
+| [Lab evidence](evidence/) | The measured results behind the numbers in these docs (two labs, two designs) |
 | [Authentication](concepts/authentication.md) | Which path uses which method; the one MD5 use |
 
 ## Deployment

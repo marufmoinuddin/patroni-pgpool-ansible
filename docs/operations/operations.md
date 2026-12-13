@@ -73,6 +73,8 @@ pcp_detach_node -h localhost -p 9898 -U pgpool_pcp -w 1
 journalctl -u pgpool -f
 ```
 
+Monitoring tip: every node writes `vip_present` (0 or 1) to the node_exporter textfile collector. Alert on `sum(vip_present) > 1` for more than a minute (a watchdog split can briefly give two nodes the VIP) and on `sum(vip_present) == 0` for more than a minute (no endpoint).
+
 ## Backups (pgBackRest — backup node)
 
 ```bash

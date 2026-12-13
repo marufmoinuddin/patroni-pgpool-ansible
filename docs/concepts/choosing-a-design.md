@@ -8,8 +8,8 @@ Two sibling repositories build a three-node PostgreSQL cluster behind pgpool-II 
 * **B: `pgpool-ansible`.** PostgreSQL 17 (PGDG) + pgpool-II with watchdog/VIP. **Nothing promotes a standby**:
   an operator runs playbook 11. Asynchronous replication. No backup tooling.
 
-Sources: A = lab run 1 (`.internal/tests/results/2026-12-12-lab-run-1/SUMMARY.md`, gitignored, and
-[Resilience](resilience.md) "Measured on a Cluster"); B = `pgpool-ansible/tests/results/2026-12-12-lab/SUMMARY.md`.
+Sources: A = [lab run 1](../evidence/lab-1-design-a.md) and [Resilience](resilience.md) "Measured on a Cluster";
+B = [lab run 1](../evidence/lab-1-design-b.md).
 Both were measured once or a few times on one workstation; differences of a few seconds are inside the noise.
 Where the two are not comparable, the row says so.
 
@@ -66,7 +66,7 @@ Where the two are not comparable, the row says so.
 ## Second lab: PostgreSQL 18, TLS, partitions, watchdog split, soak (same replication mode on both)
 
 The first table compared B's asynchronous replication with A's quorum sync; that was not like for like. The second lab
-(`pgpool-ansible/tests/results/2026-12-13-lab2/SUMMARY.md`) used **PostgreSQL 18.7 on both, TLS required on every client
+([evidence](../evidence/lab-2-comparison.md)) used **PostgreSQL 18.7 on both, TLS required on every client
 connection, and the same replication mode on both** (synchronous: A quorum, B `ANY 1`; asynchronous only where stated).
 
 | | A | B |
@@ -75,7 +75,7 @@ connection, and the same replication mode on both** (synchronous: A quorum, B `A
 | Read-write pgbench, **asynchronous** | **822 tps**, 19.5 ms | 757 tps, 21.1 ms |
 | Select-only pgbench, TLS, 16 clients | 10 066 tps, 1.59 ms | **12 272 tps**, 1.30 ms |
 | Primary cut off from its peers for 120 s (partition) | **22 s** gap, 0 lost, 0 split-brain; isolated leader reset by its watchdog and rejoined | writes unavailable from the cut to the end of the run (218 s), including 90 s after the heal, until an operator attaches or promotes; 0 lost, 0 split-brain |
-| VIP-holding Pgpool node cut off (watchdog split) | 30.5 s gap; **both nodes held the VIP at the +20 s sample**, one after +60 s | 61 s gap; one VIP holder at every sample |
+| VIP-holding Pgpool node cut off (watchdog split) | 30.5 s gap; **both nodes held the VIP at the +20 s sample**, one after +60 s (a repeat on A, see [Resilience](resilience.md), saw one holder at every 3 s sample) | 61 s gap; one VIP holder at every sample |
 | 70-minute soak (canary 5/s + 100 tps TPC-B), both clusters at once | 15 499 acked, 0 failed, 0 lost, 0 split-brain, no memory growth | 15 524 acked, 0 failed, 0 lost, 0 split-brain, no memory growth |
 | Client connections held on the servers during the soak | 82-84 | 33 |
 
@@ -98,7 +98,8 @@ host names with a hyphen), and that TLS had not been implemented; both are fixed
   two peers; any soak longer than 70 minutes.
 * A *loaded* primary losing power under B's asynchronous replication (the lost-commit count could be above 0).
 * Human reaction time; B's numbers use a simulated 45 s.
-* A's behaviour under B's tuned timeouts, and B's under A's: A uses `connect_timeout = 10` (milliseconds for pgpool), which
-  probably shortens its dead-node detection; B's default is 10000. Not tested.
+* A's behaviour under B's tuned timeouts, and B's under A's. (A's `connect_timeout` was 10, which pgpool reads in milliseconds; a later
+  lab test showed that it marked a healthy standby with 30 ms of added latency down, so A now uses 1000. The numbers above were measured
+  with the old value.)
 * Large databases: rebuild and base-backup times were measured on about 170 MB.
 * Anything about cost, licensing, vendor support or monitoring.
