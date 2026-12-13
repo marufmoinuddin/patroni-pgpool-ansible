@@ -221,8 +221,9 @@ Environment="TOKEN=PostgreSQL_HA_Cluster_1"
 # initial-cluster-state is 'new' on a fresh bootstrap, 'existing' on re-runs/reboots
 # (the playbook derives this from whether /var/lib/etcd/member already exists)
 Environment="CLUSTER_STATE=new"
-Environment="THIS_NAME={{ ansible_hostname }}"
-Environment="THIS_IP={{ ansible_default_ipv4.address }}"
+# per node: db1 shown; on db2 use db2 / 192.168.122.151, on db3 use db3 / 192.168.122.152
+Environment="THIS_NAME=db1"
+Environment="THIS_IP=192.168.122.150"
 Environment="CLUSTER=db1=http://192.168.122.150:2380,db2=http://192.168.122.151:2380,db3=http://192.168.122.152:2380"
 
 ExecStart=/usr/bin/etcd \
@@ -802,6 +803,11 @@ Create the PCP passfile and pool password file:
 # hash('md5') filter so passwords containing '$' are hashed correctly.
 # There is no PostgreSQL role for the PCP user any more.
 pg_md5 -p -u pgpool_pcp   # manual alternative → /etc/pgpool-II/pcp.conf
+
+# Passfile for the pcp_* commands that run as postgres (the role-signal callback and the
+# reattach timer use it; without it they cannot authenticate). Same password as above.
+echo '*:9898:pgpool_pcp:CHANGE_ME_PCP' > /etc/pgpool-II/.pcppass
+chown postgres:postgres /etc/pgpool-II/.pcppass && chmod 0600 /etc/pgpool-II/.pcppass
 
 # PostgreSQL user passwords for pgpool (plaintext file works with SCRAM)
 # The playbook writes pgpool_admin, health_check_user (pgpool), and postgres entries
