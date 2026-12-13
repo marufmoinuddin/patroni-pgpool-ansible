@@ -524,7 +524,9 @@
           health_check_database = 'postgres'
           health_check_max_retries = 3
           health_check_retry_delay = 1
-          connect_timeout = 10
+          # milliseconds (default 10000). It used to be 10, i.e. 10 ms: a healthy standby with 30 ms of added
+          # latency was marked down within 10 s (lab test). 1000 ms still detects a dead node quickly.
+          connect_timeout = 1000
 
           # Streaming replication check (REQUIRED: find_primary_node uses
           # sr_check_user/password to detect the primary; unset values cause

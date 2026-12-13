@@ -239,6 +239,8 @@ class Render(unittest.TestCase):
         self.assertEqual(found["auto_failback"], "on")
         # idle pooled connections must expire (0 kept them forever and starved the new primary)
         self.assertGreater(int(found["connection_life_time"]), 0)
+        # milliseconds: 10 marked a healthy standby with 30 ms of extra latency down (lab); default is 10000
+        self.assertGreaterEqual(int(found["connect_timeout"]), 500)
         self.assertNotIn("wd_heartbeat_deadtime", found)
         self.assertEqual(found["detach_false_primary"], "off")
         self.assertEqual(found["failover_on_backend_error"], "off")

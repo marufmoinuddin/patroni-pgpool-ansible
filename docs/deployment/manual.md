@@ -314,6 +314,9 @@ bootstrap:
         tcp_keepalives_idle: 30
         tcp_keepalives_interval: 5
         tcp_keepalives_count: 3
+        # TLS (only when pg_hba uses hostssl): ssl: "on", ssl_cert_file, ssl_key_file and ssl_ca_file must point at the
+        # per-node certificate (playbook 09 writes them to /etc/patroni/tls). Without the three files PostgreSQL
+        # cannot start; with hostssl rules and pgpool `ssl = off` pgpool is refused by its own backends.
         logging_collector: "on"
         # Autotuned values from Step 0 (postgresql.* in derived.json). Add them here:
         #   shared_buffers, effective_cache_size, work_mem, maintenance_work_mem,
@@ -637,7 +640,10 @@ The blocks above hold the lines that differ per node or per distro. Add these to
 enable_pool_hba = on
 pool_passwd = 'pool_passwd'
 authentication_timeout = 60
-ssl = off                                  # 'on' with certificates for production
+ssl = off                                  # TLS: set 'on' with the three lines below, and ONLY together with hostssl rules on the servers
+#ssl_cert = '/etc/patroni/tls/server.crt'  # per-node certificate from playbook 09 (any readable path works)
+#ssl_key = '/etc/patroni/tls/server.key'
+#ssl_ca_cert = '/etc/patroni/tls/ca.crt'
 load_balance_mode = on
 ignore_leading_white_space = on
 white_function_list = ''
@@ -649,7 +655,7 @@ backend_clustering_mode = 'streaming_replication'
 health_check_database = 'postgres'
 health_check_max_retries = 3
 health_check_retry_delay = 1
-connect_timeout = 10
+connect_timeout = 1000                     # MILLISECONDS (default 10000); 10 marks a slightly slow healthy node down
 sr_check_database = 'postgres'
 memory_cache_enabled = off
 log_destination = 'stderr'
