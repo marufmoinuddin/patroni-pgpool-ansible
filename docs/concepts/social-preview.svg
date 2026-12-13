@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" font-family="DejaVu Sans, Arial, sans-serif">
+<title>PostgreSQL HA: Patroni owns failover; pgpool-II pools connections and holds the VIP</title>
+<defs>
+<marker id="mg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3fb950"/></marker>
+<marker id="mb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#58a6ff"/></marker>
+<marker id="mp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b392f0"/></marker>
+<marker id="ma" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#f0b429"/></marker>
+<marker id="ms" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c9d1d9"/></marker>
+</defs>
+<rect width="1280" height="640" fill="#0f1419"/>
+<text x="40" y="38" font-size="26" font-weight="700" fill="#e6edf3">PostgreSQL High Availability: Patroni · etcd · pgpool-II · pgBackRest</text>
+<text x="40" y="62" font-size="14" fill="#8b98a5">Patroni alone decides who is primary. pgpool-II only pools connections and holds the VIP. Ansible-deployed, failure-injection tested.</text>
+<rect x="40" y="84" width="220" height="46" rx="8" fill="#12202e" stroke="#58a6ff" stroke-width="1.5"/>
+<text x="150" y="104" font-size="14" font-weight="700" fill="#e6edf3" text-anchor="middle">Applications</text>
+<text x="150" y="121" font-size="11" fill="#8b98a5" text-anchor="middle">connect only to the VIP</text>
+<rect x="40" y="175" width="920" height="70" rx="10" fill="#0f2418" stroke="#3fb950" stroke-width="1.8"/>
+<text x="58" y="200" font-size="16" font-weight="700" fill="#e6edf3">pgpool-II ×3</text>
+<text x="58" y="220" font-size="12" fill="#8b98a5">one per DB node · pooling · read/write routing</text>
+<text x="58" y="237" font-size="12" fill="#8b98a5">no failover commands: it never promotes anything</text>
+<rect x="440" y="186" width="120" height="24" rx="12" fill="#143d25" stroke="#3fb950"/>
+<text x="500" y="202" font-size="12" font-weight="700" fill="#3fb950" text-anchor="middle">floating VIP :9999</text>
+<rect x="590" y="186" width="352" height="24" rx="12" fill="none" stroke="#3fb950" stroke-dasharray="4 3"/>
+<text x="766" y="202" font-size="12" fill="#3fb950" text-anchor="middle">pgpool watchdog → VIP ownership only</text>
+<rect x="40" y="290" width="260" height="170" rx="10" fill="#101b2b" stroke="#58a6ff" stroke-width="1.4"/>
+<text x="56" y="316" font-size="16" font-weight="700" fill="#e6edf3">db1 · Standby</text>
+<text x="56" y="335" font-size="12" fill="#8b98a5">PostgreSQL (replica)</text>
+<rect x="56" y="346" width="228" height="26" rx="6" fill="#16304f" stroke="#58a6ff"/>
+<text x="170" y="364" font-size="12" font-weight="700" fill="#e6edf3" text-anchor="middle">Patroni: election · promotion</text>
+<rect x="56" y="382" width="228" height="26" rx="6" fill="#241a3d" stroke="#b392f0"/>
+<text x="170" y="400" font-size="12" font-weight="700" fill="#e6edf3" text-anchor="middle">etcd member (Raft)</text>
+<line x1="170" y1="372" x2="170" y2="382" stroke="#b392f0" stroke-width="1.6" stroke-dasharray="3 2"/>
+<rect x="56" y="418" width="228" height="26" rx="6" fill="#3a1717" stroke="#ff6b6b"/>
+<text x="170" y="436" font-size="12" font-weight="700" fill="#ff6b6b" text-anchor="middle">Patroni watchdog → fencing</text>
+<line x1="100" y1="245" x2="100" y2="290" stroke="#3fb950" stroke-width="2" marker-end="url(#mg)"/>
+<line x1="250" y1="290" x2="250" y2="245" stroke="#c9d1d9" stroke-width="2" stroke-dasharray="2 4" marker-end="url(#ms)"/>
+<rect x="370" y="290" width="260" height="170" rx="10" fill="#101b2b" stroke="#58a6ff" stroke-width="2.2"/>
+<text x="386" y="316" font-size="16" font-weight="700" fill="#e6edf3">db2 · Leader</text>
+<text x="386" y="335" font-size="12" fill="#8b98a5">PostgreSQL (primary)</text>
+<rect x="386" y="346" width="228" height="26" rx="6" fill="#16304f" stroke="#58a6ff"/>
+<text x="500" y="364" font-size="12" font-weight="700" fill="#e6edf3" text-anchor="middle">Patroni: election · promotion</text>
+<rect x="386" y="382" width="228" height="26" rx="6" fill="#241a3d" stroke="#b392f0"/>
+<text x="500" y="400" font-size="12" font-weight="700" fill="#e6edf3" text-anchor="middle">etcd member (Raft)</text>
+<line x1="500" y1="372" x2="500" y2="382" stroke="#b392f0" stroke-width="1.6" stroke-dasharray="3 2"/>
+<rect x="386" y="418" width="228" height="26" rx="6" fill="#3a1717" stroke="#ff6b6b"/>
+<text x="500" y="436" font-size="12" font-weight="700" fill="#ff6b6b" text-anchor="middle">Patroni watchdog → fencing</text>
+<line x1="430" y1="245" x2="430" y2="290" stroke="#3fb950" stroke-width="2" marker-end="url(#mg)"/>
+<line x1="580" y1="290" x2="580" y2="245" stroke="#c9d1d9" stroke-width="2" stroke-dasharray="2 4" marker-end="url(#ms)"/>
+<rect x="700" y="290" width="260" height="170" rx="10" fill="#101b2b" stroke="#58a6ff" stroke-width="1.4"/>
+<text x="716" y="316" font-size="16" font-weight="700" fill="#e6edf3">db3 · Standby</text>
+<text x="716" y="335" font-size="12" fill="#8b98a5">PostgreSQL (replica)</text>
+<rect x="716" y="346" width="228" height="26" rx="6" fill="#16304f" stroke="#58a6ff"/>
+<text x="830" y="364" font-size="12" font-weight="700" fill="#e6edf3" text-anchor="middle">Patroni: election · promotion</text>
+<rect x="716" y="382" width="228" height="26" rx="6" fill="#241a3d" stroke="#b392f0"/>
+<text x="830" y="400" font-size="12" font-weight="700" fill="#e6edf3" text-anchor="middle">etcd member (Raft)</text>
+<line x1="830" y1="372" x2="830" y2="382" stroke="#b392f0" stroke-width="1.6" stroke-dasharray="3 2"/>
+<rect x="716" y="418" width="228" height="26" rx="6" fill="#3a1717" stroke="#ff6b6b"/>
+<text x="830" y="436" font-size="12" font-weight="700" fill="#ff6b6b" text-anchor="middle">Patroni watchdog → fencing</text>
+<line x1="760" y1="245" x2="760" y2="290" stroke="#3fb950" stroke-width="2" marker-end="url(#mg)"/>
+<line x1="910" y1="290" x2="910" y2="245" stroke="#c9d1d9" stroke-width="2" stroke-dasharray="2 4" marker-end="url(#ms)"/>
+<text x="108" y="272" font-size="11" fill="#3fb950">client SQL</text>
+<text x="258" y="272" font-size="11" fill="#c9d1d9">callback + 5 s timer</text>
+<line x1="150" y1="130" x2="150" y2="175" stroke="#3fb950" stroke-width="2" marker-end="url(#mg)"/>
+<line x1="370" y1="345" x2="300" y2="345" stroke="#58a6ff" stroke-width="3.5" marker-end="url(#mb)"/>
+<line x1="630" y1="345" x2="700" y2="345" stroke="#58a6ff" stroke-width="3.5" marker-end="url(#mb)"/>
+<text x="335" y="325" font-size="10" fill="#58a6ff" text-anchor="middle">stream</text>
+<text x="665" y="325" font-size="10" fill="#58a6ff" text-anchor="middle">stream</text>
+<line x1="284" y1="395" x2="386" y2="395" stroke="#b392f0" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#mp)" marker-start="url(#mp)"/>
+<line x1="614" y1="395" x2="716" y2="395" stroke="#b392f0" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#mp)" marker-start="url(#mp)"/>
+<rect x="1000" y="430" width="240" height="100" rx="10" fill="#2a2108" stroke="#f0b429" stroke-width="1.8"/>
+<text x="1120" y="458" font-size="15" font-weight="700" fill="#e6edf3" text-anchor="middle">db-backup</text>
+<text x="1120" y="478" font-size="13" font-weight="700" fill="#f0b429" text-anchor="middle">pgBackRest repository</text>
+<text x="1120" y="496" font-size="11" fill="#8b98a5" text-anchor="middle">full + incremental backups</text>
+<text x="1120" y="512" font-size="11" fill="#8b98a5" text-anchor="middle">WAL archive · point-in-time restore</text>
+<path d="M500,460 L500,484 L1000,484" fill="none" stroke="#f0b429" stroke-width="2.4" marker-end="url(#ma)"/>
+<path d="M1000,510 L170,510 L170,460" fill="none" stroke="#f0b429" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#ma)"/>
+<text x="520" y="478" font-size="11" fill="#f0b429">WAL archive from the leader</text>
+<text x="520" y="526" font-size="11" fill="#f0b429">restore / PITR to the node being rebuilt</text>
+<text x="1000" y="100" font-size="13" font-weight="700" fill="#e6edf3">Who decides what</text>
+<rect x="1000" y="112" width="6" height="30" rx="3" fill="#58a6ff"/>
+<text x="1016" y="124" font-size="12" font-weight="700" fill="#e6edf3">Patroni</text>
+<text x="1016" y="139" font-size="11" fill="#8b98a5">leader election, promotion, fencing</text>
+<rect x="1000" y="152" width="6" height="30" rx="3" fill="#b392f0"/>
+<text x="1016" y="164" font-size="12" font-weight="700" fill="#e6edf3">etcd</text>
+<text x="1016" y="179" font-size="11" fill="#8b98a5">consensus: the leader lock, 2 of 3 quorum</text>
+<rect x="1000" y="192" width="6" height="30" rx="3" fill="#3fb950"/>
+<text x="1016" y="204" font-size="12" font-weight="700" fill="#e6edf3">pgpool-II</text>
+<text x="1016" y="219" font-size="11" fill="#8b98a5">pooling, routing, VIP; follows Patroni</text>
+<rect x="1000" y="232" width="6" height="30" rx="3" fill="#f0b429"/>
+<text x="1016" y="244" font-size="12" font-weight="700" fill="#e6edf3">pgBackRest</text>
+<text x="1016" y="259" font-size="11" fill="#8b98a5">backups, WAL archive, PITR</text>
+<line x1="40" y1="552" x2="1240" y2="552" stroke="#2a3441"/>
+<line x1="40" y1="568" x2="70" y2="568" stroke="#3fb950" stroke-width="2" marker-end="url(#mg)"/>
+<text x="80" y="572" font-size="11" fill="#e6edf3">client traffic (SQL)</text>
+<line x1="250" y1="568" x2="280" y2="568" stroke="#58a6ff" stroke-width="3.5" marker-end="url(#mb)"/>
+<text x="290" y="572" font-size="11" fill="#e6edf3">streaming replication, quorum sync</text>
+<line x1="550" y1="568" x2="580" y2="568" stroke="#b392f0" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#mp)"/>
+<text x="590" y="572" font-size="11" fill="#e6edf3">etcd Raft / leader lock</text>
+<line x1="760" y1="568" x2="790" y2="568" stroke="#f0b429" stroke-width="2.4" marker-end="url(#ma)"/>
+<text x="800" y="572" font-size="11" fill="#e6edf3">backup and WAL archive</text>
+<line x1="1000" y1="568" x2="1030" y2="568" stroke="#c9d1d9" stroke-width="2" stroke-dasharray="2 4" marker-end="url(#ms)"/>
+<text x="1040" y="572" font-size="11" fill="#e6edf3">role signal: callback + 5 s timer</text>
+<rect x="40" y="580" width="26" height="14" rx="4" fill="#3a1717" stroke="#ff6b6b"/>
+<text x="76" y="591" font-size="11" fill="#e6edf3">Patroni watchdog: fencing. A primary that loses etcd quorum stops feeding it and the host resets.</text>
+<rect x="40" y="598" width="26" height="14" rx="7" fill="none" stroke="#3fb950" stroke-dasharray="4 3"/>
+<text x="76" y="609" font-size="11" fill="#e6edf3">pgpool watchdog: decides which pgpool node owns the VIP. It never promotes PostgreSQL and is not fencing.</text>
+<line x1="40" y1="624" x2="66" y2="624" stroke="#c9d1d9" stroke-width="2" stroke-dasharray="2 4" marker-end="url(#ms)"/>
+<text x="76" y="627" font-size="11" fill="#e6edf3">Role signals only read Patroni and tell pgpool which node leads. pgpool takes no part in the election.</text>
+</svg>

@@ -43,7 +43,7 @@ patroni-pgpool-ansible/
 │   └── pgpool_role_signal.sh        ← Patroni callback for active switchover notification
 ├── docs/                           ← All documentation (see docs/README.md for the index)
 │   ├── README.md                   ← Documentation index/TOC
-│   ├── getting-started/ · concepts/ (incl. architecture.svg, architecture-overview.png, authentication.md, choosing-a-design.md) · deployment/ · operations/ (incl. runbooks.md) · limitations.md
+│   ├── getting-started/ · concepts/ (incl. architecture.svg, architecture-overview.png, social-preview.svg/.png, authentication.md, choosing-a-design.md) · deployment/ · operations/ (incl. runbooks.md) · limitations.md
 │   ├── evidence/                   ← Lab summaries behind the measured numbers (two labs, two designs)
 │   └── troubleshooting/
 └── .github/workflows/ci.yml        ← CI: syntax-check, unit/render/fuzz tests, self-test, shellcheck (yamllint and ansible-lint advisory)
